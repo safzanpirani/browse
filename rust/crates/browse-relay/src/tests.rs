@@ -1795,7 +1795,8 @@ async fn a_call_whose_client_hung_up_and_exited_is_forgotten() {
         let st = relay.st();
         assert!(st.stopped.is_empty() && st.chosen_calls.is_empty(), "nothing is left behind");
     }
-    assert!(relay.inflight.lock().unwrap().is_empty(), "the watchdog's list is empty too");
+    // forget_call clears `inflight` just after `calls`, so the dropped call's task may still be between the two.
+    eventually("the watchdog's list to empty too", || relay.inflight.lock().unwrap().is_empty()).await;
     eventually("the tabs to go idle", || !relay.st().tab_busy(tab) && !relay.st().tab_busy(other)).await;
     relay.st().last_activity = std::time::Instant::now() - Duration::from_secs(60);
     assert!(relay.idle(Duration::ZERO), "a dead client's call doesn't hold the relay busy");
