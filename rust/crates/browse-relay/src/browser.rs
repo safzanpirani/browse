@@ -20,6 +20,25 @@ pub enum BrowserRef {
     Direct(Arc<DriverEntry>),
 }
 
+impl BrowserRef {
+    /// The key its tabs carry as `link_key`.
+    pub fn key(&self) -> &str {
+        match self {
+            BrowserRef::Extension(link) => &link.key,
+            BrowserRef::Direct(entry) => &entry.key,
+        }
+    }
+}
+
+/// The connected browser `name` means when a tab opens in it: an extension link (by id, then name) before a directly
+/// driven browser, so every caller that names a browser lands where opening a tab would.
+pub fn connected_browser(st: &State, name: &str) -> Option<BrowserRef> {
+    if let Some(link) = st.link_by_name(name).filter(|l| l.connected()) {
+        return Some(BrowserRef::Extension(link));
+    }
+    st.driver_by_name(name).filter(|d| d.connected()).map(BrowserRef::Direct)
+}
+
 /// A tab idle cleanup may close (`Relay::idle_candidates`).
 #[derive(Debug, Clone)]
 pub struct IdleCandidate {
@@ -200,11 +219,8 @@ impl Relay {
         if let Some(name) = browser.map(str::trim).filter(|n| !n.is_empty()) {
             {
                 let st = self.st();
-                if let Some(link) = st.link_by_name(name).filter(|l| l.connected()) {
-                    return Ok(BrowserRef::Extension(link));
-                }
-                if let Some(entry) = st.driver_by_name(name).filter(|d| d.connected()) {
-                    return Ok(BrowserRef::Direct(entry));
+                if let Some(found) = connected_browser(&st, name) {
+                    return Ok(found);
                 }
                 // A browser browse drove directly doesn't reconnect by itself: no point waiting for it.
                 let wanted = name.to_lowercase();

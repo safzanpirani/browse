@@ -348,6 +348,33 @@ async fn a_direct_browser_refuses_window_placement_and_never_keeps_it() {
     assert!(!options.new_window && options.window_of.is_none(), "{options:?}");
 }
 
+/// A chosen id in a directly driven browser is reused when `browser` names that browser, as opening it did, and
+/// refused when it names the extension's browser; the extension's own chosen tab is refused for the direct one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chosen_id_in_a_direct_browser_is_reused_only_from_that_browser() {
+    let (h, _seen, _events) = connected("profile-direct-reuse", 700).await;
+    let relay = h.handle.relay.clone();
+    let fake = FakeBrowser::new();
+    register(&relay, &fake).await;
+    let chrome = relay.st().links[0].id.clone();
+    let new = |id: &str, browser: &str| tool(&relay, "tabs", json!({ "action": "new", "id": id, "browser": browser }));
+
+    let opened = text(&serde_json::to_value(new("ff-mail", "firefox").await).unwrap());
+    let tab = opened["tab"].as_i64().unwrap();
+    assert!(tab >= DIRECT_TAB_BASE, "{opened}");
+    let again = text(&serde_json::to_value(new("ff-mail", "Firefox").await).unwrap());
+    assert_eq!((again["tab"].as_i64(), again["existed"].as_bool()), (Some(tab), Some(true)), "{again}");
+    assert_eq!(fake.opened().len(), 1, "reuse opens nothing");
+
+    let refused = new("ff-mail", &chrome).await;
+    assert!(refused.is_error && super::tool_text(&refused).contains("is in browser firefox"), "{}", super::tool_text(&refused));
+    let mine = text(&serde_json::to_value(new("chrome-mail", &chrome).await).unwrap())["tab"].as_i64().unwrap();
+    assert!(mine < DIRECT_TAB_BASE);
+    let refused = new("chrome-mail", "firefox").await;
+    assert!(refused.is_error && super::tool_text(&refused).contains(&format!("is in browser {chrome}")), "{}", super::tool_text(&refused));
+    assert_eq!(fake.opened().len(), 1);
+}
+
 #[tokio::test]
 async fn an_off_list_commit_blanks_a_read_only_direct_tab() {
     let h = harness().await;

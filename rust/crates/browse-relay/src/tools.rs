@@ -92,13 +92,14 @@ impl Tool for TabsTool {
                     let existing = relay.st().tab_by_chosen(id);
                     if let Some(tab) = existing {
                         // An id names one tab in one browser: asked for in another browser, it isn't that tab. The
-                        // browser resolves id first, as opening a tab does, so a name that is another browser's id
-                        // means that browser.
+                        // browser resolves as opening a tab does (extension id, then name, then a direct driver), and
+                        // its key must be the one the tab carries.
                         if let Some(wanted) = string(&args, "browser").map(|b| b.trim().to_lowercase()).filter(|b| !b.is_empty()) {
                             let st = relay.st();
-                            let link = st.tabs.get(&tab).and_then(|entry| st.link(&entry.link_key));
-                            if !link.as_ref().is_some_and(|l| st.link_by_name(&wanted).is_some_and(|named| named.key == l.key)) {
-                                let owner = link.map_or_else(|| "another browser".to_owned(), |l| format!("browser {}", l.id));
+                            let entry = st.tabs.get(&tab);
+                            let same = entry.is_some_and(|entry| crate::browser::connected_browser(&st, &wanted).is_some_and(|named| named.key() == entry.link_key));
+                            if !same {
+                                let owner = entry.and_then(|entry| st.browser_id_of(entry)).map_or_else(|| "another browser".to_owned(), |owner| format!("browser {owner}"));
                                 bail!("Tab {id} is in {owner}, not {wanted}. Close it (`tabs close --tab {id}`) or choose another id.");
                             }
                         }
