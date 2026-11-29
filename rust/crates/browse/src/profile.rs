@@ -1,7 +1,8 @@
-//! `--profile <browser>` on any command (or OPENCODE_BROWSER_PROFILE): which paired browser, one Chrome-family
-//! profile with browse, the command's new tabs and settings use. It names the browser's id or the name `status` lists
-//! (its "Name for agents"); the relay resolves it (browse-relay `link_for`). main.rs takes the flag out of argv before
-//! anything else parses it; `browse --profile work mcp` makes every tab that MCP server opens a `work` tab.
+//! `--profile <browser>` on any command but `firefox` (or OPENCODE_BROWSER_PROFILE): which paired browser, one
+//! Chrome-family profile with browse, the command's new tabs and settings use. It names the browser's id or the name
+//! `status` lists (its "Name for agents"); the relay resolves it (browse-relay `link_for`). main.rs takes the flag out of
+//! argv before anything else parses it; `browse --profile work mcp` makes every tab that MCP server opens a `work` tab.
+//! `browse firefox --profile <name|dir>` is upstream's own option (the Firefox profile to drive), so it stays in argv.
 
 use std::sync::OnceLock;
 
@@ -13,8 +14,11 @@ pub const VARIABLE: &str = "OPENCODE_BROWSER_PROFILE";
 static SELECTED: OnceLock<Option<String>> = OnceLock::new();
 
 /// `args` without `--profile <name>` / `--profile=<name>`, and the name. Arguments after `--` belong to another
-/// program and are left alone.
+/// program and are left alone, and so are `browse firefox`'s, whose `--profile` names a Firefox profile.
 pub fn take(args: &[String]) -> anyhow::Result<(Vec<String>, Option<String>)> {
+    if command(args) == Some("firefox") {
+        return Ok((args.to_vec(), None));
+    }
     let mut rest = Vec::with_capacity(args.len());
     let mut profile = None;
     let mut words = args.iter();
@@ -42,6 +46,22 @@ pub fn take(args: &[String]) -> anyhow::Result<(Vec<String>, Option<String>)> {
         profile = Some(value.to_owned());
     }
     Ok((rest, profile))
+}
+
+/// The command `args` run: the first word after the flags that may come before it (`--profile` and cli.rs's globals).
+fn command(args: &[String]) -> Option<&str> {
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        let Some(flag) = word.strip_prefix("--") else { return Some(word) };
+        let name = flag.split_once('=').map_or(flag, |(name, _)| name);
+        if name != "profile" && !crate::cli::GLOBAL_FLAGS.contains(&name) {
+            return None;
+        }
+        if !flag.contains('=') {
+            words.next();
+        }
+    }
+    None
 }
 
 fn from_env() -> Option<String> {
@@ -96,6 +116,11 @@ mod tests {
         assert!(take(&words(&["--profile"])).is_err());
         assert!(take(&words(&["--profile", "--tab", "3"])).is_err());
         assert!(take(&words(&["--profile=  "])).is_err());
+        // `browse firefox --profile <name|dir>` keeps its own option, wherever it comes.
+        for firefox in [&["firefox", "--profile", "default-release"][..], &["--profile", "work", "firefox"], &["--tab", "3", "firefox", "--profile=x"]] {
+            let (rest, profile) = take(&words(firefox)).unwrap();
+            assert_eq!((rest, profile), (words(firefox), None));
+        }
     }
 
     #[test]

@@ -139,9 +139,10 @@ RUNNING
                               It prints the tab it ended in; --tab <id> continues there
 
 BROWSERS (one relay drives every paired browser; each Chrome profile with browse is one)
-  --profile <browser>         On any command: the tabs it opens (navigate, tabs new, execute) and the settings it
-                              reads use this browser: its id or name from `browse status`. OPENCODE_BROWSER_PROFILE
-                              works too; without either, the first connected browser
+  --profile <browser>         On any command but firefox (whose --profile is a Firefox profile): the tabs it opens
+                              (navigate, tabs new, execute) and the settings it reads use this browser: its id or name
+                              from `browse status`. OPENCODE_BROWSER_PROFILE works too; without either, the first
+                              connected browser
 ";
 
 fn main() {
