@@ -375,6 +375,26 @@ async fn a_chosen_id_in_a_direct_browser_is_reused_only_from_that_browser() {
     assert_eq!(fake.opened().len(), 1);
 }
 
+/// A direct driver's endpoint matches exactly, so a mixed-case endpoint that opened a chosen tab reuses it too.
+#[tokio::test]
+async fn a_chosen_id_opened_by_a_mixed_case_endpoint_is_reused_by_it() {
+    let h = harness().await;
+    let relay = h.handle.relay.clone();
+    let fake = FakeBrowser::new();
+    let driver: Arc<dyn BrowserDriver> = fake.clone();
+    let endpoint = "ws://127.0.0.1:1/Session/AbC";
+    relay.register_driver(driver, "driver:fake:mixed".into(), "Firefox".into(), None, Some(endpoint.into()), true).await.unwrap();
+    let new = || tool(&relay, "tabs", json!({ "action": "new", "id": "mixed", "browser": endpoint }));
+    let opened = text(&serde_json::to_value(new().await).unwrap());
+    let tab = opened["tab"].as_i64().unwrap();
+    assert!(tab >= DIRECT_TAB_BASE, "{opened}");
+    let again = new().await;
+    assert!(!again.is_error, "{}", super::tool_text(&again));
+    let again = text(&serde_json::to_value(again).unwrap());
+    assert_eq!((again["tab"].as_i64(), again["existed"].as_bool()), (Some(tab), Some(true)), "{again}");
+    assert_eq!(fake.opened().len(), 1);
+}
+
 /// `settings` names a browser as opening a tab does: a Chrome extension whose id is `firefox` wins over a direct
 /// driver named Firefox, and only the direct driver itself is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

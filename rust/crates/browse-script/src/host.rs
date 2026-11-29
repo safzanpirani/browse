@@ -296,11 +296,11 @@ async fn run_async(ctx: ToolContext, tools: Arc<HashMap<String, Arc<dyn Tool>>>,
                         *value = json!(tab);
                     }
                 }
-                // The execute's `browser` is a default for its calls: one that names its browser, or picks it through
-                // windowOf, keeps its own choice (giving both is still the relay's to refuse).
+                // The execute's `browser` is a default for its calls: one that names its browser, or picks it through a
+                // windowOf the relay would use (blank is none), keeps its own choice (giving both is the relay's to refuse).
                 if let Some(browser) = browser
                     && !map.contains_key("browser")
-                    && !map.contains_key("windowOf")
+                    && !browse_core::TabOptions::window_of(map.get("windowOf")).is_ok_and(|w| w.is_some())
                     && opens_tab(name, map)
                 {
                     map.insert("browser".into(), json!(browser));

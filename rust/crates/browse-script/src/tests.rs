@@ -356,6 +356,9 @@ async fn the_execute_browser_goes_to_calls_that_open_tabs() {
     assert!(returned(&beside, "none"), "{beside}");
     let (both, _) = run_in(&context(), json!({ "code": "const r = await browse.navigate({ url: 'https://example.com/', windowOf: 7, browser: 'patty' }); return r.browser", "browser": "work" })).await;
     assert!(returned(&both, "patty"), "{both}");
+    // A blank windowOf is none to the relay, so the execute's browser still applies.
+    let (blank, _) = run_in(&context(), json!({ "code": "const r = await browse.navigate({ url: 'https://example.com/', windowOf: '  ' }); return r.browser", "browser": "work" })).await;
+    assert!(returned(&blank, "work"), "{blank}");
 }
 
 #[tokio::test]

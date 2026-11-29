@@ -98,12 +98,17 @@ impl TabOptions {
             keep_open: flag("keepOpen")?,
             browser: text("browser")?,
             new_window: flag("newWindow")?,
-            window_of: match args.get("windowOf") {
-                None | Some(Value::Null) => None,
-                Some(Value::Number(number)) => Some(number.to_string()),
-                Some(Value::String(text)) => Some(text.trim().to_string()).filter(|t| !t.is_empty()),
-                Some(other) => anyhow::bail!("windowOf must be a tab id (a number or a chosen id like `work-mail`), not {other}"),
-            },
+            window_of: Self::window_of(args.get("windowOf"))?,
+        })
+    }
+
+    /// A `windowOf` argument, as opening a tab reads it: a number, or a trimmed id; blank or null is no windowOf.
+    pub fn window_of(value: Option<&Value>) -> anyhow::Result<Option<String>> {
+        Ok(match value {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(number)) => Some(number.to_string()),
+            Some(Value::String(text)) => Some(text.trim().to_string()).filter(|t| !t.is_empty()),
+            Some(other) => anyhow::bail!("windowOf must be a tab id (a number or a chosen id like `work-mail`), not {other}"),
         })
     }
 

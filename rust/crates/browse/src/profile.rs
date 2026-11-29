@@ -86,12 +86,14 @@ pub fn from_flag() -> bool {
 
 /// Gives a call the selected browser where it picks one and names none: a tab it opens (navigate without `tab`,
 /// `tabs new`), the tabs an execute opens, and the settings it reads or changes. Tabs that exist stay in their browser.
-/// A default (`explicit` false: OPENCODE_BROWSER_PROFILE, or an MCP server's profile) also gives way to `windowOf`,
-/// which already picks the browser; an `explicit` one is still sent, so the relay refuses a conflicting pair.
+/// A default (`explicit` false: OPENCODE_BROWSER_PROFILE, or an MCP server's profile) also gives way to a `windowOf` the
+/// relay would use (blank is none), which already picks the browser; an `explicit` one is still sent, so the relay
+/// refuses a conflicting pair.
 pub fn apply(tool: &str, arguments: &mut Map<String, Value>, browser: Option<&str>, explicit: bool) {
     let Some(browser) = browser else { return };
     let given = |key: &str| arguments.get(key).is_some_and(|v| !v.is_null());
-    if given("browser") || (!explicit && given("windowOf")) {
+    let window_of = browse_core::TabOptions::window_of(arguments.get("windowOf")).is_ok_and(|w| w.is_some());
+    if given("browser") || (!explicit && window_of) {
         return;
     }
     let picks = match tool {
@@ -151,6 +153,9 @@ mod tests {
         assert_eq!(filled("navigate", json!({ "url": "https://x.test", "windowOf": 4 })), None);
         assert_eq!(filled("tabs", json!({ "action": "new", "windowOf": "work-mail" })), None);
         assert_eq!(filled("navigate", json!({ "url": "https://x.test", "windowOf": null })), Some(json!("work")));
+        // A blank windowOf is no windowOf to the relay, so the default still applies.
+        assert_eq!(filled("navigate", json!({ "url": "https://x.test", "windowOf": "" })), Some(json!("work")));
+        assert_eq!(filled("tabs", json!({ "action": "new", "windowOf": "   " })), Some(json!("work")));
         let mut both = json!({ "action": "new", "windowOf": 4 }).as_object().cloned().unwrap();
         apply("tabs", &mut both, Some("work"), true);
         assert_eq!(both.get("browser"), Some(&json!("work")));
