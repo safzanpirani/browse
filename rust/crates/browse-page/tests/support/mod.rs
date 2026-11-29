@@ -321,8 +321,6 @@ pub struct Harness {
     pub tab: Arc<TabCdp>,
     pub ctx: ToolContext,
     pub tools: Vec<Arc<dyn browse_core::Tool>>,
-    /// The tab's state, which the tools share.
-    pub state: Arc<TabState>,
     pub server: Server,
     pub files: TempDir,
 }
@@ -354,7 +352,7 @@ impl Harness {
         let driver: Arc<dyn TabDriver> = browse_cdp::CdpTabDriver::new(tab.clone());
         let ctx = ToolContext { browser: Arc::new(FakeBrowser { tab: tab.clone(), driver, human, read_only, connected_locally, state: state.clone() }), file_roots: vec![files.0.clone()], in_script: false };
         let server = Server::start().await;
-        Some(Harness { chrome, tab, ctx, tools: browse_page::tools(), state, server, files })
+        Some(Harness { chrome, tab, ctx, tools: browse_page::tools(), server, files })
     }
 
     /// Calls a tool in the harness's tab (`tab` 1 unless the arguments name one; `"tab": null` leaves it out).
