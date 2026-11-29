@@ -375,6 +375,30 @@ async fn a_chosen_id_in_a_direct_browser_is_reused_only_from_that_browser() {
     assert_eq!(fake.opened().len(), 1);
 }
 
+/// `settings` names a browser as opening a tab does: a Chrome extension whose id is `firefox` wins over a direct
+/// driver named Firefox, and only the direct driver itself is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settings_resolve_a_named_browser_as_opening_a_tab_does() {
+    let h = harness().await;
+    let relay = h.handle.relay.clone();
+    relay.st().known.insert("profile-settings".into(), crate::relay::KnownBrowser { id: "firefox".into(), name: "Test Chrome".into() });
+    let socket = pair_with_token(h.handle.port(), &h.paths, "profile-settings").await;
+    let (_seen, events) = fake_extension(socket, 800);
+    events.send(json!({ "method": "ready" })).unwrap();
+    eventually("the extension", || relay.st().links.iter().any(|l| l.connected())).await;
+    let fake = FakeBrowser::new();
+    let entry = register(&relay, &fake).await;
+    assert_eq!((entry.id.as_str(), entry.name.as_str()), ("firefox-2", "Firefox"));
+
+    let tab = text(&serde_json::to_value(tool(&relay, "tabs", json!({ "action": "new", "browser": "firefox" })).await).unwrap())["tab"].as_i64().unwrap();
+    assert!(tab < DIRECT_TAB_BASE, "tabs new picks the extension");
+    let settings = tool(&relay, "settings", json!({ "browser": "firefox" })).await;
+    assert!(!settings.is_error, "{}", super::tool_text(&settings));
+    let refused = tool(&relay, "settings", json!({ "browser": "firefox-2" })).await;
+    assert!(refused.is_error && super::tool_text(&refused).contains("Firefox is driven directly"), "{}", super::tool_text(&refused));
+    assert!(fake.opened().is_empty());
+}
+
 #[tokio::test]
 async fn an_off_list_commit_blanks_a_read_only_direct_tab() {
     let h = harness().await;

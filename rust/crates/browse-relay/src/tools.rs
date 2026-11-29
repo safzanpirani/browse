@@ -411,25 +411,35 @@ impl Tool for SettingsTool {
     async fn call(&self, _ctx: ToolContext, args: Value) -> anyhow::Result<ToolOutput> {
         let relay = relay()?;
         let named = string(&args, "browser");
-        // A browser browse drives directly (a named one, or every connected one when no extension is) has no settings page.
-        let direct: Vec<String> = {
+        // Settings live on the extension's options page. A named browser resolves as opening a tab does (extension id,
+        // then name, then a direct driver); only a directly driven one, or every connected one when no extension is,
+        // has no settings page.
+        let (resolved, refusal) = {
             let st = relay.st();
             match &named {
-                Some(name) => st.driver_by_name(name).filter(|d| d.connected()).map(|d| d.name.clone()).into_iter().collect(),
-                None if st.default_link().is_some_and(|l| l.connected()) => Vec::new(),
-                None => st.drivers.iter().filter(|d| d.connected()).map(|d| d.name.clone()).collect(),
+                Some(name) => match crate::browser::connected_browser(&st, name) {
+                    Some(crate::browser::BrowserRef::Extension(link)) => (Some(link), None),
+                    Some(crate::browser::BrowserRef::Direct(entry)) => (None, Some(format!("; {} is driven directly and has no settings page", entry.name))),
+                    None => (None, None),
+                },
+                None if st.default_link().is_some_and(|l| l.connected()) => (None, None),
+                None => {
+                    let direct: Vec<String> = st.drivers.iter().filter(|d| d.connected()).map(|d| d.name.clone()).collect();
+                    let refusal = (!direct.is_empty()).then(|| format!(", which isn't connected; the connected browser ({}) is driven directly and has no settings page", direct.join(", ")));
+                    (None, refusal)
+                }
             }
         };
-        if !direct.is_empty() {
+        if let Some(refusal) = refusal {
             bail!(
-                "These settings belong to the browse Chrome extension, which isn't connected; the connected browser ({}) is driven directly and has no settings page. For it, set the relay's environment instead: OPENCODE_BROWSER_HUMAN_INPUT (human-like input on/off), OPENCODE_BROWSER_IDLE_TAB_TTL_MS (idle tab cleanup), and the security switches ({}).",
-                direct.join(", "),
+                "These settings belong to the browse Chrome extension{refusal}. For it, set the relay's environment instead: OPENCODE_BROWSER_HUMAN_INPUT (human-like input on/off), OPENCODE_BROWSER_IDLE_TAB_TTL_MS (idle tab cleanup), and the security switches ({}).",
                 crate::settings::SECURITY_VARIABLES.join(", ")
             );
         }
-        let link = match named {
-            Some(name) => relay.link_for(Some(&name)).await?,
-            None => relay.st().default_link().filter(|l| l.connected()).ok_or_else(|| {
+        let link = match (resolved, named) {
+            (Some(link), _) => link,
+            (None, Some(name)) => relay.link_for(Some(&name)).await?,
+            (None, None) => relay.st().default_link().filter(|l| l.connected()).ok_or_else(|| {
                 anyhow!("The browse extension isn't connected, so its settings can't be read or changed. Ask the user to open the browser with the extension; its options page shows whether it's connected.")
             })?,
         };
