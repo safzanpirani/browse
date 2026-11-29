@@ -11,7 +11,8 @@ use serde_json::{Map, Value};
 
 pub const VARIABLE: &str = "OPENCODE_BROWSER_PROFILE";
 
-static SELECTED: OnceLock<Option<String>> = OnceLock::new();
+/// The selected browser, and whether this command's own `--profile` named it (else OPENCODE_BROWSER_PROFILE did).
+static SELECTED: OnceLock<Option<(String, bool)>> = OnceLock::new();
 
 /// `args` without `--profile <name>` / `--profile=<name>`, and the name. Arguments after `--` belong to another
 /// program and are left alone, and so are `browse firefox`'s, whose `--profile` names a Firefox profile.
@@ -70,23 +71,31 @@ fn from_env() -> Option<String> {
 
 /// Records the `--profile` main.rs took from argv; without one, OPENCODE_BROWSER_PROFILE applies.
 pub fn select(profile: Option<String>) {
-    let _ = SELECTED.set(profile.or_else(from_env));
+    let _ = SELECTED.set(profile.map(|p| (p, true)).or_else(|| from_env().map(|p| (p, false))));
 }
 
 /// The browser this process was asked to use, if any.
 pub fn selected() -> Option<&'static str> {
-    SELECTED.get_or_init(from_env).as_deref()
+    SELECTED.get_or_init(|| from_env().map(|p| (p, false))).as_ref().map(|(p, _)| p.as_str())
+}
+
+/// Whether the selected browser came from this command's own `--profile`, not OPENCODE_BROWSER_PROFILE.
+pub fn from_flag() -> bool {
+    SELECTED.get().and_then(Option::as_ref).is_some_and(|(_, flag)| *flag)
 }
 
 /// Gives a call the selected browser where it picks one and names none: a tab it opens (navigate without `tab`,
 /// `tabs new`), the tabs an execute opens, and the settings it reads or changes. Tabs that exist stay in their browser.
-pub fn apply(tool: &str, arguments: &mut Map<String, Value>, browser: Option<&str>) {
+/// A default (`explicit` false: OPENCODE_BROWSER_PROFILE, or an MCP server's profile) also gives way to `windowOf`,
+/// which already picks the browser; an `explicit` one is still sent, so the relay refuses a conflicting pair.
+pub fn apply(tool: &str, arguments: &mut Map<String, Value>, browser: Option<&str>, explicit: bool) {
     let Some(browser) = browser else { return };
-    if arguments.get("browser").is_some_and(|v| !v.is_null()) {
+    let given = |key: &str| arguments.get(key).is_some_and(|v| !v.is_null());
+    if given("browser") || (!explicit && given("windowOf")) {
         return;
     }
     let picks = match tool {
-        "navigate" => arguments.get("tab").is_none_or(Value::is_null),
+        "navigate" => !given("tab"),
         "tabs" => arguments.get("action").and_then(Value::as_str) == Some("new"),
         "execute" | "settings" => true,
         _ => false,
@@ -127,7 +136,7 @@ mod tests {
     fn only_calls_that_pick_a_browser_get_it() {
         let filled = |tool: &str, args: Value| {
             let mut map = args.as_object().cloned().unwrap();
-            apply(tool, &mut map, Some("work"));
+            apply(tool, &mut map, Some("work"), false);
             map.get("browser").cloned()
         };
         assert_eq!(filled("navigate", json!({ "url": "https://x.test" })), Some(json!("work")));
@@ -138,8 +147,15 @@ mod tests {
         assert_eq!(filled("settings", json!({})), Some(json!("work")));
         assert_eq!(filled("snapshot", json!({ "tab": 4 })), None);
         assert_eq!(filled("navigate", json!({ "browser": "patty" })), Some(json!("patty")));
+        // windowOf already picks the browser: a default gives way, a --profile on the same command doesn't.
+        assert_eq!(filled("navigate", json!({ "url": "https://x.test", "windowOf": 4 })), None);
+        assert_eq!(filled("tabs", json!({ "action": "new", "windowOf": "work-mail" })), None);
+        assert_eq!(filled("navigate", json!({ "url": "https://x.test", "windowOf": null })), Some(json!("work")));
+        let mut both = json!({ "action": "new", "windowOf": 4 }).as_object().cloned().unwrap();
+        apply("tabs", &mut both, Some("work"), true);
+        assert_eq!(both.get("browser"), Some(&json!("work")));
         let mut untouched = Map::new();
-        apply("navigate", &mut untouched, None);
+        apply("navigate", &mut untouched, None, false);
         assert!(untouched.is_empty());
     }
 }

@@ -22,8 +22,10 @@ It works in Chrome, Edge, Brave, Arc, Helium, Vivaldi, Opera and Chromium.
 
 - `--profile <browser>` on any command, or `OPENCODE_BROWSER_PROFILE`: the tabs the command opens (`navigate`, `tabs
   new`, `execute`) and the `settings` it reads go to that paired browser. `browse --profile work mcp` does the same
-  for an MCP server. `execute` and `settings` also take `browser` as an argument. `browse firefox` is the exception:
-  its `--profile <name|dir>` is upstream's option for which Firefox profile to drive.
+  for an MCP server. `execute` and `settings` also take `browser` as an argument. A call's `windowOf` picks its browser
+  over `OPENCODE_BROWSER_PROFILE`, an MCP server's `--profile` or an execute's `browser`; a CLI command given both
+  `--profile` and `--windowOf` is refused when they disagree. `browse firefox` is the exception to all of this: its
+  `--profile <name|dir>` is upstream's option for which Firefox profile to drive.
 - `browse find [site] [--json]`: every paired browser, connected or not, with the tabs agents can use in it; with a
   site, the matching tabs and the command to run next. It never starts a relay.
 - `browse stop` stops the relay; `browse restart` restarts it.

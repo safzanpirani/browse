@@ -351,6 +351,11 @@ async fn the_execute_browser_goes_to_calls_that_open_tabs() {
     assert!(returned(&existing, "none"), "{existing}");
     let (default, _) = run_in(&context(), json!({ "code": "const r = await browse.navigate({ url: 'https://example.com/' }); return r.browser ?? 'none'" })).await;
     assert!(returned(&default, "none"), "{default}");
+    // windowOf picks the browser itself; one that also names a browser keeps it, for the relay to judge the pair.
+    let (beside, _) = run_in(&context(), json!({ "code": "const r = await browse.navigate({ url: 'https://example.com/', windowOf: 7 }); return r.browser ?? 'none'", "browser": "work" })).await;
+    assert!(returned(&beside, "none"), "{beside}");
+    let (both, _) = run_in(&context(), json!({ "code": "const r = await browse.navigate({ url: 'https://example.com/', windowOf: 7, browser: 'patty' }); return r.browser", "browser": "work" })).await;
+    assert!(returned(&both, "patty"), "{both}");
 }
 
 #[tokio::test]
