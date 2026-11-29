@@ -277,7 +277,13 @@ pub fn definition(name: &str, command: &str, args: &[String], port: Option<u16>)
         _ => json!({ "command": command, "args": args }),
     };
     if let (Some(port), Some(key)) = (port, env_key(name)) {
-        server[key] = json!({ "OPENCODE_BROWSER_PORT": port.to_string() });
+        // Beside what the entry's environment already holds (omp's marker), not in its place.
+        match server.get_mut(key).and_then(Value::as_object_mut) {
+            Some(env) => {
+                env.insert("OPENCODE_BROWSER_PORT".into(), json!(port.to_string()));
+            }
+            None => server[key] = json!({ "OPENCODE_BROWSER_PORT": port.to_string() }),
+        }
     }
     server
 }

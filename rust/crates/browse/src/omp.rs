@@ -317,6 +317,9 @@ mod tests {
     fn omp_mcp_entries_are_ours_only_with_the_marker() {
         use crate::agents::{Edit, decide, definition};
         let expected = definition("omp", "/home/u/.local/bin/browse", &["mcp".to_owned()], None);
+        // A pinned relay port joins the marker in the entry's environment, so uninstall still knows the entry.
+        let pinned = definition("omp", "/home/u/.local/bin/browse", &["mcp".to_owned()], Some(19990));
+        assert_eq!(pinned["env"], serde_json::json!({ "OPENCODE_BROWSER_RUNTIME": "browse-rust", "OPENCODE_BROWSER_PORT": "19990" }));
         // Someone's own `node .../cli.mjs mcp` named browse is not this install's.
         let theirs = serde_json::json!({ "command": "node", "args": ["/x/cli.mjs", "mcp"] });
         assert_eq!(decide(Some(&theirs), &expected, false).0, Edit::Conflict);
