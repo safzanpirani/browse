@@ -17,7 +17,7 @@ It works in Chrome, Edge, Brave, Arc, Helium, Vivaldi, Opera and Chromium.
 ## This fork (omp)
 
 `safzanpirani/browse` branch `omp-rust` is upstream's Rust browse plus what Safzan's omp agents use. It versions itself
-`<upstream>-omp.<n>` (now `0.1.5-omp.1`; the extension says `0.1.5.1`), never updates itself from the release service
+`<upstream>-omp.<n>` (now `0.1.5-omp.2`; the extension says `0.1.5.2`), never updates itself from the release service
 (that would install upstream's build), and has an orange-bordered icon so it can't be mistaken for the store build.
 
 - `--profile <browser>` on any command, or `OPENCODE_BROWSER_PROFILE`: the tabs the command opens (`navigate`, `tabs
