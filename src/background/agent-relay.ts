@@ -12,8 +12,10 @@ import {
 } from "../agent-relay/protocol"
 import {
   HUMAN_INPUT_KEY,
+  LABS_PDF_KEY,
   MUTE_TABS_KEY,
   humanInput,
+  labToggle,
   muteTabs,
   RELAY_ADDRESS_KEY,
   type AgentRelayState,
@@ -48,6 +50,7 @@ import { installPopupAdoption } from "./agent-relay/popups"
 import { DebuggerHub } from "./debugger-hub"
 import { DebuggingBarNotice } from "./debugging-bar-notice"
 import { HandoffNotice } from "./handoff-notice"
+import { PageScripts } from "./page-scripts"
 import { TabCleanup } from "./tab-cleanup"
 import { ToolbarNotice } from "./toolbar-notice"
 
@@ -300,11 +303,12 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
   // The relay-side settings apply as soon as they change; the relay answers with what its environment fixes.
   const sendSettings = async () => {
     if (!open()) return
-    const stored = await chrome.storage.local.get([HUMAN_INPUT_KEY])
+    const stored = await chrome.storage.local.get([HUMAN_INPUT_KEY, LABS_PDF_KEY])
     const settings: RelaySettings = {
       humanInput: humanInput(stored[HUMAN_INPUT_KEY]),
+      labs: { pdf: labToggle(stored[LABS_PDF_KEY]) },
     }
-    log.add("settings", settings)
+    log.add("settings", { humanInput: settings.humanInput, labsPdf: settings.labs.pdf })
     send({ method: "settings", params: settings })
   }
 
@@ -580,10 +584,12 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
   chrome.runtime.onStartup.addListener(grouping.onBrowserStartup)
   chrome.tabs.onDetached.addListener(() => grouping.recountShared())
   // Never close a tab while its agent runs a script on it, waits for the user there, or records it.
-  TabCleanup.guard((tabId) => {
+  const busy = (tabId: number) => {
     const state = pageStatuses.get(tabId)?.state
     return state === "waiting" || state === "running"
-  })
+  }
+  TabCleanup.guard(busy)
+  PageScripts.keepWhileBusy(busy)
   AgentGroups.keepOpenWhile((tabId) => pageStatuses.get(tabId)?.state === "waiting")
   const tabRemoved = (tabId: number) => {
     canceledAgentTabs.delete(tabId)
@@ -605,7 +611,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     if (alarm.name === ALARM) void connect("alarm")
   })
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === "local" && HUMAN_INPUT_KEY in changes) void sendSettings()
+    if (area === "local" && (HUMAN_INPUT_KEY in changes || LABS_PDF_KEY in changes)) void sendSettings()
     if (area === "local" && MUTE_TABS_KEY in changes)
       void TabCleanup.setMuted(muteTabs(changes[MUTE_TABS_KEY]?.newValue) === "on").catch(() => undefined)
   })
@@ -691,13 +697,15 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
       if (!isJsonObject(message)) return undefined
       const tabId = sender.tab?.id
       if (message.action === "page-status.ready") {
-        if (typeof tabId === "number" && relayTabs.has(tabId)) {
+        if (typeof tabId === "number") {
+          // A tab whose debugger another extension's frame detached (the relay keeps it) still waits for its status;
+          // only a tab the extension still holds is asked for one.
           const page = pageStatuses.get(tabId)
           if (page)
             void chrome.tabs
               .sendMessage(tabId, { action: "page-status.set", status: HandoffNotice.forPage(tabId, page) })
               .catch(() => undefined)
-          send({ method: "pageStatus.requested", params: { tabId } })
+          if (relayTabs.has(tabId)) send({ method: "pageStatus.requested", params: { tabId } })
         }
         return false
       }

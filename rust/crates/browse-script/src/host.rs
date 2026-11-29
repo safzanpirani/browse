@@ -308,6 +308,11 @@ async fn run_async(ctx: ToolContext, tools: Arc<HashMap<String, Arc<dyn Tool>>>,
             if output.is_error {
                 return Err(if text.is_empty() { format!("{name} failed") } else { text });
             }
+            // A result cut to fit the agent's context (eval over its cap) would reach the script as broken JSON text
+            // with a marker inside: fail the call instead, so nothing is silently saved or used half.
+            if let Some(note) = output.structured_content.as_ref().and_then(|s| s.get("truncated")).and_then(Value::as_str) {
+                return Err(format!("{name}: {note} (a script gets the whole result or this error; for a large value, slice it in the page and call once per part)"));
+            }
             let images: Vec<Value> = output
                 .content
                 .iter()
@@ -315,15 +320,11 @@ async fn run_async(ctx: ToolContext, tools: Arc<HashMap<String, Arc<dyn Tool>>>,
                 .collect();
             Ok(json!({ "tool": name, "text": text, "images": images }))
         }
-        // `page.bringToFront()`: through the tab's Cdp, so TabCdp::send applies the relay's guardrails (the
-        // foreground switch and the tab's read-only option) before anything reaches Chrome.
+        // `page.bringToFront()`: through the browser's guarded path, so a refusal (a read-only tab, or the relay's
+        // foreground switch off) comes back here as an error the prelude reports as a warning.
         "foreground" => {
             let tab = tab_argument(&ctx, &payload).map_err(|e| format!("{e:#}"))?;
-            let cdp = ctx.browser.cdp(tab).await.map_err(|e| format!("{e:#}"))?;
-            cdp.send("Page.bringToFront", json!({}), None)
-                .await
-                .map(|_| Value::Null)
-                .map_err(|e| e.to_string())
+            ctx.browser.bring_to_front(tab).await.map(|_| Value::Null).map_err(|e| format!("{e:#}"))
         }
         "sleep" => {
             let ms = payload["ms"].as_f64().unwrap_or(0.0).clamp(0.0, 24.0 * 3600.0 * 1000.0);

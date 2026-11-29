@@ -69,6 +69,7 @@ pub fn browsers() -> Vec<Browser> {
             Browser { name: "Brave", user_data: local.join("BraveSoftware/Brave-Browser/User Data"), launch: installs("BraveSoftware\\Brave-Browser\\Application\\brave.exe") },
             Browser { name: "Opera", user_data: roaming.join("Opera Software/Opera Stable"), launch: installs("Programs\\Opera\\opera.exe") },
             Browser { name: "Vivaldi", user_data: local.join("Vivaldi/User Data"), launch: installs("Vivaldi\\Application\\vivaldi.exe") },
+            Browser { name: "Helium", user_data: local.join("imput/Helium/User Data"), launch: installs("imput\\Helium\\Application\\chrome.exe") },
         ];
     }
     let config = crate::setup::config_home();
@@ -121,6 +122,15 @@ pub fn detect(browsers: &[Browser]) -> Vec<Match> {
         }
     }
     found
+}
+
+/// The browsers here with a profile that has the extension enabled, for the relay to tell whether a hello saying
+/// "Chrome" came from Helium (which says it is Chrome).
+pub fn with_extension() -> Vec<String> {
+    let all = browsers();
+    let mut names: Vec<String> = detect(&all).into_iter().filter(|m| m.enabled).map(|m| all[m.browser].name.to_string()).collect();
+    names.dedup();
+    names
 }
 
 pub fn on_path(name: &str) -> Option<PathBuf> {

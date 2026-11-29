@@ -60,18 +60,10 @@
     toJSON() { return { type: "image", mimeType: this.mimeType, size: this.size } }
   }
 
-  // The eval tool cuts a value that is too big for an agent's context and marks the cut. A script gets the whole
-  // value, but if it ever gets a marked one, say so: half JSON parsed into text silently is worse than an error.
-  const cutOff = /\n… \[truncated: the result is (\d+) characters; return less, or pick the fields you need\]$/
   function toolValue(result) {
     let value = result.text
     if (typeof value === "string" && value.length) {
-      try {
-        value = JSON.parse(value)
-      } catch {
-        const cut = value.match(cutOff)
-        if (cut) throw makeError(`browse cut this result off before the script could read it: it is ${cut[1]} characters, and only part of it arrived`)
-      }
+      try { value = JSON.parse(value) } catch {}
     } else value = undefined
     const images = (result.images || []).map((info) => new BrowseImage(info))
     if (!images.length) return value
@@ -220,6 +212,20 @@
   }
   const box = (arg) => (arg === undefined ? {} : { v: arg })
 
+  /** One setInputFiles entry as the upload tool takes it: a path, or { name, data } with base64 data. */
+  function uploadPayload(file) {
+    if (typeof file === "string") return file
+    const takes = "setInputFiles takes file paths, { name, buffer } with a Uint8Array or ArrayBuffer, or { name, data } with base64 data"
+    if (!file || typeof file !== "object" || typeof file.name !== "string" || !file.name) throw new Error(takes)
+    let data
+    if (typeof file.buffer === "string") throw new Error("setInputFiles: buffer must be bytes; pass base64 as data instead")
+    else if (file.buffer instanceof ArrayBuffer) data = bytesToBase64(new Uint8Array(file.buffer))
+    else if (ArrayBuffer.isView(file.buffer)) data = bytesToBase64(new Uint8Array(file.buffer.buffer, file.buffer.byteOffset, file.buffer.byteLength))
+    else if (typeof file.data === "string") data = file.data
+    else throw new Error(takes)
+    return clean({ name: file.name, data, mimeType: file.mimeType, lastModified: file.lastModified === undefined ? Date.now() : file.lastModified })
+  }
+
   // ---------------------------------------------------------------- locators
 
   const pageOf = Symbol("page")
@@ -283,10 +289,7 @@
       return result && Array.isArray(result.selected) ? result.selected : result
     }
     setInputFiles(files, options = {}) {
-      const list = (Array.isArray(files) ? files : [files]).map((file) => {
-        if (typeof file === "string") return file
-        throw new Error("setInputFiles takes file paths; write the content with files.write(name, data) first and pass the path it returns")
-      })
+      const list = (Array.isArray(files) ? files : [files]).map(uploadPayload)
       return tool("upload", this._target({ files: list, timeout: this._timeout(options) }))
     }
     async evaluate(fn, arg, options = {}) {
@@ -370,6 +373,14 @@
     FrameLocator.prototype[name] = function (...args) { return this._inner(build(...args)) }
   }
 
+  // A Playwright page.pdf() length (a number of CSS pixels, or a string in px, in, cm or mm) in inches.
+  function inches(value, name) {
+    if (value === undefined || value === null || value === "") return undefined
+    const match = /^\s*([0-9]*\.?[0-9]+)\s*(px|in|cm|mm)?\s*$/.exec(String(value))
+    if (!match) throw makeError(`page.pdf(): ${name} must be a number of pixels or a length like "1in", "2cm", "10mm" or "96px"`)
+    const per = { px: 96, in: 1, cm: 2.54, mm: 25.4 }[match[2] || "px"]
+    return Number(match[1]) / per
+  }
   function unsupported(name, instead) {
     throw new Error(`${name} is not supported in browse's execute; ${instead}`)
   }
@@ -540,7 +551,10 @@
         await sleep(interval)
       }
     }
-    waitForEvent(event) { unsupported(`page.waitForEvent(${JSON.stringify(event)})`, "wait for what the event changes instead (page.waitForURL, locator.waitFor, browse.wait_for)") }
+    waitForEvent(event) {
+      if (event === "filechooser") unsupported(`page.waitForEvent(${JSON.stringify(event)})`, `call setInputFiles on the button that opens the chooser instead (page.locator("#attach").setInputFiles(path) or browse.upload({ selector, files }))`)
+      unsupported(`page.waitForEvent(${JSON.stringify(event)})`, "wait for what the event changes instead (page.waitForURL, locator.waitFor, browse.wait_for)")
+    }
     waitForResponse() { unsupported("page.waitForResponse", "use network.start() before the action and network.stop() after it") }
     waitForRequest() { unsupported("page.waitForRequest", "use network.start() before the action and network.stop() after it") }
 
@@ -557,6 +571,7 @@
         warn(`page.on("dialog") handlers aren't called in execute: dialogs on the tab are now ${answer}ed automatically (browse.dialog({ auto: "off" }) stops it)`)
         return this
       }
+      if (event === "filechooser") unsupported(`page.on(${JSON.stringify(event)})`, `call setInputFiles on the button that opens the chooser instead (page.locator("#attach").setInputFiles(path) or browse.upload({ selector, files }))`)
       if (event === "console" || event === "pageerror") unsupported(`page.on(${JSON.stringify(event)})`, "use pageConsole.start(), then pageConsole.read()")
       if (event === "request" || event === "response" || event === "requestfinished") unsupported(`page.on(${JSON.stringify(event)})`, "use network.start() and network.stop()")
       unsupported(`page.on(${JSON.stringify(event)})`, "events aren't available; poll for the change instead")
@@ -585,7 +600,13 @@
       this._closed = true
     }
     async pause() { warn("page.pause() does nothing in execute; use handoff() to let the user act") }
-    pdf() { unsupported("page.pdf()", "take page.screenshot({ fullPage: true }) instead") }
+    // browse Labs: the pdf tool refuses (pointing to a full-page screenshot) unless the user turned it on.
+    async pdf(options = {}) {
+      if (!options.path) throw makeError("page.pdf(): pass path, where to save the PDF (it isn't returned as bytes)")
+      if (options.headerTemplate || options.footerTemplate || options.displayHeaderFooter || options.outline || options.tagged) warn("page.pdf: headers, footers, outline and tagged are ignored")
+      const margin = options.margin && Object.fromEntries(["top", "right", "bottom", "left"].map((side) => [side, inches(options.margin[side], `margin.${side}`)]))
+      return tool("pdf", this._args({ path: options.path, format: options.format, width: inches(options.width, "width"), height: inches(options.height, "height"), landscape: options.landscape, margin, scale: options.scale, printBackground: options.printBackground, pageRanges: options.pageRanges || undefined, preferCSSPageSize: options.preferCSSPageSize }))
+    }
     route() { unsupported("page.route()", "requests can't be intercepted; use network.start() to observe them") }
     unroute() { return Promise.resolve() }
     setExtraHTTPHeaders() { unsupported("page.setExtraHTTPHeaders()", "headers can't be changed") }
@@ -671,7 +692,10 @@
     setOffline(offline) { return tool("emulate", defaultPage._args({ offline: !!offline })) },
     route() { unsupported("context.route()", "requests can't be intercepted; use network.start() to observe them") },
     on(event) { unsupported(`context.on(${JSON.stringify(event)})`, "events aren't available; list tabs with context.pages()") },
-    waitForEvent(event) { unsupported(`context.waitForEvent(${JSON.stringify(event)})`, "poll context.pages() instead") },
+    waitForEvent(event) {
+      if (event === "filechooser") unsupported(`context.waitForEvent(${JSON.stringify(event)})`, `call setInputFiles on the button that opens the chooser instead (page.locator("#attach").setInputFiles(path) or browse.upload({ selector, files }))`)
+      unsupported(`context.waitForEvent(${JSON.stringify(event)})`, "poll context.pages() instead")
+    },
     setDefaultTimeout(ms) { defaultPage._timeout = ms },
     setDefaultNavigationTimeout(ms) { defaultPage._navigationTimeout = ms },
     addInitScript() { unsupported("context.addInitScript()", "pages could see it; run page.evaluate() after navigating instead") },
@@ -752,11 +776,11 @@
     if (value && (value.ref || value.selector)) return { ref: value.ref, selector: value.selector }
     throw new TypeError("expected a locator, a selector or a ref")
   }
-  const fillInput = (targetValue, value) => tool("fill", defaultPage._args({ ...inputTarget(targetValue), value: String(value) }))
-  const fillInputs = (page, fields) => {
-    if (Array.isArray(page)) { fields = page; page = defaultPage }
+  const fillInput = (targetValue, value, options = {}) => tool("fill", defaultPage._args({ ...inputTarget(targetValue), value: String(value), force: options.force }))
+  const fillInputs = (page, fields, options = {}) => {
+    if (Array.isArray(page)) { options = fields || {}; fields = page; page = defaultPage }
     const list = fields.map((field) => clean({ ...inputTarget(field.target ?? field.locator ?? field), value: field.value === undefined ? undefined : String(field.value), checked: field.checked }))
-    return tool("fill", (page instanceof Page ? page : defaultPage)._args({ fields: list }))
+    return tool("fill", (page instanceof Page ? page : defaultPage)._args({ fields: list, force: options.force }))
   }
 
   const fileInfo = () => hostSync("files", { op: "info" })

@@ -53,10 +53,10 @@ struct ExecuteTool {
     tools: Arc<HashMap<String, Arc<dyn Tool>>>,
 }
 
-pub const DESCRIPTION: &str = "Run JavaScript that drives the browser: the user's real Chrome-family browser, through the browse extension. The code is an async function body (a single expression is returned; `return` a value to get it back) running in a small sandboxed JavaScript engine on the relay: no Node, no require/import, no fs, process or fetch (fetch belongs to the page: use page.evaluate). Synchronous code stops after about 2 seconds without an await. The result has the returned value (JSON, or the string as is), console output, warnings, and what happened to the page (URL changes, navigations, handoffs, a bot challenge: hand interactive ones to the user with handoff(), never solve or retry-loop them). Return a screenshot (`return await page.screenshot()`) to see it. Tabs are the handle: without `tab`, `page.goto(url)` opens a new tab; the result starts with `tab: <id>`, which you pass as `tab` to the next execute to continue there (with the same `state`). Close tabs you opened when you're done (`page.close()`).";
+pub const DESCRIPTION: &str = "Run JavaScript that drives the browser: the user's real Chrome-family browser, through the browse extension. The code is an async function body (a single expression is returned; `return` a value to get it back) running in a small sandboxed JavaScript engine on the relay: no Node, no require/import, no fs, process or fetch (fetch belongs to the page: use page.evaluate). Synchronous code stops after about 2 seconds without an await. The result has the returned value (JSON, or the string as is), console output, warnings, and what happened to the page (URL changes, navigations, handoffs, a bot challenge: try solving an interactive one first and hand it off with handoff() if it doesn't clear, never retry-loop a blocked site). Return a screenshot (`return await page.screenshot()`) to see it. Tabs are the handle: without `tab`, `page.goto(url)` opens a new tab; the result starts with `tab: <id>`, which you pass as `tab` to the next execute to continue there (with the same `state`). Close tabs you opened when you're done (`page.close()`).";
 
 const CODE_DESCRIPTION: &str = "JavaScript (an async function body). Globals:
-- page: a Playwright-style Page for the tab passed as `tab`; without one it has no tab until its first goto(url), which opens a new tab. goto(url, {waitUntil, timeout}), url(), title(), content(), evaluate(fn | string, arg), $eval/$$eval, waitForTimeout/Selector/URL/LoadState/Function, click/fill/type/press/hover/selectOption/check/uncheck(selector, ...), locator(selector), getByRole/Text/Label/Placeholder/TestId/AltText/Title, frameLocator, keyboard.press/type, mouse.click/move/wheel, screenshot({path, fullPage}), goBack/goForward/reload, setViewportSize, close(). Locators: click, dblclick, fill, clear, type, pressSequentially, press, hover, check, uncheck, selectOption, setInputFiles, textContent, innerText, innerHTML, inputValue, getAttribute, isVisible/Hidden/Checked/Enabled/Disabled, count, all, first, last, nth, filter, locator, getBy*, waitFor, evaluate, evaluateAll, allTextContents, boundingBox, screenshot, dragTo. Selectors are CSS or Playwright selectors (role=button[name=\"Save\"], text=Sign in, >> nth=0, iframe >> frame >> ...). Locators are strict: one element.
+- page: a Playwright-style Page for the tab passed as `tab`; without one it has no tab until its first goto(url), which opens a new tab. goto(url, {waitUntil, timeout}), url(), title(), content(), evaluate(fn | string, arg), $eval/$$eval, waitForTimeout/Selector/URL/LoadState/Function, click/fill/type/press/hover/selectOption/check/uncheck(selector, ...), locator(selector), getByRole/Text/Label/Placeholder/TestId/AltText/Title, frameLocator, keyboard.press/type, mouse.click/move/wheel, screenshot({path, fullPage}), goBack/goForward/reload, setViewportSize, close(). Locators: click, dblclick, fill, clear, type, pressSequentially, press, hover, check, uncheck, selectOption, setInputFiles, textContent, innerText, innerHTML, inputValue, getAttribute, isVisible/Hidden/Checked/Enabled/Disabled, count, all, first, last, nth, filter, locator, getBy*, waitFor, evaluate, evaluateAll, allTextContents, boundingBox, screenshot, dragTo. Selectors are CSS or Playwright selectors (role=button[name=\"Save\"], text=Sign in, >> nth=0, iframe >> frame >> ...). Locators are strict: one element. setInputFiles takes paths, { name, buffer } with bytes, or { name, data } with base64 for files not on this machine.
 - context.newPage() (a new tab), context.pages() (the tabs this execute works in and their popups); context.cookies(urls?) (the cookies of `page`'s tab for its own hosts, httpOnly included, like Playwright's); browser.contexts().
 - snapshot(options?) → a compact outline with refs (options: find, diff, delta, interactive, within, mode: \"aria\"); ref(\"e12\") → a locator for a snapshot ref. Prefer snapshot + ref over guessing selectors.
 - handoff(message, {timeoutMs?, start?}) when only the user can proceed (login, 2FA, captcha, payment); demonstrate(message) to watch the user do a flow.
@@ -83,6 +83,7 @@ impl Tool for ExecuteTool {
                 "required": ["code"],
                 "additionalProperties": false,
             }),
+            output_schema: None,
         }
     }
 
@@ -234,7 +235,7 @@ fn render(outcome: host::Outcome, mut warnings: Vec<String>, tab: Option<TabId>,
             attached += 1;
         }
     }
-    ToolOutput { content, is_error }
+    ToolOutput { content, is_error, structured_content: None }
 }
 
 fn aftermath_line(after: &host::Aftermath) -> Option<String> {
@@ -266,7 +267,7 @@ fn aftermath_line(after: &host::Aftermath) -> Option<String> {
         lines.push(format!("Page: {}", parts.join("; ")));
     }
     if let Some(challenge) = &after.challenge {
-        lines.push(format!("Challenge: {challenge} (an interactive one needs handoff(); never solve or retry-loop it)"));
+        lines.push(format!("Challenge: {challenge} (try solving an interactive one first, hand off with handoff() if it doesn't clear; never retry-loop it)"));
     }
     (!lines.is_empty()).then(|| lines.join("\n"))
 }

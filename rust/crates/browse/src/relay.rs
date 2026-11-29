@@ -18,45 +18,61 @@ pub enum Probe {
 }
 
 /// What one `/version` answer means.
-enum Answer {
+pub(crate) enum Answer {
     Browse(Value),
     Starting,
     Other,
 }
 
-/// What one `/version` answer means for `probe`. A browse relay sends `buildId` and `startedAt` beside `version`,
-/// `instanceId` and `shutdownProtocol`; another product's server (Playwriter 0.12.0 answers `version`, `pid`,
-/// `instanceId`, `activeExecutes`) does not, and must read as foreign so a relay can take a fallback port.
 fn answer(status: u16, body: &[u8]) -> Answer {
     match serde_json::from_slice::<Value>(body) {
-        Ok(version) if status == 200 && browse_relay::client::is_relay_version(&version) => Answer::Browse(version),
-        // A relay still starting up answers 503 with this code; any other 503 is another program.
+        Ok(version) if status == 200 && browse_relay::protocol::is_browse_version(&version) => Answer::Browse(version),
+        // A browse relay still starting answers 503 with this code; any other 503 is another program holding the port.
         Ok(version) if status == 503 && version["code"].as_str() == Some("relay-starting") => Answer::Starting,
         _ => Answer::Other,
     }
 }
 
-pub fn probe() -> Probe {
+/// One open `/version` answer at `endpoint`, with transport errors left for the caller to judge. A stop keeps this
+/// apart from a complete reply: a relay that reset or stalled may still be shutting down, unlike one that answered.
+pub(crate) fn answer_at(endpoint: &str, timeout: Duration) -> Result<Answer, http::Error> {
+    let response = http::request(endpoint, "GET", "/version", &[], None, Some(timeout))?;
+    Ok(answer(response.status, &response.body))
+}
+
+/// One endpoint and what answers its open `/version` there. A stop keeps both, so its token and its wait stay on
+/// the relay it verified.
+pub(crate) fn probe_endpoint() -> (String, Probe) {
     let endpoint = relay_api::endpoint();
-    match http::request(&endpoint, "GET", "/version", &[], None, Some(Duration::from_secs(5))) {
+    let probe = probe_at(&endpoint);
+    (endpoint, probe)
+}
+
+pub fn probe() -> Probe {
+    probe_endpoint().1
+}
+
+/// What answers a relay's open `/version` at `endpoint`. A handover passes the endpoint `/shutdown` went to: resolving
+/// it again after the old relay deletes relay.json falls back to the default port, where another program may answer.
+pub fn probe_at(endpoint: &str) -> Probe {
+    match answer_at(endpoint, Duration::from_secs(5)) {
         Err(http::Error::Unreachable(_)) => Probe::Absent,
         Err(error) => Probe::Foreign(format!("{endpoint} didn't answer /version: {error}")),
-        Ok(response) => match answer(response.status, &response.body) {
-            Answer::Browse(version) => Probe::Running(version),
-            Answer::Starting => Probe::Absent,
-            Answer::Other => Probe::Foreign(format!(
-                "port {} is in use by another program, so the browse relay can't start there. Stop that program, or pick another port for browse with OPENCODE_BROWSER_PORT (set it where your agent starts, then restart the agent)",
-                endpoint.rsplit(':').next().unwrap_or("")
-            )),
-        },
+        Ok(Answer::Browse(version)) => Probe::Running(version),
+        Ok(Answer::Starting) => Probe::Absent,
+        Ok(Answer::Other) => Probe::Foreign(format!(
+            "port {} is in use by another program, so the browse relay can't start there. Stop that program, or pick another port for browse with OPENCODE_BROWSER_PORT (set it where your agent starts, then restart the agent)",
+            endpoint.rsplit(':').next().unwrap_or("")
+        )),
     }
 }
 
 /// The running relay's /version, starting one when none is listening.
 pub fn ensure() -> anyhow::Result<Value> {
-    match probe() {
+    let (endpoint, found) = probe_endpoint();
+    match found {
         // A relay of the TypeScript browse can't serve this build: hand over to this one.
-        Probe::Running(version) if crate::legacy::is_legacy(&version) => crate::legacy::stop(&version, false)?,
+        Probe::Running(version) if crate::legacy::is_legacy(&version) => crate::legacy::stop(&endpoint, &version, false)?,
         Probe::Running(version) => return Ok(version),
         // Another program's server on the default port: a relay that may choose its port takes a free fallback one.
         Probe::Foreign(message) if browse_relay::port::pinned() => bail!(message),
@@ -77,25 +93,35 @@ pub fn ensure() -> anyhow::Result<Value> {
     }
 }
 
+/// The relay pid from its `/version`, when it is safe to signal: a positive `i32` and not this process. Parsing
+/// through `i32` first keeps a bogus huge pid from wrapping into a negative kill target.
+pub(crate) fn stop_pid(version: &Value) -> Option<u32> {
+    let pid = version.get("pid").and_then(Value::as_u64).and_then(|pid| i32::try_from(pid).ok()).filter(|pid| *pid > 0)?;
+    let pid = u32::try_from(pid).ok()?;
+    (pid != std::process::id()).then_some(pid)
+}
+
 /// Stops a running relay and waits until it's done: the tab registry and shutdown log are written before relay.json
 /// goes. Agent tabs stay open and the next relay takes them back.
 pub fn stop() -> anyhow::Result<bool> {
-    let version = match probe() {
+    let (endpoint, found) = probe_endpoint();
+    let version = match found {
         Probe::Running(version) => version,
         _ => return Ok(false),
     };
     if crate::legacy::is_legacy(&version) {
-        crate::legacy::stop(&version, true)?;
+        crate::legacy::stop(&endpoint, &version, true)?;
         return Ok(true);
     }
     let instance = version.get("instanceId").and_then(Value::as_str).unwrap_or_default().to_owned();
-    let pid = version.get("pid").and_then(Value::as_u64).and_then(|pid| u32::try_from(pid).ok()).filter(|pid| *pid > 0 && *pid != std::process::id());
+    let pid = stop_pid(&version);
     let paths = relay_api::paths();
     let configured = browse_relay::port::configured_port();
     // The relay removes relay.json after its final tab write and shutdown log (serve.rs). While it still names this
     // instance, the files it writes as it exits may still come, so uninstall can't delete browse's folders yet.
     let recorded = browse_relay::port::read_relay_state(&paths, configured).is_some_and(|state| state.instance_id == instance);
-    match send("POST", "/shutdown", &[], Some(b"{}"), Some(Duration::from_secs(10))) {
+    let auth = format!("Bearer {}", relay_api::token().unwrap_or_default());
+    match http::request(&endpoint, "POST", "/shutdown", &[("Authorization", auth.as_str())], Some(b"{}"), Some(Duration::from_secs(10))) {
         Ok(response) if (200..300).contains(&response.status) => {}
         // It stopped before answering: wait for it to finish with its files below.
         Err(http::Error::Unreachable(_)) => {}
@@ -104,7 +130,7 @@ pub fn stop() -> anyhow::Result<bool> {
     }
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        let answering = matches!(probe(), Probe::Running(v) if v.get("instanceId").and_then(Value::as_str) == Some(instance.as_str()));
+        let answering = matches!(probe_at(&endpoint), Probe::Running(v) if v.get("instanceId").and_then(Value::as_str) == Some(instance.as_str()));
         // relay.json is the relay's last write (serve.rs), so while it still names this instance the relay may still be
         // writing the tab registry and shutdown log. Without one, only its process going tells us it's done. A pid
         // reused by another process can hold the wait up, but only until the deadline below.
@@ -383,6 +409,27 @@ pub fn extension_status(waiting: bool) -> Option<Value> {
     authorized("GET", "/extension/status", extra, None, Some(Duration::from_secs(10))).ok()
 }
 
+/// `POST /drivers/<action>` (connect, disconnect) on the running relay (started when none is): the HTTP status and the
+/// JSON answer, errors included, so the caller can tell a busy browser from a refused one.
+pub fn drivers(action: &str, body: &Value) -> anyhow::Result<(u16, Value)> {
+    ensure()?;
+    let bytes = serde_json::to_vec(body)?;
+    let response = send("POST", &format!("/drivers/{action}"), &[], Some(&bytes), Some(Duration::from_secs(90)))
+        .map_err(|error| anyhow!("the browse relay at {} failed: {error}", relay_api::endpoint()))?;
+    Ok((response.status, serde_json::from_slice(&response.body).unwrap_or(Value::Null)))
+}
+
+/// `POST /tabs/show` on the running relay: brings a tab with a handoff waiting to the front (`tab` None: the only
+/// one). The HTTP status and the JSON answer, errors included. None when no relay is running: then nothing waits.
+pub fn show_tab(tab: Option<&str>) -> anyhow::Result<Option<(u16, Value)>> {
+    let Probe::Running(_) = probe() else { return Ok(None) };
+    let tab = tab.map(|tab| tab.parse::<i64>().map_or_else(|_| Value::from(tab), Value::from));
+    let bytes = serde_json::to_vec(&serde_json::json!({ "tab": tab }))?;
+    let response = send("POST", "/tabs/show", &[], Some(&bytes), Some(Duration::from_secs(15)))
+        .map_err(|error| anyhow!("the browse relay at {} failed: {error}", relay_api::endpoint()))?;
+    Ok(Some((response.status, serde_json::from_slice(&response.body).unwrap_or(Value::Null))))
+}
+
 /// Drops a revoked browser's connection right away.
 pub fn drop_browser(key: &str) {
     if let Probe::Running(_) = probe() {
@@ -407,7 +454,8 @@ pub fn local_specs() -> Vec<ToolSpec> {
 
 /// A running relay's tools for `client` (authoritative), else this build's, without starting a relay.
 pub fn specs(client: Option<&str>) -> Vec<ToolSpec> {
-    let local = || browse_relay::surface::tools(client, local_specs());
+    // Without a relay no browser says which Labs features are on: they're off.
+    let local = || browse_relay::surface::labs(browse_relay::surface::tools(client, local_specs()), |_| false);
     match probe() {
         Probe::Running(_) => tools(client).unwrap_or_else(|_| local()),
         _ => local(),
@@ -424,9 +472,6 @@ mod tests {
         assert_eq!(client_pid(true), None);
     }
 
-    /// Playwriter 0.12.0's `GET /version`: version, pid and instanceId, but no buildId or startedAt. Reading it as a
-    /// relay made an unpinned start exit "an older browse relay (0.12.0)" instead of taking a fallback port.
-    const PLAYWRITER: &[u8] = br#"{"version":"0.12.0","pid":75049,"instanceId":"6f1c2a44-3b5d-4d6e-9a8f-0c1d2e3f4a5b","activeExecutes":0}"#;
     /// A TypeScript browse relay (0.0.17, which legacy.rs takes over from): no `runtime`, but browse's own shape.
     const OLD_BROWSE: &[u8] = br#"{"version":"0.0.17","buildId":"3f2a1c9d","instanceId":"b1d0c7f0-2f6a-4f43-9d0b-6a1d0f5e8c11","startedAt":"2026-11-01T12:00:00.000Z","pid":4242,"managed":true,"shutdownProtocol":2}"#;
     /// This build's relay.
@@ -434,15 +479,6 @@ mod tests {
 
     fn browse(body: &[u8]) -> bool {
         matches!(answer(200, body), Answer::Browse(_))
-    }
-
-    #[test]
-    fn a_foreign_version_reply_is_not_a_browse_relay() {
-        assert!(!browse(PLAYWRITER));
-        assert!(matches!(answer(200, PLAYWRITER), Answer::Other));
-        // version + instanceId alone is not enough either: every browse relay also sends its build and start time.
-        assert!(!browse(br#"{"version":"0.12.0","instanceId":"6f1c2a44-3b5d-4d6e-9a8f-0c1d2e3f4a5b"}"#));
-        assert!(!browse(br#"{"version":"0.0.9"}"#));
     }
 
     #[test]

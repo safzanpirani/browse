@@ -4,41 +4,22 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use browse_core::{Browser, Cdp, CdpError, CdpEvent, Content, HandoffResult, TabId, TabInfo, TabOptions, TabState, Tool, ToolContext, ToolOutput, ToolSpec};
+use browse_core::{Browser, Content, HandoffResult, TabDriver, TabId, TabInfo, TabOptions, TabState, Tool, ToolContext, ToolOutput, ToolSpec};
 use serde_json::{Value, json};
 
-/// The CDP commands the fake sent, and the refusal it should answer with.
+/// The tabs the fake was asked to bring to the front, and the refusal it should answer with.
 #[derive(Default)]
-struct Recorder {
-    sends: std::sync::Mutex<Vec<(TabId, String)>>,
+struct Front {
+    tabs: std::sync::Mutex<Vec<TabId>>,
     refusal: std::sync::Mutex<Option<String>>,
-}
-
-struct FakeCdp {
-    tab: TabId,
-    recorder: Arc<Recorder>,
-}
-
-#[async_trait]
-impl Cdp for FakeCdp {
-    async fn send(&self, method: &str, _params: Value, _session_id: Option<&str>) -> Result<Value, CdpError> {
-        self.recorder.sends.lock().unwrap().push((self.tab, method.to_string()));
-        match self.recorder.refusal.lock().unwrap().clone() {
-            Some(refusal) => Err(CdpError::Protocol(refusal)),
-            None => Ok(json!({})),
-        }
-    }
-    fn events(&self) -> tokio::sync::broadcast::Receiver<CdpEvent> {
-        tokio::sync::broadcast::channel(1).1
-    }
 }
 
 /// Tab 7 shows example.com; every tab id has its own state.
 #[derive(Default)]
 struct FakeBrowser {
     states: std::sync::Mutex<std::collections::HashMap<TabId, Arc<TabState>>>,
-    /// Some for a test that needs CDP; the plain context refuses it as before.
-    recorder: Option<Arc<Recorder>>,
+    /// Some for a test that needs the front; the plain context refuses it as before.
+    front: Option<Arc<Front>>,
 }
 
 #[async_trait]
@@ -47,14 +28,21 @@ impl Browser for FakeBrowser {
         anyhow::bail!("no tabs here")
     }
     async fn tabs(&self) -> anyhow::Result<Vec<TabInfo>> {
-        Ok(vec![TabInfo { tab: 7, url: "https://example.com/".into(), title: "Example".into(), lent: false, opener: None, chosen: None, last_used: None, busy: false, options: TabOptions::default() }])
+        Ok(vec![TabInfo { tab: 7, url: "https://example.com/".into(), title: "Example".into(), lent: false, opener: None, chosen: None, last_used: None, busy: false, handoff: None, options: TabOptions::default() }])
     }
     async fn close_tab(&self, _: TabId) -> anyhow::Result<()> {
         Ok(())
     }
-    async fn cdp(&self, tab: TabId) -> anyhow::Result<Arc<dyn Cdp>> {
-        let Some(recorder) = &self.recorder else { anyhow::bail!("no cdp here") };
-        Ok(Arc::new(FakeCdp { tab, recorder: recorder.clone() }))
+    async fn tab_driver(&self, _: TabId) -> anyhow::Result<Arc<dyn TabDriver>> {
+        anyhow::bail!("no driver here")
+    }
+    async fn bring_to_front(&self, tab: TabId) -> anyhow::Result<()> {
+        let Some(front) = &self.front else { anyhow::bail!("no front here") };
+        front.tabs.lock().unwrap().push(tab);
+        match front.refusal.lock().unwrap().clone() {
+            Some(refusal) => anyhow::bail!(refusal),
+            None => Ok(()),
+        }
     }
     /// A session cookie, two partitioned ones (same top-level site, one cross-site), and one echoing the tab and urls.
     async fn cookies(&self, tab: TabId, urls: &[String]) -> anyhow::Result<Value> {
@@ -76,27 +64,27 @@ impl Browser for FakeBrowser {
     }
 }
 
-/// `echo` returns its arguments, `fail` fails with `message`, `picture` returns an image, `handoff` waits `ms`.
+/// `echo` returns its arguments, `fail` fails with `message`, `picture` returns an image, `handoff` waits `ms`, `cut`
+/// returns a result cut to fit like an oversized eval's.
 struct Fake(&'static str);
 
 #[async_trait]
 impl Tool for Fake {
     fn spec(&self) -> ToolSpec {
-        ToolSpec { name: self.0.into(), description: String::new(), input_schema: json!({ "type": "object" }) }
+        ToolSpec { name: self.0.into(), description: String::new(), input_schema: json!({ "type": "object" }), output_schema: None }
     }
     async fn call(&self, _ctx: ToolContext, args: Value) -> anyhow::Result<ToolOutput> {
         Ok(match self.0 {
             "echo" => ToolOutput::text(args.to_string()),
             "fail" => ToolOutput::error(args["message"].as_str().unwrap_or("failed").to_string()),
-            "picture" => ToolOutput { content: vec![Content::Image { data: "iVBORw0KGgo=".into(), mime_type: "image/png".into() }], is_error: false },
-            // A JSON value an agent-facing cap cut, and a tool whose result is text, not JSON, that happens to
-            // contain the start of the cut marker.
-            "cut" => ToolOutput::text("{\"value\":\"abc\"}\n… [truncated: the result is 200000 characters; return less, or pick the fields you need]"),
-            "outline" => ToolOutput::text("- heading \"Save\" [ref=e1]\n… [truncated: the result is 5 characters; the page said this"),
+            "picture" => ToolOutput { content: vec![Content::Image { data: "iVBORw0KGgo=".into(), mime_type: "image/png".into() }], is_error: false, structured_content: None },
             // Without a tab, navigate opens tab 7 (in the browser the call names, echoed back).
             "navigate" => ToolOutput::text(json!({ "tab": args.get("tab").cloned().unwrap_or(json!(7)), "url": args["url"], "title": "T", "status": 200, "navigated": true, "browser": args.get("browser") }).to_string()),
             // `tabs new` opens tab 9.
             "tabs" => ToolOutput::text(json!({ "tab": 9 }).to_string()),
+            // Echo the upload args so a test can see what setInputFiles hands the tool.
+            "upload" | "pdf" => ToolOutput::text(args.to_string()),
+            "cut" => ToolOutput { structured_content: Some(json!({ "value": null, "truncated": "the result is 300002 characters" })), ..ToolOutput::text("\"xxxx\n… [truncated: the result is 300002 characters]") },
             "handoff" => {
                 tokio::time::sleep(Duration::from_millis(args["ms"].as_u64().unwrap_or(0))).await;
                 ToolOutput::text(json!({ "outcome": "continued" }).to_string())
@@ -110,14 +98,14 @@ fn context() -> ToolContext {
     ToolContext { browser: Arc::new(FakeBrowser::default()), file_roots: vec![], in_script: false }
 }
 
-fn recorded_context() -> (ToolContext, Arc<Recorder>) {
-    let recorder = Arc::new(Recorder::default());
-    let browser = FakeBrowser { recorder: Some(recorder.clone()), ..Default::default() };
-    (ToolContext { browser: Arc::new(browser), file_roots: vec![], in_script: false }, recorder)
+fn front_context() -> (ToolContext, Arc<Front>) {
+    let front = Arc::new(Front::default());
+    let browser = FakeBrowser { front: Some(front.clone()), ..Default::default() };
+    (ToolContext { browser: Arc::new(browser), file_roots: vec![], in_script: false }, front)
 }
 
 fn execute() -> Arc<dyn Tool> {
-    let fakes: Vec<Arc<dyn Tool>> = ["echo", "fail", "picture", "navigate", "handoff", "cut", "outline", "tabs"].into_iter().map(|n| Arc::new(Fake(n)) as Arc<dyn Tool>).collect();
+    let fakes: Vec<Arc<dyn Tool>> = ["echo", "fail", "picture", "navigate", "handoff", "upload", "cut", "pdf", "tabs"].into_iter().map(|n| Arc::new(Fake(n)) as Arc<dyn Tool>).collect();
     crate::tools(&fakes).remove(0)
 }
 
@@ -195,15 +183,26 @@ async fn tools_and_errors() {
     assert_eq!(ok("page.url()").await, "about:blank", "a page without a tab is blank");
     let fetched = err("await fetch('https://example.com')").await;
     assert!(fetched.contains("page.evaluate"), "{fetched}");
+    // A result cut to fit (eval over its cap) fails the call instead of handing the script the cut JSON text.
+    let cut = err("const r = await browse.cut({}); return r.length").await;
+    assert!(cut.contains("cut: the result is 300002 characters") && cut.contains("call once per part"), "{cut}");
 }
 
-/// A tool result cut by the agent-facing cap must not come back as text that looks like a value. Text results (a
-/// snapshot outline) still do, even one that mentions the start of the marker: only the full marker at the end counts.
 #[tokio::test]
-async fn a_cut_tool_result_throws_and_plain_text_stays_text() {
-    let caught = ok("try { await browse.cut() } catch (e) { return e.message }").await;
-    assert!(caught.contains("cut this result off") && caught.contains("200000"), "{caught}");
-    assert_eq!(ok("return await browse.outline()").await, "- heading \"Save\" [ref=e1]\n… [truncated: the result is 5 characters; the page said this");
+async fn handled_rejections_do_not_warn() {
+    // page.title() rejects before the await attaches (the page has no tab), and the catch still handles it.
+    let caught = ok(r#"try { await page.title() } catch (e) { return "caught: " + e.message.slice(0, 24) }"#).await;
+    assert!(caught.starts_with("caught: page has no tab yet"), "{caught}");
+    assert!(!caught.contains("Warnings:"), "a caught rejection is not a warning: {caught}");
+    let chained = ok(r#"return await page.title().catch((e) => "caught: " + e.message.slice(0, 8))"#).await;
+    assert!(chained.starts_with("caught: page has"), "{chained}");
+    assert!(!chained.contains("Warnings:"), "{chained}");
+
+    // A rejection nothing ever awaits is still reported.
+    let dropped = ok("page.title(); return 'done'").await;
+    assert!(dropped.contains("Unhandled promise rejection: page has no tab yet"), "{dropped}");
+    let rejected = ok("Promise.reject(new Error('boom')); return 'done'").await;
+    assert!(rejected.contains("Unhandled promise rejection: boom"), "{rejected}");
 }
 
 #[tokio::test]
@@ -218,6 +217,48 @@ async fn navigation_and_images() {
     let (_, output) = run_in(&context(), json!({ "code": "await browse.picture(); return 1" })).await;
     assert_eq!(output.content.len(), 1);
     assert_eq!(ok("(await browse.picture()).toString('base64')").await, "iVBORw0KGgo=");
+}
+
+#[tokio::test]
+async fn set_input_files_sends_paths_and_inline_bytes() {
+    let code = r##"
+      const strip = (result) => result.files.map((file) => {
+        if (typeof file === "string") return file
+        const { lastModified, ...rest } = file
+        return rest
+      })
+      const one = await page.setInputFiles("#file", { name: "a.txt", mimeType: "text/plain", buffer: new Uint8Array([104, 105]) })
+      const two = await page.setInputFiles("#file", [
+        { name: "b.bin", buffer: new Uint8Array([0, 1, 2]).buffer },
+        { name: "c.txt", data: "aGVsbG8=" },
+        { name: "d.txt", buffer: new Uint8Array([9, 104, 105]).subarray(1) },
+        "local.txt",
+      ])
+      const three = await page.locator("#file").setInputFiles({ name: "e.txt", data: "IQ==" })
+      return { one: strip(one), two: strip(two), three: strip(three) }
+    "##;
+    let (text, output) = run_in(&context(), json!({ "code": code, "tab": 7 })).await;
+    assert!(!output.is_error, "{text}");
+    let expected = r#"{"one":[{"name":"a.txt","data":"aGk=","mimeType":"text/plain"}],"two":[{"name":"b.bin","data":"AAEC"},{"name":"c.txt","data":"aGVsbG8="},{"name":"d.txt","data":"aGk="},"local.txt"],"three":[{"name":"e.txt","data":"IQ=="}]}"#;
+    assert!(text.contains(expected), "{text}");
+
+    // A buffer without lastModified gets now, like Playwright's in-memory files.
+    let (last_modified, output) = run_in(
+        &context(),
+        json!({ "code": "const r = await page.setInputFiles('#file', { name: 'stamp.txt', buffer: new Uint8Array([1]) }); return r.files[0].lastModified", "tab": 7 }),
+    )
+    .await;
+    assert!(!output.is_error, "{last_modified}");
+    let last_modified: u64 = last_modified.lines().last().unwrap().parse().unwrap();
+    assert!(last_modified > 1_704_067_200_000, "{last_modified}");
+
+    let (message, output) = run_in(&context(), json!({ "code": "try { await page.setInputFiles('#file', { name: 'x.txt' }) } catch (e) { return e.message }", "tab": 7 })).await;
+    assert!(!output.is_error, "{message}");
+    assert!(message.contains("Uint8Array") && message.contains("base64"), "{message}");
+    // A string buffer is mistake-prone text, not the bytes base64 decoding would produce.
+    let (message, output) = run_in(&context(), json!({ "code": "try { await page.setInputFiles('#file', { name: 'x.bin', buffer: 'AAEC' }) } catch (e) { return e.message }", "tab": 7 })).await;
+    assert!(!output.is_error, "{message}");
+    assert!(message.contains("pass base64 as data"), "{message}");
 }
 
 #[tokio::test]
@@ -263,14 +304,14 @@ async fn timers_state_and_limits() {
 }
 
 #[tokio::test]
-async fn bring_to_front_sends_cdp_and_reports_refusal_as_a_warning() {
-    let (ctx, recorder) = recorded_context();
+async fn bring_to_front_calls_the_browser_and_reports_refusal_as_a_warning() {
+    let (ctx, front) = front_context();
     let (text, output) = run_in(&ctx, json!({ "code": "await page.bringToFront(); return 'raised'", "tab": 7 })).await;
     assert!(!output.is_error, "{text}");
     assert!(text.contains("raised"), "{text}");
-    assert_eq!(*recorder.sends.lock().unwrap(), vec![(7, "Page.bringToFront".to_string())], "the page's tab is used");
+    assert_eq!(*front.tabs.lock().unwrap(), vec![7], "the page's tab is used");
 
-    *recorder.refusal.lock().unwrap() = Some(
+    *front.refusal.lock().unwrap() = Some(
         "browse blocked Page.bringToFront: it raises the user's browser window over their work; set OPENCODE_BROWSER_ALLOW_FOREGROUND=1 on the relay to allow it.".into(),
     );
     let (text, output) = run_in(&ctx, json!({ "code": "await page.bringToFront(); return 'completed'", "tab": 7 })).await;
@@ -280,13 +321,13 @@ async fn bring_to_front_sends_cdp_and_reports_refusal_as_a_warning() {
         text.contains("Warnings:") && text.contains("page.bringToFront(): browse blocked Page.bringToFront") && text.contains("OPENCODE_BROWSER_ALLOW_FOREGROUND=1"),
         "{text}"
     );
-    assert_eq!(recorder.sends.lock().unwrap().len(), 2, "the refused call was still attempted");
+    assert_eq!(front.tabs.lock().unwrap().len(), 2, "the refused call was still attempted");
 
-    let (ctx, recorder) = recorded_context();
+    let (ctx, front) = front_context();
     let (text, output) = run_in(&ctx, json!({ "code": "await page.bringToFront(); return 'no tab'", "tab": null })).await;
     assert!(!output.is_error, "{text}");
     assert!(text.contains("no tab") && !text.contains("Warnings:"), "{text}");
-    assert!(recorder.sends.lock().unwrap().is_empty(), "a page with no tab sends nothing");
+    assert!(front.tabs.lock().unwrap().is_empty(), "a page with no tab asks for nothing");
 }
 
 #[tokio::test]
@@ -310,4 +351,23 @@ async fn the_execute_browser_goes_to_calls_that_open_tabs() {
     assert!(returned(&existing, "none"), "{existing}");
     let (default, _) = run_in(&context(), json!({ "code": "const r = await browse.navigate({ url: 'https://example.com/' }); return r.browser ?? 'none'" })).await;
     assert!(returned(&default, "none"), "{default}");
+}
+
+#[tokio::test]
+async fn page_pdf_passes_playwright_lengths_in_inches() {
+    let (text, output) = run_in(
+        &context(),
+        json!({ "tab": 7, "code": "return await page.pdf({ path: 'a.pdf', width: '210mm', height: 960, margin: { top: '1in', left: '2.54cm' }, landscape: true })" }),
+    )
+    .await;
+    assert!(!output.is_error, "{text}");
+    let args: Value = serde_json::from_str(text.lines().find(|line| line.starts_with('{')).unwrap()).unwrap();
+    assert_eq!(args["path"], "a.pdf");
+    assert_eq!(args["tab"], 7);
+    assert!((args["width"].as_f64().unwrap() - 210.0 / 25.4).abs() < 1e-9, "{args}");
+    assert_eq!(args["height"].as_f64(), Some(10.0));
+    assert_eq!((args["margin"]["top"].as_f64(), args["margin"]["left"].as_f64(), args["margin"].get("right")), (Some(1.0), Some(1.0), None));
+    assert_eq!(args["landscape"], true);
+    assert!(err("await page.pdf({})").await.contains("pass path"));
+    assert!(err("await page.pdf({ path: 'a.pdf', width: 'wide' })").await.contains("width must be"));
 }

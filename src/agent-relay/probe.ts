@@ -7,9 +7,10 @@ export type RelayProbe = "unknown" | "absent" | "found" | "install-waiting"
 
 /**
  * Whether a /version answer is a browse relay's. Every browse relay has sent `buildId`, `startedAt` and a numeric
- * `shutdownProtocol` beside `version` and `instanceId`; another product's relay (Playwriter 0.12.0 answers `version`,
- * `pid`, `instanceId`, `activeExecutes`) does not.
+ * `shutdownProtocol` beside `version` and `instanceId`; another program's server (Playwriter 0.12.0 answers `version`,
+ * `pid` and `activeExecutes`, sometimes an `instanceId`) does not.
  */
+// Mirrors cli/src/relay/port.ts `isBrowseVersion` and rust/crates/browse-relay/src/protocol.rs `is_browse_version`.
 function isBrowseRelay(reply: Record<string, unknown>): boolean {
   return typeof reply.version === "string" &&
     typeof reply.instanceId === "string" &&

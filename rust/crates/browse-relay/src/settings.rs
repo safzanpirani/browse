@@ -5,6 +5,10 @@ use serde_json::{Map, Value, json};
 
 pub const AGENT_KEYS: [&str; 7] = ["window", "grouping", "groupCollapse", "idleMinutes", "humanInput", "muteTabs", "handoffNotifications"];
 
+/// Labs features: off unless the user turns them on in the extension's options page (the `labs` of its `settings`
+/// event). Their tools are left out of tool lists, and refuse, while off in every connected browser.
+pub const LABS: [&str; 1] = ["pdf"];
+
 pub struct Spec {
     pub label: &'static str,
     pub values: &'static [&'static str],
@@ -23,8 +27,9 @@ pub fn spec(key: &str) -> Option<Spec> {
     })
 }
 
-pub const SECURITY_VARIABLES: [&str; 5] = [
+pub const SECURITY_VARIABLES: [&str; 6] = [
     "OPENCODE_BROWSER_ALLOW_ALL_COOKIES",
+    "OPENCODE_BROWSER_ALLOW_REMOTE_DRIVERS",
     "OPENCODE_BROWSER_ALLOW_FOREGROUND",
     "OPENCODE_BROWSER_ALLOW_ALL_STORAGE",
     "OPENCODE_BROWSER_ALLOW_FILE_URLS",

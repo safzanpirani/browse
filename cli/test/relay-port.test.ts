@@ -66,8 +66,8 @@ describe("relay port fallback", () => {
           authorization: header(request, "authorization"),
           pid: header(request, "opencode-browser-client-pid"),
         })
-        // Playwriter 0.12.0's relay: version, pid and instanceId, but not browse's buildId or startedAt.
-        return Response.json({ version: "0.12.0", pid: 75049, instanceId: "6f1c2a44-3b5d-4d6e-9a8f-0c1d2e3f4a5b", activeExecutes: 0 })
+        // The reply the issue reporter captured: version, pid and activeExecutes, but not browse's buildId or startedAt.
+        return Response.json({ version: "0.12.0", pid: 75049, activeExecutes: 0 })
       },
     })
     expect(await probeRelayPort(held)).toBe("other")
@@ -110,7 +110,10 @@ describe("relay port fallback", () => {
     }
     using fake = Bun.serve({ hostname: "127.0.0.1", port, fetch: () => Response.json(reply) })
     expect(await probeRelayPort(port)).toBe("browse")
-    // Playwriter 0.12.0 answers these; none is browse's own build or start time.
+    // The reported Playwriter 0.12.0 reply, without an instanceId.
+    reply = { version: "0.12.0", pid: 75049, activeExecutes: 0 }
+    expect(await probeRelayPort(port)).toBe("other")
+    // Some Playwriter replies also carry an instanceId.
     reply = { version: "0.12.0", pid: 75049, instanceId: "6f1c2a44-3b5d-4d6e-9a8f-0c1d2e3f4a5b", activeExecutes: 0 }
     expect(await probeRelayPort(port)).toBe("other")
     reply = { version: "0.12.0", instanceId: "6f1c2a44-3b5d-4d6e-9a8f-0c1d2e3f4a5b" }
@@ -151,12 +154,12 @@ describe("relay port fallback", () => {
     expect(sessions?.pid).toBe(String(process.pid))
   }, 30_000)
 
-  test("a Playwriter-shaped listener is another program: version() rejects it and ensureRelay starts past it", async () => {
+  test("a Playwriter-shaped listener is another program: version() rejects it and ensureRelay decides to start a relay", async () => {
     const held = await freePortOutsideBrowseRange()
     const fallback = await freePortOutsideBrowseRange()
     let mine = false
     const instanceId = "browse-after-start"
-    // Playwriter 0.12.0 answers with a version and an instanceId, but not a browse build or start time.
+    // The harder Playwriter variant, with an instanceId: still no browse build or start time.
     using other = Bun.serve({
       hostname: "127.0.0.1",
       port: held,

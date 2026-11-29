@@ -212,7 +212,7 @@ pub fn uninstall() -> Vec<String> {
         }
     }
     // The MCP entry an omp install wrote (its marker says so; any other server named browse stays).
-    match crate::agents::edit(&mcp, &["browse".to_owned(), "mcp".to_owned()], true) {
+    match crate::agents::edit(&mcp, &["browse".to_owned(), "mcp".to_owned()], true, None) {
         Ok(crate::agents::Edit::Removed) => lines.push(format!("✓ Removed browse from omp's {}", tilde(&mcp.file))),
         Ok(_) => {}
         Err(error) => lines.push(format!("! Couldn't remove browse from {}: {error:#}", tilde(&mcp.file))),
@@ -316,7 +316,7 @@ mod tests {
     #[test]
     fn omp_mcp_entries_are_ours_only_with_the_marker() {
         use crate::agents::{Edit, decide, definition};
-        let expected = definition("omp", "/home/u/.local/bin/browse", &["mcp".to_owned()]);
+        let expected = definition("omp", "/home/u/.local/bin/browse", &["mcp".to_owned()], None);
         // Someone's own `node .../cli.mjs mcp` named browse is not this install's.
         let theirs = serde_json::json!({ "command": "node", "args": ["/x/cli.mjs", "mcp"] });
         assert_eq!(decide(Some(&theirs), &expected, false).0, Edit::Conflict);

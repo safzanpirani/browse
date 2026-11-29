@@ -147,7 +147,8 @@ type BrowseVersion = {
 /**
  * Whether a `/version` answer is a browse relay's. Every browse relay has sent `buildId`, `startedAt` and a numeric
  * `shutdownProtocol` beside `version` and `instanceId` (TypeScript v0.0.6 onward and the Rust relay alike). Another
- * product's relay on the port (Playwriter 0.12.0 answers `version`, `pid`, `instanceId`, `activeExecutes`) does not.
+ * program's server on the port (Playwriter 0.12.0 answers `version`, `pid` and `activeExecutes`, sometimes an
+ * `instanceId`) does not send `buildId`, `startedAt` or `shutdownProtocol`.
  */
 export const isBrowseVersion = (body: unknown): body is BrowseVersion => {
   if (typeof body !== "object" || body === null) return false

@@ -8,6 +8,8 @@ export type JsonObject = { readonly [key: string]: JsonValue }
 export const extensionProtocolVersion = 3
 /** The extension can keep a released agent tab open and tracked for idle cleanup (`debugger.detach` release). */
 export const extensionCapabilityTabRelease = "tab-release"
+/** The extension places a new tab by `newWindow`, `beside` and `follow`, and answers `tabs.windows`. */
+export const extensionCapabilityTabWindows = "tab-windows"
 /** The extension can hold a tab past its own idle cleanup (`tabs.keepOpen`, `keepOpen` on `tabs.create`). */
 export const extensionCapabilityKeepOpen = "keep-open"
 /**

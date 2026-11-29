@@ -77,7 +77,8 @@ describe("relay probe", () => {
     expect(relayProbeResult(200, browse)).toBe("found")
     expect(relayProbeResult(403, { error: "Cross-origin browser requests are not allowed" })).toBe("found")
     expect(relayProbeResult(403, { error: "Cross-origin browser requests are not allowed", installWaiting: true })).toBe("install-waiting")
-    // Playwriter 0.12.0 sends a version and an instanceId, but not browse's build or start time.
+    // The reported Playwriter 0.12.0 reply, without an instanceId, and one that also carries one: neither is browse.
+    expect(relayProbeResult(200, { version: "0.12.0", pid: 75049, activeExecutes: 0 })).toBe("absent")
     expect(relayProbeResult(200, { version: "0.12.0", pid: 75049, instanceId: "6f1c2a44-3b5d-4d6e-9a8f-0c1d2e3f4a5b", activeExecutes: 0 })).toBe("absent")
     expect(relayProbeResult(200, { version: "0.12.0", instanceId: "6f1c2a44-3b5d-4d6e-9a8f-0c1d2e3f4a5b" })).toBe("absent")
     expect(relayProbeResult(200, { version: "1.0" })).toBe("absent")
