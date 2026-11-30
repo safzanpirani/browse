@@ -36,4 +36,5 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 
 [dev-dependencies]
 browse-page.workspace = true
+browse-script.workspace = true
 tokio-tungstenite = { version = "0.27", default-features = false, features = ["handshake", "connect"] }

@@ -177,7 +177,7 @@ async fn tools_and_errors() {
     let syntax = err("return (").await;
     assert!(syntax.contains("SyntaxError"), "{syntax}");
     let missing = err("await page.route('**', () => {})").await;
-    assert!(missing.contains("not supported") && missing.contains("network.start"), "{missing}");
+    assert!(missing.contains("page has no tab yet") && missing.contains("page.goto"), "{missing}");
     let tabless = err("await page.click('a')").await;
     assert!(tabless.contains("page has no tab yet") && tabless.contains("page.goto"), "{tabless}");
     assert_eq!(ok("page.url()").await, "about:blank", "a page without a tab is blank");

@@ -8,6 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 base64.workspace = true
+browse-capture.workspace = true
 browse-core.workspace = true
 browse-page.workspace = true
 serde_json.workspace = true
@@ -19,7 +20,6 @@ rquickjs = { version = "0.14", default-features = false, features = ["std"] }
 libc = "0.2"
 
 [dev-dependencies]
-browse-capture.workspace = true
 browse-cdp.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 tokio-tungstenite = "0.24"

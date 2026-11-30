@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use crate::engine::{self, Finished, Job, Settle, ToHost};
 use crate::files;
+use crate::routes::Routes;
 
 const MAX_LOGS: usize = 200;
 const MAX_LOG_CHARS: usize = 2_000;
@@ -81,6 +82,7 @@ impl Host {
             outcome.finished = Some(Finished { report: None, stopped: Some(format!("could not start the JavaScript engine: {error}")), state: None });
             return outcome;
         }
+        let routes = Arc::new(Routes::new(job_tab));
         let mut inflight: FuturesUnordered<Pending> = FuturesUnordered::new();
         let mut deadline = (timeout_ms > 0).then(|| tokio::time::Instant::now() + Duration::from_millis(timeout_ms));
         let mut waiting_on_user = 0usize;
@@ -101,7 +103,23 @@ impl Host {
                         let tools = self.tools.clone();
                         let browser = self.browser.clone();
                         let user = is_handoff(&op, &payload);
-                        inflight.push(Box::pin(async move { (id, run_async(ctx, tools, browser.as_deref(), &op, payload).await, user) }));
+                        let routes = routes.clone();
+                        inflight.push(Box::pin(async move {
+                            if user && let Err(error) = routes.close().await {
+                                return (id, Err(format!("could not disable request interception before handoff: {error:#}")), user);
+                            }
+                            let result = if op.starts_with("route-") {
+                                routes.call(&ctx, &op, payload).await
+                            } else {
+                                let implicit_tab = op == "tool" && payload["name"] == "navigate" && payload["args"]["tab"].is_null();
+                                let result = run_async(ctx, tools, browser.as_deref(), &op, payload).await;
+                                if implicit_tab && let Ok(value) = &result {
+                                    routes.bind_navigation(value);
+                                }
+                                result
+                            };
+                            (id, result, user)
+                        }));
                     }
                     Some(ToHost::Sync { op, payload, reply }) => {
                         let result = self.run_sync(&ctx, &op, payload, &mut outcome).await;
@@ -133,9 +151,12 @@ impl Host {
                 }
             }
         }
+        drop(inflight);
+        if let Err(error) = routes.close().await {
+            outcome.warnings.push(format!("page.route() cleanup: {error:#}"));
+        }
         if outcome.timed_out.is_some() {
             // The engine notices the cancel within a moment; keep its state when it hands it back quickly.
-            drop(inflight);
             drop(to_engine);
             let drained = tokio::time::timeout(Duration::from_millis(500), async {
                 loop {

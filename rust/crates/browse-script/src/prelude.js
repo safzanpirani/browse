@@ -401,6 +401,120 @@
     toJSON() { return this._result }
   }
 
+  const pageRoutes = new WeakMap()
+  function routeMatcher(pattern) {
+    if (pattern instanceof RegExp) {
+      const regex = new RegExp(pattern.source, pattern.flags.replace(/[gy]/g, ""))
+      return (url) => regex.test(url)
+    }
+    if (typeof pattern !== "string" || !pattern) throw new TypeError("page.route() needs a URL glob or RegExp")
+    let source = "^"
+    let braces = false
+    for (let i = 0; i < pattern.length; i++) {
+      const ch = pattern[i]
+      if (ch === "\\" && i + 1 < pattern.length) source += pattern[++i].replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+      else if (ch === "*" && pattern[i + 1] === "*") {
+        i++
+        if (pattern[i + 1] === "/") { i++; source += "(?:.*/)?" }
+        else source += ".*"
+      } else if (ch === "*") source += "[^/]*"
+      else if (ch === "{" && !braces) { braces = true; source += "(?:" }
+      else if (ch === "}" && braces) { braces = false; source += ")" }
+      else if (ch === "," && braces) source += "|"
+      else source += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    }
+    const regex = new RegExp(source + "$")
+    return (url) => regex.test(url)
+  }
+
+  class RoutedResponse extends Response {
+    statusText() { return this._result.statusText || "" }
+    ok() { const status = this.status(); return status >= 200 && status < 300 }
+    headers() { return { ...this._result.headers } }
+    async allHeaders() { return this.headers() }
+    async text() {
+      if (typeof this._result.body !== "string") throw new Error("original response body is unavailable (not safe text, too large, or redirected)")
+      return this._result.body
+    }
+    async json() { return JSON.parse(await this.text()) }
+  }
+
+  async function dispatchRoute(lane, event) {
+    const { request, resourceType } = event
+    const call = (action, options) => hostAsync("route-act", { tab: lane.tab, epoch: lane.epoch, id: event.id, action, options })
+    let action
+    function handle(name, options) {
+      if (action) return Promise.reject(new Error("Route is already handled"))
+      action = call(name, options).catch((error) => { action = undefined; throw error })
+      return action
+    }
+    const info = {
+      url: () => request.url,
+      method: () => request.method,
+      resourceType: () => resourceType.toLowerCase(),
+      isNavigationRequest: () => resourceType === "Document",
+      headers: () => ({ ...request.headers }),
+      allHeaders: async () => ({ ...request.headers }),
+      postData: () => request.postData ?? null,
+      postDataJSON: () => request.postData === undefined ? null : JSON.parse(request.postData),
+    }
+    const route = {
+      request: () => info,
+      continue: (options = {}) => handle("continue", options),
+      fulfill: (options = {}) => handle("fulfill", options),
+      abort: () => handle("abort", {}),
+      fetch: async () => new RoutedResponse(await call("fetch")),
+    }
+    try {
+      const entry = lane.handlers.findLast((entry) => entry.matches(request.url))
+      if (entry) await entry.handler(route)
+      if (action) await action
+    } catch (error) {
+      if (lane.active) warn(`page.route() handler failed: ${error.message || error}`)
+    } finally {
+      if (!action && lane.active) {
+        try { await route.continue() }
+        catch (error) { if (lane.active) warn(`page.route() could not resume a request: ${error.message || error}`) }
+      }
+    }
+  }
+
+  async function pumpRoutes(lane) {
+    try {
+      while (lane.active) {
+        const event = await hostAsync("route-next", { tab: lane.tab, epoch: lane.epoch })
+        if (!event || !lane.active) break
+        void dispatchRoute(lane, event)
+      }
+    } catch (error) {
+      if (lane.active) warn(`page.route() stopped: ${error.message || error}`)
+    } finally {
+      lane.active = false
+    }
+  }
+
+  function samePattern(left, right) {
+    return left === right || (left instanceof RegExp && right instanceof RegExp && left.source === right.source && left.flags === right.flags)
+  }
+
+  function updateRoutes(page, fn) {
+    const routes = pageRoutes.get(page) || {}
+    pageRoutes.set(page, routes)
+    const next = (routes.update || Promise.resolve()).then(() => fn(routes))
+    routes.update = next.catch(() => {})
+    return next
+  }
+
+  async function removeRoutes(routes, pattern, handler) {
+    const lane = routes.lane
+    if (!lane) return
+    lane.handlers = pattern === undefined ? [] : lane.handlers.filter((entry) => !samePattern(entry.pattern, pattern) || (handler && handler !== entry.handler))
+    if (lane.handlers.length) return
+    lane.active = false
+    routes.lane = undefined
+    await hostAsync("route-stop", { tab: lane.tab, epoch: lane.epoch })
+  }
+
   const waitStates = { load: "load", domcontentloaded: "domcontentloaded", networkidle: "settle", commit: "commit" }
   function waitUntil(value) {
     if (value === undefined) return undefined
@@ -607,8 +721,23 @@
       const margin = options.margin && Object.fromEntries(["top", "right", "bottom", "left"].map((side) => [side, inches(options.margin[side], `margin.${side}`)]))
       return tool("pdf", this._args({ path: options.path, format: options.format, width: inches(options.width, "width"), height: inches(options.height, "height"), landscape: options.landscape, margin, scale: options.scale, printBackground: options.printBackground, pageRanges: options.pageRanges || undefined, preferCSSPageSize: options.preferCSSPageSize }))
     }
-    route() { unsupported("page.route()", "requests can't be intercepted; use network.start() to observe them") }
-    unroute() { return Promise.resolve() }
+    async route(pattern, handler) {
+      if (this !== defaultPage) throw makeError("page.route() only works on this execute's page; pass its tab to execute")
+      const { tab } = this._args({})
+      const matches = routeMatcher(pattern)
+      if (typeof handler !== "function") throw new TypeError("page.route() needs a handler function")
+      await updateRoutes(this, async (routes) => {
+        if (!routes.lane?.active) {
+          const epoch = await hostAsync("route-start", { tab })
+          const lane = routes.lane = { tab, epoch, active: true, handlers: [{ pattern, matches, handler }] }
+          void pumpRoutes(lane)
+        } else {
+          routes.lane.handlers.push({ pattern, matches, handler })
+        }
+      })
+    }
+    unroute(pattern, handler) { return updateRoutes(this, (routes) => removeRoutes(routes, pattern, handler)) }
+    unrouteAll() { return updateRoutes(this, (routes) => removeRoutes(routes)) }
     setExtraHTTPHeaders() { unsupported("page.setExtraHTTPHeaders()", "headers can't be changed") }
     addInitScript() { unsupported("page.addInitScript()", "pages could see it; run page.evaluate() after navigating instead") }
     exposeFunction() { unsupported("page.exposeFunction()", "pages could see it; read page state with page.evaluate() instead") }
@@ -690,7 +819,7 @@
     grantPermissions() { unsupported("context.grantPermissions()", "permissions can't be granted; ask the user with handoff()") },
     setGeolocation(geolocation) { return tool("emulate", defaultPage._args({ geolocation })) },
     setOffline(offline) { return tool("emulate", defaultPage._args({ offline: !!offline })) },
-    route() { unsupported("context.route()", "requests can't be intercepted; use network.start() to observe them") },
+    route() { unsupported("context.route()", "use page.route() on the tab passed to execute") },
     on(event) { unsupported(`context.on(${JSON.stringify(event)})`, "events aren't available; list tabs with context.pages()") },
     waitForEvent(event) {
       if (event === "filechooser") unsupported(`context.waitForEvent(${JSON.stringify(event)})`, `call setInputFiles on the button that opens the chooser instead (page.locator("#attach").setInputFiles(path) or browse.upload({ selector, files }))`)

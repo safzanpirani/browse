@@ -190,6 +190,15 @@ pub fn read_only_refusal(command: &str) -> String {
     )
 }
 
+/// One execute's request interception on one tab. Dropping the last handle stops interception even when
+/// the execute is cancelled. The protocol adapter never takes request IDs from outside this scope.
+#[async_trait]
+pub trait RequestRouting: Send + Sync {
+    async fn next(&self) -> anyhow::Result<Option<Value>>;
+    async fn act(&self, request: &str, action: &str, options: Value) -> anyhow::Result<Value>;
+    async fn close(&self) -> anyhow::Result<()>;
+}
+
 /// What the harness host (relay) offers tools: tab registry, per-tab drivers, per-tab state, and user handoff.
 #[async_trait]
 pub trait Browser: Send + Sync {
@@ -220,6 +229,9 @@ pub trait Browser: Send + Sync {
     /// setting widens it.
     async fn cookies(&self, _tab: TabId, _urls: &[String]) -> anyhow::Result<Value> {
         anyhow::bail!("this browser can't read cookies")
+    }
+    async fn route_requests(&self, _tab: TabId) -> anyhow::Result<Arc<dyn RequestRouting>> {
+        anyhow::bail!("page.route() is not supported by this browser driver")
     }
     fn resolve_tab(&self, value: &Value) -> anyhow::Result<TabId> {
         tab_arg(value)

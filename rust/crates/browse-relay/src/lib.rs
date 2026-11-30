@@ -29,6 +29,7 @@ mod handshake;
 mod link;
 mod presentation;
 mod relay;
+mod routing;
 mod serve;
 mod tabs;
 mod tools;

@@ -27,6 +27,8 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 #[path = "drivers_tests.rs"]
 mod drivers_tests;
+#[path = "routing_tests.rs"]
+mod routing_tests;
 
 struct Harness {
     handle: RelayHandle,
@@ -238,6 +240,7 @@ fn fake_extension_with_urls(socket: Socket, next_tab: i64, urls: TargetUrls) -> 
                         }
                         json!({})
                     }
+                    "Fetch.getResponseBody" => json!({ "base64Encoded": true, "body": "eyJ0b2tlbiI6IjEyMzQiLCJlY2hvIjoxMjM0LCJmbGFnIjoxfQ==" }),
                     "Runtime.evaluate" => json!({ "result": { "type": "number", "value": 42 } }),
                     "Network.getCookies" => json!({ "cookies": [
                         { "domain": "example.com" }, { "domain": "bank.com" }, { "domain": ".example.com" }, { "domain": "shop.example.net" },

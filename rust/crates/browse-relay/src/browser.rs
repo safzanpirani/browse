@@ -649,6 +649,13 @@ impl Browser for RelayBrowser {
         crate::cdp::tab_cookies(&self.0, tab, urls).await
     }
 
+    async fn route_requests(&self, tab: TabId) -> anyhow::Result<Arc<dyn browse_core::RequestRouting>> {
+        self.0.await_tab(tab).await;
+        self.0.usable_tab(tab)?;
+        self.0.note_call_tab(tab);
+        crate::routing::start(self.0.clone(), tab).await
+    }
+
     fn set_busy(&self, tab: TabId, key: &str, busy: bool) {
         let changed = {
             let mut st = self.0.st();

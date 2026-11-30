@@ -227,6 +227,7 @@ dependencies = [
  "browse-cdp",
  "browse-core",
  "browse-page",
+ "browse-script",
  "bytes",
  "futures-util",
  "getrandom 0.3.4",
