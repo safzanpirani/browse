@@ -182,8 +182,8 @@ fn related_page_urls(relay: &Relay, tab: TabId) -> Vec<String> {
 }
 
 /// execute's `context.cookies(urls?)` for `tab`: Network.getCookies in the tab's browser for `urls` (or its related
-/// pages), keeping only the cookies Chrome sends to those pages' hosts. The scope is fixed: the relay's
-/// OPENCODE_BROWSER_ALLOW_ALL_COOKIES switch is for raw CDP, not this read.
+/// pages), keeping only cookies for the requested hosts within that scope. OPENCODE_BROWSER_ALLOW_ALL_COOKIES is
+/// for raw CDP, not this read.
 pub async fn tab_cookies(relay: &Relay, tab: TabId, urls: &[String]) -> anyhow::Result<Value> {
     let pages = related_page_urls(relay, tab);
     let params = crate::guardrails::cookie_read_params(urls, &pages).map_err(anyhow::Error::msg)?;
@@ -191,5 +191,6 @@ pub async fn tab_cookies(relay: &Relay, tab: TabId, urls: &[String]) -> anyhow::
         return Ok(json!([]));
     }
     let result = relay.debugger(tab, None, "Network.getCookies", params, None).await.map_err(|error| anyhow::anyhow!("{}", cdp_error(error)))?;
-    Ok(crate::guardrails::scope_cookie_read(result, &pages).get("cookies").cloned().unwrap_or_else(|| json!([])))
+    let scoped_urls = if urls.is_empty() { &pages } else { urls };
+    Ok(crate::guardrails::scope_cookie_read(result, scoped_urls).get("cookies").cloned().unwrap_or_else(|| json!([])))
 }

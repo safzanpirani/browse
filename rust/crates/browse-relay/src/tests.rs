@@ -393,22 +393,36 @@ async fn tab_cookies_stay_in_the_tabs_browser_and_hosts() {
     let browser = h.handle.browser();
     let shop = |name: &str| TabOptions { group: Some("shop".into()), browser: Some(name.into()), ..TabOptions::default() };
     let mine = browser.open_tab(None, &shop("test-chrome")).await.unwrap().tab;
+    let apex = browser.open_tab(None, &shop("test-chrome")).await.unwrap().tab;
     let theirs = browser.open_tab(None, &shop("test-chrome-2")).await.unwrap().tab;
     let navigated = |tab: i64, url: &str| json!({ "method": "debugger.event", "params": { "tabId": tab, "method": "Page.frameNavigated", "params": { "frame": { "id": format!("T{tab}"), "url": url } } } });
     first_events.send(navigated(mine, "https://app.example.com/")).unwrap();
+    first_events.send(navigated(apex, "https://example.com/")).unwrap();
     second_events.send(navigated(theirs, "https://bank.com/")).unwrap();
-    eventually("both urls", || {
+    eventually("all page URLs", || {
         let st = relay.st();
-        st.tabs.get(&mine).is_some_and(|t| t.url == "https://app.example.com/") && st.tabs.get(&theirs).is_some_and(|t| t.url == "https://bank.com/")
+        st.tabs.get(&mine).is_some_and(|t| t.url == "https://app.example.com/")
+            && st.tabs.get(&apex).is_some_and(|t| t.url == "https://example.com/")
+            && st.tabs.get(&theirs).is_some_and(|t| t.url == "https://bank.com/")
     })
     .await;
 
-    // The fake answers example.com (host-only), bank.com and .example.com: app.example.com gets only the domain cookie.
+    // With no URLs, both same-profile pages count; the other profile's group contributes no host.
     let cookies = browser.cookies(mine, &[]).await.unwrap();
+    assert_eq!(cookies, json!([{ "domain": "example.com" }, { "domain": ".example.com" }]));
+    let calls = first_seen.cdp("Network.getCookies");
+    let mut asked: Vec<&str> = calls.last().unwrap()["params"]["params"]["urls"]
+        .as_array().unwrap().iter().map(|url| url.as_str().unwrap()).collect();
+    asked.sort_unstable();
+    assert_eq!(asked, ["https://app.example.com/", "https://example.com/"]);
+
+    // The fake returns the same cookies regardless of the request. Asking only for app.example.com must drop the
+    // host-only apex cookie, even though another page in the same profile is on example.com.
+    let cookies = browser.cookies(mine, &["https://app.example.com/requested".into()]).await.unwrap();
     assert_eq!(cookies, json!([{ "domain": ".example.com" }]));
-    assert_eq!(first_seen.cdp("Network.getCookies").last().unwrap()["params"]["params"]["urls"], json!(["https://app.example.com/"]), "the other profile's shop tab adds no url");
+    assert_eq!(first_seen.cdp("Network.getCookies").last().unwrap()["params"]["params"]["urls"], json!(["https://app.example.com/requested"]));
     let asked = first_seen.cdp("Network.getCookies").len();
-    let refused = browser.cookies(mine, &["https://bank.com/".into()]).await.unwrap_err();
+    let refused = browser.cookies(mine, &["https://app.example.com/".into(), "https://bank.com/".into()]).await.unwrap_err();
     assert!(refused.to_string().contains("bank.com"), "{refused}");
     assert_eq!(first_seen.cdp("Network.getCookies").len(), asked, "a refused read never reaches the browser");
     assert!(second_seen.cdp("Network.getCookies").is_empty());

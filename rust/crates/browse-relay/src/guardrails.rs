@@ -316,7 +316,7 @@ pub fn cookie_read_params(urls: &[String], page_urls: &[String]) -> Result<Value
     }
 }
 
-/// The cookies of a [cookie_read_params] read that Chrome would send to the hosts of `page_urls`.
+/// The cookies for the effective URLs validated by [cookie_read_params].
 pub fn scope_cookie_read(result: Value, page_urls: &[String]) -> Value {
     scope_cookies(result, &page_hosts(page_urls))
 }
