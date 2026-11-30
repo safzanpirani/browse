@@ -30,6 +30,7 @@ import { createAgentRelayLog, formatAgentRelayLog } from "./agent-relay/log"
 import { AgentGroups } from "./agent-relay/groups"
 import { createRelayCommands } from "./agent-relay/commands"
 import { createRelayDebugger } from "./agent-relay/debugger"
+import { createFetchLeases } from "./agent-relay/fetch-lease"
 import { createRelayDiscovery, relayTarget } from "./agent-relay/discovery"
 import { defaultDiscovered, discoveredKeys, discoveredRelay, isDeliberateClose, provenDiscovered, shownRelayPort } from "./agent-relay/discovered"
 import { createRelayGrouping } from "./agent-relay/grouping"
@@ -326,6 +327,14 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     forget,
     send,
   })
+  const fetchLeases = createFetchLeases({
+    cdp: async (tabId, method, params) => {
+      const result: unknown = await chrome.debugger.sendCommand({ tabId }, method, params)
+      return isJsonObject(result) ? result : {}
+    },
+    detach: DebuggerHub.detach,
+    onError: (tabId, error) => log.add("fetch.cleanup.error", { tabId, error: text(error) }),
+  })
 
   const resetAndConnect = (reason: string, closeReason?: string) => {
     attempts = 0
@@ -353,6 +362,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     generation: () => generation,
     notify,
     resetAndConnect,
+    beforeAuthenticated: fetchLeases.beforeConnect,
     onAuthenticated: (current, skew) => {
       // The status page's relay-side settings; an older relay ignores the event and keeps its defaults.
       void sendSettings()
@@ -392,6 +402,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
       update = notice
     },
     sendCommand: debuggerOps.sendCommand,
+    fetchLeases,
     group: grouping.group,
     ungroup: grouping.ungroup,
     consumeCanceledUngroup,
@@ -489,6 +500,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     current.onclose = (event) => {
       clearTimeout(timeout)
       current.onopen = current.onmessage = current.onclose = null
+      fetchLeases.disconnect(current)
       if (socket !== current) return
       socket = undefined
       connectedAt = undefined
@@ -556,8 +568,9 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
   })
   chrome.debugger.onDetach.addListener((source, reason) => {
     const tabId = source.tabId
-    if (reloading || tabId === undefined || !relayTabs.has(tabId)) return
     const sessionId = (source as chrome.debugger.DebuggerSession).sessionId
+    if (tabId !== undefined && sessionId === undefined) fetchLeases.detached(tabId)
+    if (reloading || tabId === undefined || !relayTabs.has(tabId)) return
     log.add("debugger.detached", { tabId, reason, sessionId })
     if (sessionId !== undefined) {
       send({ method: "debugger.detached", params: { tabId, reason, sessionId } })
@@ -574,6 +587,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     forget(tabId)
     send({ method: "debugger.detached", params: { tabId, reason } })
   })
+  chrome.tabs.onRemoved.addListener((tabId) => fetchLeases.detached(tabId))
   chrome.tabs.onUpdated.addListener((tabId, change) => {
     if (change.url && relayTabs.has(tabId)) void grouping.renameForPage(tabId, change.url)
     if (change.groupId !== undefined) grouping.recountShared()

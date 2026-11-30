@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use anyhow::{Context, bail};
-use browse_capture::redaction::{Header, MINIMUM_KNOWN_SUBSTRING_LENGTH, SecretRedactor};
+use browse_capture::redaction::{Header, SecretRedactor};
 use browse_core::{RequestRouting, TabId, ToolContext};
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
@@ -101,16 +101,16 @@ fn mime_type(headers: &[Header]) -> Option<&str> {
     headers.iter().find(|header| header.name == "content-type").map(|header| header.value.as_str())
 }
 
-// The capture policy applies to structured text. Routing additionally needs HTML and ordinary text for rewrites;
-// scrub known credentials in those formats too, but never decode or return arbitrary binary content.
-fn body(redactor: &mut SecretRedactor, raw: &str, mime: Option<&str>, allow_text: bool) -> Option<String> {
-    let mime = mime?.to_ascii_lowercase();
-    if raw.is_empty() {
+// Apply the capture policy to structured text only. Documents stay in the relay, which may project selected flags.
+fn body(redactor: &mut SecretRedactor, raw: &str, mime: Option<&str>) -> Option<String> {
+    let mime = mime?;
+    let media = mime.split(';').next()?.trim().to_ascii_lowercase();
+    if raw.is_empty() && (media == "application/json" || media.ends_with("+json")) {
         return Some(String::new());
     }
-    if mime.contains("json") || mime.contains("application/x-www-form-urlencoded") || mime.contains("multipart/form-data") {
-        let safe = redactor.protect_body(raw, Some(&mime))?;
-        if mime.contains("json") {
+    if media == "application/json" || media.ends_with("+json") || matches!(media.as_str(), "application/x-www-form-urlencoded" | "multipart/form-data") {
+        let safe = redactor.protect_body(raw, Some(mime))?;
+        if media == "application/json" || media.ends_with("+json") {
             fn scrub(value: &mut Value, redactor: &SecretRedactor) {
                 match value {
                     Value::Array(items) => items.iter_mut().for_each(|item| scrub(item, redactor)),
@@ -125,7 +125,7 @@ fn body(redactor: &mut SecretRedactor, raw: &str, mime: Option<&str>, allow_text
         }
         return Some(redactor.redact_known_body_substrings(&safe, 16));
     }
-    (allow_text && mime.starts_with("text/")).then(|| redactor.redact_known_substrings(raw, MINIMUM_KNOWN_SUBSTRING_LENGTH))
+    None
 }
 
 fn protect_request(mut event: Value) -> Value {
@@ -133,7 +133,7 @@ fn protect_request(mut event: Value) -> Value {
     let mut redactor = SecretRedactor::new();
     let headers = redactor.protect_headers(&headers(&request["headers"]));
     let url = redactor.protect_url(request["url"].as_str().unwrap_or_default());
-    let post = request["postData"].as_str().and_then(|data| body(&mut redactor, data, mime_type(&headers), false));
+    let post = request["postData"].as_str().and_then(|data| body(&mut redactor, data, mime_type(&headers)));
     let mut safe = Map::new();
     safe.insert("url".into(), Value::String(redactor.redact_text(&url)));
     safe.insert("method".into(), request["method"].take());
@@ -152,11 +152,13 @@ fn protect_response(mut result: Value) -> Value {
     let headers = redactor.protect_headers(&headers(&result["headers"]));
     let url = redactor.protect_url(request["url"].as_str().unwrap_or_default());
     if let Some(post) = request["postData"].as_str() {
-        let _ = body(&mut redactor, post, mime_type(&request_headers), false);
+        let _ = body(&mut redactor, post, mime_type(&request_headers));
     }
-    let safe = result["body"].as_str().and_then(|raw| body(&mut redactor, raw, mime_type(&headers), true));
+    let safe = result["body"].as_str().and_then(|raw| body(&mut redactor, raw, mime_type(&headers)));
+    let flags = result["mendelFlags"].as_str().and_then(|raw| body(&mut redactor, raw, Some("application/json")));
     result.as_object_mut().expect("a routed response is an object").remove("request");
     result["body"] = safe.map(Value::String).unwrap_or_default();
+    result["mendelFlags"] = flags.map(Value::String).unwrap_or_default();
     result["url"] = Value::String(redactor.redact_text(&url));
     result["statusText"] = Value::String(redactor.redact_text(result["statusText"].as_str().unwrap_or_default()));
     result["headers"] = header_map(headers, &redactor);

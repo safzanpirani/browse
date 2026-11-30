@@ -1,0 +1,92 @@
+import { expect, test } from "bun:test"
+import { createFetchLeases } from "../src/background/agent-relay/fetch-lease"
+import { type JsonObject } from "../src/agent-relay/protocol"
+
+function gate<T>() {
+  const { promise: done, resolve: release } = Promise.withResolvers<T>()
+  return { done, release }
+}
+
+const socket = () => Object.create(null) as WebSocket
+
+test("a lost socket clears only its tab's pending Fetch before permitting reuse", async () => {
+  const first = socket(), second = socket()
+  const paused = new Set([1, 2])
+  const disabled = gate<void>()
+  const leases = createFetchLeases({
+    cdp: async (tab, method) => {
+      if (method === "Fetch.disable") {
+        await disabled.done
+        paused.delete(tab)
+      }
+      return {}
+    },
+    detach: async () => { throw Error("unexpected detach") },
+    onError: (_, error) => { throw error },
+  })
+  await leases.run(first, 1, "first", "Fetch.enable")
+  await leases.run(second, 2, "second", "Fetch.enable")
+  leases.disconnect(first)
+  await expect(leases.run(second, 1, "new", "Fetch.enable")).rejects.toThrow("stopping")
+  const ready = leases.beforeAttach(1, second)
+  expect(paused).toEqual(new Set([1, 2]))
+  disabled.release(undefined)
+  await ready
+  expect(paused).toEqual(new Set([2]))
+  await leases.run(second, 1, "new", "Fetch.enable")
+  await leases.run(first, 1, "first", "Fetch.disable")
+  // A stale disable from the dead socket did not affect the new activation.
+  expect(await leases.run(second, 1, "new", "Fetch.continueRequest")).toEqual({})
+})
+
+test("socket loss during a body read waits for detach, never Fetch.disable", async () => {
+  const owner = socket(), next = socket()
+  const body = gate<JsonObject>(), detached = gate<void>()
+  const commands: string[] = []
+  let paused = true
+  const leases = createFetchLeases({
+    cdp: async (_, method) => {
+      commands.push(method)
+      return method === "Fetch.getResponseBody" ? body.done : {}
+    },
+    detach: async () => { commands.push("detach"); await detached.done; paused = false },
+    onError: (_, error) => { throw error },
+  })
+  await leases.run(owner, 7, "old", "Fetch.enable")
+  const reading = leases.run(owner, 7, "old", "Fetch.getResponseBody")
+  leases.disconnect(owner)
+  await expect(leases.run(next, 7, "next", "Fetch.enable")).rejects.toThrow("stopping")
+  expect(paused).toBe(true)
+  const ready = leases.beforeAttach(7, next)
+  detached.release(undefined)
+  await ready
+  expect(paused).toBe(false)
+  await leases.run(next, 7, "next", "Fetch.enable")
+  body.release({body: "late"})
+  await reading
+  expect(commands).toEqual(["Fetch.enable", "Fetch.getResponseBody", "detach", "Fetch.enable"])
+})
+
+test("failed disable falls back to detach and does not free an unconfirmed attachment", async () => {
+  const owner = socket()
+  let allowDetach = false, paused = true
+  const leases = createFetchLeases({
+    cdp: async (_, method) => {
+      if (method === "Fetch.disable") throw Error("disable rejected")
+      return {}
+    },
+    detach: async () => {
+      if (!allowDetach) throw Error("detach rejected")
+      paused = false
+    },
+    onError: (_, error) => { throw error },
+  })
+  await leases.run(owner, 8, "old", "Fetch.enable")
+  await expect(leases.run(owner, 8, "old", "Fetch.disable")).rejects.toThrow("detach rejected")
+  await expect(leases.run(owner, 8, "new", "Fetch.enable")).rejects.toThrow("stopping")
+  expect(paused).toBe(true)
+  allowDetach = true
+  expect(await leases.run(owner, 8, "old", "Fetch.disable")).toEqual({detached: true})
+  expect(paused).toBe(false)
+  await leases.run(owner, 8, "new", "Fetch.enable")
+})

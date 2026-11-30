@@ -53,8 +53,8 @@ browse execute --tab 12 --file script.js       # continue in tab 12; `state` per
 The code is an async function body in a sandboxed JavaScript engine on the relay: a Playwright-style `page`, `snapshot()`,
 `ref("e12")`, `handoff(message)`, `network.*`, `files.write/read` inside the file roots, `browse.<tool>(args)`. No
 Node, fs, require or fetch (use `page.evaluate(() => fetch(...))`). Pass the returned `tab` to continue.
-`page.route()` / `page.unroute()` intercept HTTP requests during this execute only; `route.fetch()` reads the
-original text or JSON with credentials redacted. Open your own tab for experiments that need a reload.
+`page.route()` / `page.unroute()` need an owned tab and the current extension. `route.fetch()` returns
+redacted structured data, not raw HTML or text. Routes end with the script.
 Default timeout 60 s (`--timeoutMs <ms>`, 0 for none).
 
 ## The user's turn

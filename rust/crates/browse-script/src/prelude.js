@@ -433,16 +433,20 @@
     headers() { return { ...this._result.headers } }
     async allHeaders() { return this.headers() }
     async text() {
-      if (typeof this._result.body !== "string") throw new Error("original response body is unavailable (not safe text, too large, or redirected)")
+      if (typeof this._result.body !== "string") throw new Error("original response body is unavailable (not structured text, too large, or redirected)")
       return this._result.body
     }
     async json() { return JSON.parse(await this.text()) }
+    async mendelFlags() {
+      if (typeof this._result.mendelFlags !== "string") throw new Error("original document's selected Mendel flags are unavailable")
+      return JSON.parse(this._result.mendelFlags)
+    }
   }
 
   async function dispatchRoute(lane, event) {
     const { request, resourceType } = event
     const call = (action, options) => hostAsync("route-act", { tab: lane.tab, epoch: lane.epoch, id: event.id, action, options })
-    let action
+    let action, fetching
     function handle(name, options) {
       if (action) return Promise.reject(new Error("Route is already handled"))
       action = call(name, options).catch((error) => { action = undefined; throw error })
@@ -463,7 +467,13 @@
       continue: (options = {}) => handle("continue", options),
       fulfill: (options = {}) => handle("fulfill", options),
       abort: () => handle("abort", {}),
-      fetch: async () => new RoutedResponse(await call("fetch")),
+      fetch: (options) => {
+        if (fetching) return Promise.reject(new Error("route.fetch() can only be called once per request"))
+        fetching = call("fetch", options).then((result) => new RoutedResponse(result))
+        // Keep an unawaited fetch from racing the fallback continue when a handler throws.
+        void fetching.catch(() => {})
+        return fetching
+      },
     }
     try {
       const entry = lane.handlers.findLast((entry) => entry.matches(request.url))
@@ -473,7 +483,8 @@
       if (lane.active) warn(`page.route() handler failed: ${error.message || error}`)
     } finally {
       if (!action && lane.active) {
-        try { await route.continue() }
+        if (fetching) await fetching.catch(() => {})
+        try { if (!action && lane.active) await route.continue() }
         catch (error) { if (lane.active) warn(`page.route() could not resume a request: ${error.message || error}`) }
       }
     }

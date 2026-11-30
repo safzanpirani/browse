@@ -1,7 +1,7 @@
-//! Execute's Fetch interception, tied to one attachment of one extension tab. The worker owns Fetch from
-//! enable through disable even if the caller drops the execute or a CDP command is still in flight.
+//! Execute's Fetch worker. The extension owns the socket-bound debugger lease; this side owns deadlines and keeps
+//! the per-tab gate closed until Chrome confirms Fetch was disabled or the attachment was reset.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,16 +14,21 @@ use browse_cdp::CdpEvent;
 use browse_core::{RequestRouting, TabId};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, OwnedMutexGuard, broadcast, mpsc, oneshot, watch};
+use tokio::time::Instant;
 use url::Url;
 
 use crate::link::Link;
 use crate::relay::Relay;
 
+mod mendel;
+use mendel::Mendel;
+
 const LIMIT: usize = 128;
 const BODY_LIMIT: usize = 4 * 1024 * 1024;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
-const BODY_TIMEOUT: Duration = Duration::from_secs(20);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(6);
 const ENDED: &str = "the tab's request interception ended";
 
 type Reply = oneshot::Sender<Result<Value, String>>;
@@ -37,16 +42,41 @@ struct Action {
 struct Session {
     paused: Mutex<mpsc::Receiver<Value>>,
     actions: mpsc::Sender<Action>,
-    stop: watch::Sender<bool>,
-    end: watch::Receiver<Option<Result<(), String>>>,
+    controller: Controller,
 }
 
-impl Session {
-    async fn ended(&self) -> anyhow::Result<()> {
+type Slot = Option<Controller>;
+
+#[derive(Clone)]
+pub(crate) struct Controller {
+    stop: watch::Sender<bool>,
+    end: watch::Receiver<Option<End>>,
+}
+
+struct End {
+    clean: bool,
+    error: Option<String>,
+}
+
+impl Controller {
+    async fn finish(&self, cleanup_only: bool) -> anyhow::Result<()> {
         let mut end = self.end.clone();
         let result = end.wait_for(Option::is_some).await.map_err(|_| anyhow!(ENDED))?;
-        result.as_ref().unwrap().clone().map_err(anyhow::Error::msg)
+        let result = result.as_ref().unwrap();
+        if (!cleanup_only || !result.clean) && let Some(error) = &result.error {
+            bail!(error.clone());
+        }
+        Ok(())
     }
+
+    async fn close(&self) -> anyhow::Result<()> {
+        let _ = self.stop.send(true);
+        self.finish(true).await
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) { let _ = self.controller.stop.send(true); }
 }
 
 #[async_trait]
@@ -54,7 +84,7 @@ impl RequestRouting for Session {
     async fn next(&self) -> anyhow::Result<Option<Value>> {
         let next = self.paused.lock().await.recv().await;
         if next.is_none() {
-            self.ended().await?;
+            self.controller.finish(false).await?;
         }
         Ok(next)
     }
@@ -66,8 +96,7 @@ impl RequestRouting for Session {
     }
 
     async fn close(&self) -> anyhow::Result<()> {
-        let _ = self.stop.send(true);
-        self.ended().await
+        self.controller.close().await
     }
 }
 
@@ -77,6 +106,8 @@ struct Tab {
     local: i64,
     link: Arc<Link>,
     events: broadcast::WeakSender<CdpEvent>,
+    lease: String,
+    request_timeout: Duration,
 }
 
 impl Tab {
@@ -90,12 +121,27 @@ impl Tab {
         {
             let st = self.relay.st();
             self.current(&st).context(ENDED)?;
-            ensure!(method == "Fetch.disable" || !st.tabs[&self.id].closing, "{ENDED}");
+            ensure!(!st.tabs[&self.id].closing, "{ENDED}");
         }
-        // Use the original link and browser-local tab ID, never a fresh lookup by profile or relay tab ID.
-        tokio::time::timeout(timeout, self.link.call("debugger.sendCommand", json!({ "tabId": self.local, "method": method, "params": params }), None))
-            .await.with_context(|| format!("{method} timed out"))?
-            .with_context(|| format!("{method} failed"))
+        self.rpc(method, params, false, timeout).await
+    }
+
+    async fn rpc(&self, method: &str, params: Value, reset: bool, timeout: Duration) -> anyhow::Result<Value> {
+        // Never look up a successor link: a cleanup command must name the original activation and socket.
+        tokio::time::timeout(timeout, self.link.call("debugger.fetch", json!({
+            "tabId": self.local, "lease": self.lease, "method": method, "params": params, "reset": reset,
+        }), None)).await.with_context(|| format!("{method} timed out"))?.with_context(|| format!("{method} failed"))
+    }
+
+    async fn cleanup(&self, reset: bool) -> anyhow::Result<()> {
+        // On socket loss or a detached target, the extension owns cleanup. Its attach barrier also covers reconnects.
+        if self.current(&self.relay.st()).is_none() { return Ok(()); }
+        let result = self.rpc("Fetch.disable", json!({}), reset, CLEANUP_TIMEOUT).await;
+        if self.current(&self.relay.st()).is_none() { return Ok(()); }
+        if result?["detached"] == true {
+            self.relay.debugger_detached(self.id, &json!({ "reason": "target_closed" })).await;
+        }
+        Ok(())
     }
 
     async fn eligible(&self, event: &Value) -> bool {
@@ -118,23 +164,50 @@ impl Tab {
     }
 }
 
+async fn slot(relay: &Relay, id: TabId) -> anyhow::Result<Arc<Mutex<Slot>>> {
+    let state = relay.st().tabs.get(&id).context("The tab went away")?.state.clone();
+    Ok(state.get_or_insert("browse-relay/fetch", || Arc::new(Mutex::new(None))).await)
+}
+
+/// Hold the activation gate until the handoff record is installed. No Fetch can start in the gap.
+pub(crate) async fn before_handoff(relay: &Relay, id: TabId) -> anyhow::Result<OwnedMutexGuard<Slot>> {
+    let guard = slot(relay, id).await?.lock_owned().await;
+    if let Some(active) = guard.as_ref() {
+        active.close().await.context("could not confirm request interception was stopped before handoff")?;
+    }
+    Ok(guard)
+}
+
 pub(crate) async fn start(relay: Arc<Relay>, id: TabId) -> anyhow::Result<Arc<dyn RequestRouting>> {
-    let (tab, events, state) = {
+    start_with_timeout(relay, id, REQUEST_TIMEOUT).await
+}
+
+pub(crate) async fn start_with_timeout(relay: Arc<Relay>, id: TabId, request_timeout: Duration) -> anyhow::Result<Arc<dyn RequestRouting>> {
+    let slot = slot(&relay, id).await?;
+    let mut slot = slot.lock().await;
+    ensure!(slot.as_ref().is_none_or(|active| active.end.borrow().as_ref().is_some_and(|end| end.clean)),
+        "request interception is already active or stopping on this tab");
+    let (tab, events) = {
         let st = relay.st();
         let entry = st.tabs.get(&id).context("The tab went away")?;
         ensure!(!entry.options.read_only, "{}", browse_core::read_only_refusal("page.route()"));
+        ensure!(entry.owner == crate::relay::Owner::Relay, "page.route() requires an agent-owned tab; it cannot intercept a lent tab");
         ensure!(st.handoff_for_tab(id).is_none(), "page.route() is not available during handoff");
         ensure!(!entry.backend.is_direct(), "page.route() needs a Chrome-family extension tab");
         let (link, local) = st.browser_tab(id).context("The tab's browser disconnected")?;
-        (Arc::new(Tab { relay: relay.clone(), id, local, link, events: entry.events.downgrade() }), entry.events.subscribe(), entry.state.clone())
+        ensure!(link.supports(crate::protocol::CAPABILITY_FETCH_LEASE), "page.route() requires an updated browse extension with Fetch lease support");
+        (Arc::new(Tab { relay: relay.clone(), id, local, link, events: entry.events.downgrade(),
+            lease: crate::util::random_hex(16), request_timeout }), entry.events.subscribe())
     };
-    let lease = state.get_or_insert("browse-relay/fetch", || Arc::new(Mutex::new(()))).await;
-    let lease = lease.try_lock_owned().map_err(|_| anyhow!("request interception is already active or stopping on this tab"))?;
     let (paused, requests) = mpsc::channel(LIMIT);
     let (actions, command) = mpsc::channel(LIMIT);
     let (stop, mut stopping) = watch::channel(false);
     let (ended, end) = watch::channel(None);
     let (ready, enabled) = oneshot::channel();
+    let controller = Controller { stop, end };
+    *slot = Some(controller.clone());
+    drop(slot);
+    let session = Arc::new(Session { paused: Mutex::new(requests), actions, controller });
     tokio::spawn(async move {
         // A normal continue skips the response pause; fetch asks for one on that same network request.
         let patterns: Vec<_> = ["http://*", "https://*"].into_iter().flat_map(|url| {
@@ -152,21 +225,16 @@ pub(crate) async fn start(relay: Arc<Relay>, id: TabId) -> anyhow::Result<Arc<dy
             Ok(_) => Ok(()),
             Err(error) => {
                 let _ = ready.send(Err(format!("{error:#}")));
-                Ok(())
+                Err(anyhow!("Fetch enable was not confirmed"))
             }
         };
-        // Detaching the debugger already removes Fetch. Never disable a replacement attachment.
-        let cleanup = if tab.current(&tab.relay.st()).is_some() {
-            tab.send("Fetch.disable", json!({}), COMMAND_TIMEOUT).await.map(|_| ())
-        } else {
-            Ok(())
-        };
-        drop(lease);
-        let _ = ended.send(Some(result.and(cleanup).map_err(|error| format!("{error:#}"))));
+        let cleanup = tab.cleanup(result.is_err()).await;
+        let clean = cleanup.is_ok();
+        let error = cleanup.and(result).err().map(|error| format!("{error:#}"));
+        let _ = ended.send(Some(End { clean, error }));
     });
-    let session = Arc::new(Session { paused: Mutex::new(requests), actions, stop, end });
     if let Err(error) = enabled.await.map_err(|_| anyhow!(ENDED))? {
-        let _ = session.ended().await;
+        let _ = session.controller.finish(true).await;
         bail!(error);
     }
     Ok(session)
@@ -175,22 +243,39 @@ pub(crate) async fn start(relay: Arc<Relay>, id: TabId) -> anyhow::Result<Arc<dy
 struct Paused {
     request: Value,
     phase: Phase,
+    deadline: Instant,
 }
 
 enum Phase {
     Request,
-    Waiting(Reply),
+    Waiting { reply: Reply, mendel_keys: Option<Vec<String>> },
     Reading,
-    Response(Value),
+    Response { head: Value, mendel: Option<Mendel> },
 }
 
-type BodyRead = Pin<Box<dyn Future<Output = (String, Value, Reply, anyhow::Result<Value>)> + Send>>;
+type BodyRead = Pin<Box<dyn Future<Output = (String, Value, Reply, anyhow::Result<(Value, Option<Mendel>)>)> + Send>>;
 
 async fn run(tab: &Arc<Tab>, mut events: broadcast::Receiver<CdpEvent>, requests: &mpsc::Sender<Value>, mut commands: mpsc::Receiver<Action>) -> anyhow::Result<()> {
     let mut pending = HashMap::<String, Paused>::new();
+    let mut deadlines = BTreeSet::<(Instant, String)>::new();
     let mut bodies = FuturesUnordered::<BodyRead>::new();
     loop {
+        let deadline = deadlines.first().map(|(at, _)| *at);
         tokio::select! {
+            _ = async { tokio::time::sleep_until(deadline.expect("an armed deadline")).await }, if deadline.is_some() => {
+                let (_, id) = deadlines.pop_first().unwrap();
+                let request = pending.remove(&id).unwrap();
+                let (method, params) = match request.phase {
+                    Phase::Request => ("Fetch.continueRequest", json!({ "requestId": id, "interceptResponse": false })),
+                    Phase::Response { .. } => ("Fetch.continueResponse", json!({ "requestId": id })),
+                    Phase::Waiting { reply, .. } => {
+                        let _ = reply.send(Err("timed out waiting for the original response; resetting the debugger".into()));
+                        bail!("original routed response missed its deadline; resetting the debugger");
+                    }
+                    Phase::Reading => bail!("original routed body read missed its deadline; resetting the debugger"),
+                };
+                tab.send(method, params, COMMAND_TIMEOUT).await?;
+            }
             event = events.recv() => {
                 let CdpEvent { method, mut params, session_id } = match event {
                     Ok(event) => event,
@@ -199,34 +284,48 @@ async fn run(tab: &Arc<Tab>, mut events: broadcast::Receiver<CdpEvent>, requests
                 };
                 if session_id.is_some() || method != "Fetch.requestPaused" { continue; }
                 let Some(id) = params["requestId"].take().as_str().map(str::to_owned) else { continue };
+                let observed = Instant::now();
                 let response = params.get("responseStatusCode").is_some() || params.get("responseErrorReason").is_some();
                 if response {
-                    if let Some(paused) = pending.get_mut(&id) && matches!(paused.phase, Phase::Waiting(_)) {
-                        let Phase::Waiting(reply) = std::mem::replace(&mut paused.phase, Phase::Reading) else { unreachable!() };
+                    if let Some(paused) = pending.get_mut(&id) {
+                        if !matches!(paused.phase, Phase::Waiting { .. }) {
+                            // A repeated response event cannot be continued behind a running body read or handler.
+                            continue;
+                        }
+                        let Phase::Waiting { reply, mendel_keys } = std::mem::replace(&mut paused.phase, Phase::Reading) else { unreachable!() };
                         let tab = tab.clone();
                         let request = paused.request.clone();
                         bodies.push(Box::pin(async move {
-                            let result = read_body(&tab, &id, request, &params).await;
+                            let result = read_body(&tab, &id, request, &params, mendel_keys).await;
                             (id, params, reply, result)
                         }));
                     } else {
                         tab.send("Fetch.continueResponse", json!({ "requestId": id }), COMMAND_TIMEOUT).await?;
                     }
-                } else if tab.eligible(&params).await {
+                } else if !pending.contains_key(&id) && tokio::time::timeout(tab.request_timeout, tab.eligible(&params)).await.context("route eligibility timed out")? {
                     ensure!(pending.len() < LIMIT, "too many paused requests; interception was stopped");
                     let request = params["request"].take();
                     let value = json!({ "id": id, "request": request, "resourceType": params["resourceType"] });
-                    pending.insert(id, Paused { request, phase: Phase::Request });
+                    let deadline = observed + tab.request_timeout;
+                    deadlines.insert((deadline, id.clone()));
+                    pending.insert(id, Paused { request, phase: Phase::Request, deadline });
                     requests.try_send(value).context("could not deliver the paused request; interception was stopped")?;
-                } else {
+                } else if !pending.contains_key(&id) {
                     tab.send("Fetch.continueRequest", json!({ "requestId": id, "interceptResponse": false }), COMMAND_TIMEOUT).await?;
                 }
             }
-            Some((id, response, reply, result)) = bodies.next(), if !bodies.is_empty() => {
-                if let Some(paused) = pending.get_mut(&id) {
-                    paused.phase = Phase::Response(response);
+            Some((id, head, reply, result)) = bodies.next(), if !bodies.is_empty() => {
+                match result {
+                    Ok((value, mendel)) => {
+                        pending.get_mut(&id).unwrap().phase = Phase::Response { head, mendel };
+                        let _ = reply.send(Ok(value));
+                    }
+                    Err(error) => {
+                        let _ = reply.send(Err(format!("{error:#}")));
+                        // An RPC error or local timeout is not a completed body read. Never issue a continue here.
+                        bail!("original routed body read was not confirmed; resetting the debugger");
+                    }
                 }
-                let _ = reply.send(result.map_err(|error| format!("{error:#}")));
             }
             command = commands.recv() => {
                 let Some(Action { id, name, options, reply }) = command else { return Ok(()) };
@@ -234,30 +333,43 @@ async fn run(tab: &Arc<Tab>, mut events: broadcast::Receiver<CdpEvent>, requests
                     let _ = reply.send(Err("this route is no longer paused".into()));
                     continue;
                 };
-                let result = act(tab, &id, paused, &name, options).await;
-                if result.is_ok() {
-                    if name == "fetch" {
-                        paused.phase = Phase::Waiting(reply);
-                        continue;
+                let (method, params, mendel_keys) = match action_command(&id, paused, &name, options) {
+                    Ok(command) => command,
+                    Err(error) => { let _ = reply.send(Err(format!("{error:#}"))); continue; }
+                };
+                match tab.send(method, params, COMMAND_TIMEOUT).await {
+                    Ok(_) if name == "fetch" => paused.phase = Phase::Waiting { reply, mendel_keys },
+                    Ok(result) => {
+                        let deadline = pending.remove(&id).unwrap().deadline;
+                        deadlines.remove(&(deadline, id));
+                        let _ = reply.send(Ok(result));
                     }
-                    pending.remove(&id);
+                    Err(_) => {
+                        let _ = reply.send(Err(format!("{method} was not confirmed; resetting the debugger")));
+                        bail!("route action was not confirmed; resetting the debugger");
+                    }
                 }
-                let _ = reply.send(result.map_err(|error| format!("{error:#}")));
             }
         }
     }
 }
 
-async fn act(tab: &Tab, id: &str, paused: &Paused, action: &str, options: Value) -> anyhow::Result<Value> {
-    let response = match &paused.phase {
-        Phase::Request => None,
-        Phase::Response(response) => Some(response),
+type ActionCommand = (&'static str, Value, Option<Vec<String>>);
+
+fn action_command(id: &str, paused: &Paused, action: &str, options: Value) -> anyhow::Result<ActionCommand> {
+    let (response, mendel) = match &paused.phase {
+        Phase::Request => (None, None),
+        Phase::Response { head, mendel } => (Some(head), mendel.as_ref()),
         _ => bail!("await route.fetch() before handling the route"),
     };
+    let mut mendel_keys = None;
     let (method, mut params) = match action {
         "fetch" => {
             ensure!(response.is_none(), "route.fetch() can only be called once per request");
-            ensure!(options.is_null(), "route.fetch() does not take options");
+            if !options.is_null() {
+                let options = options_object(&options, &["mendelFlags"])?;
+                mendel_keys = options.get("mendelFlags").map(Mendel::keys).transpose()?;
+            }
             ("Fetch.continueRequest", json!({ "interceptResponse": true }))
         }
         "continue" => match response {
@@ -267,13 +379,12 @@ async fn act(tab: &Tab, id: &str, paused: &Paused, action: &str, options: Value)
                 ("Fetch.continueResponse", json!({}))
             }
         },
-        "fulfill" => ("Fetch.fulfillRequest", fulfill_params(&options, response)?),
+        "fulfill" => ("Fetch.fulfillRequest", fulfill_params(&options, response, mendel)?),
         "abort" => ("Fetch.failRequest", json!({ "errorReason": "Aborted" })),
         _ => bail!("unknown route action"),
     };
     params["requestId"] = id.into();
-    // Do not surface arbitrary CDP error text here: it can contain the request URL or server headers.
-    tab.send(method, params, COMMAND_TIMEOUT).await.map_err(|_| anyhow!("{method} could not handle the paused request"))
+    Ok((method, params, mendel_keys))
 }
 
 fn http_url(raw: &str) -> Option<Url> {
@@ -286,9 +397,13 @@ fn wire_headers(headers: &Value) -> anyhow::Result<Vec<Value>> {
     headers.iter().map(|(name, value)| {
         let value = value.as_str().context("header values must be strings")?;
         let name = name.to_ascii_lowercase();
-        ensure!(!matches!(name.as_str(), "host" | "cookie" | "set-cookie" | "set-cookie2" | "authorization" | "proxy-authorization" | "location"), "route cannot override the {name} header");
+        ensure!(!profile_cookie_header(&name) && !matches!(name.as_str(), "host" | "cookie" | "authorization" | "proxy-authorization" | "location"), "route cannot override the {name} header");
         Ok(json!({ "name": name, "value": value }))
     }).collect()
+}
+
+fn profile_cookie_header(name: &str) -> bool {
+    ["set-cookie", "set-cookie2", "clear-site-data"].iter().any(|header| name.eq_ignore_ascii_case(header))
 }
 
 fn options_object<'a>(options: &'a Value, supported: &[&str]) -> anyhow::Result<&'a serde_json::Map<String, Value>> {
@@ -320,18 +435,20 @@ fn continue_params(request: &Value, options: Value) -> anyhow::Result<Value> {
     Ok(params)
 }
 
-fn fulfill_params(options: &Value, response: Option<&Value>) -> anyhow::Result<Value> {
-    let map = options_object(options, &["status", "headers", "body", "json", "contentType"])?;
+fn fulfill_params(options: &Value, response: Option<&Value>, mendel: Option<&Mendel>) -> anyhow::Result<Value> {
+    let map = options_object(options, &["status", "headers", "body", "json", "contentType", "mendelFlags"])?;
     let status = match map.get("status") {
         Some(value) => value.as_u64().context("status must be an integer")?,
         None => response.and_then(|value| value["responseStatusCode"].as_u64()).unwrap_or(200),
     };
     ensure!((200..=599).contains(&status), "status must be 200–599");
-    ensure!(!map.contains_key("body") || !map.contains_key("json"), "pass body or json, not both");
+    ensure!(["body", "json", "mendelFlags"].iter().filter(|key| map.contains_key(**key)).count() <= 1, "pass only one of body, json or mendelFlags");
     let body = if let Some(json) = map.get("json") {
         Some(std::borrow::Cow::Owned(json.to_string()))
     } else if let Some(body) = map.get("body") {
         Some(std::borrow::Cow::Borrowed(body.as_str().context("body must be a string")?))
+    } else if let Some(overrides) = map.get("mendelFlags") {
+        Some(std::borrow::Cow::Owned(mendel.context("route.fetch() did not extract any Mendel flags")?.rewrite(overrides)?))
     } else {
         None
     };
@@ -348,7 +465,8 @@ fn fulfill_params(options: &Value, response: Option<&Value>) -> anyhow::Result<V
     };
     headers.retain(|header| {
         let name = header["name"].as_str().unwrap_or_default();
-        !(content_type.is_some() && name.eq_ignore_ascii_case("content-type")
+        !(profile_cookie_header(name)
+            || content_type.is_some() && name.eq_ignore_ascii_case("content-type")
             || (response.is_none() || body.is_some()) && ["content-length", "content-encoding", "transfer-encoding"].iter().any(|entry| name.eq_ignore_ascii_case(entry)))
     });
     if let Some(content_type) = content_type {
@@ -362,19 +480,17 @@ fn fulfill_params(options: &Value, response: Option<&Value>) -> anyhow::Result<V
     Ok(result)
 }
 
-async fn read_body(tab: &Tab, id: &str, request: Value, response: &Value) -> anyhow::Result<Value> {
-    let status = response["responseStatusCode"].as_u64().context("the routed request did not receive a response")?;
+async fn read_body(tab: &Tab, id: &str, request: Value, response: &Value, mendel_keys: Option<Vec<String>>) -> anyhow::Result<(Value, Option<Mendel>)> {
+    let status = response["responseStatusCode"].as_u64().unwrap_or_default();
     let headers = response["responseHeaders"].as_array().map(Vec::as_slice).unwrap_or_default();
     let header = |name: &str| headers.iter().find(|entry| entry["name"].as_str().is_some_and(|key| key.eq_ignore_ascii_case(name))).and_then(|entry| entry["value"].as_str());
-    let mime = header("content-type").unwrap_or_default().to_ascii_lowercase();
-    let body = if matches!(status, 204 | 205) || request["method"] == "HEAD" {
-        Value::String(String::new())
-    } else if (300..400).contains(&status) || header("content-length").and_then(|size| size.parse::<usize>().ok()).is_some_and(|size| size > BODY_LIMIT)
-        || !(mime.starts_with("text/") || mime.contains("json") || mime.contains("application/x-www-form-urlencoded") || mime.contains("multipart/form-data"))
+    let mime = header("content-type").unwrap_or_default().split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    let mendel_html = mendel_keys.is_some() && mime == "text/html";
+    let structured = mime == "application/json" || mime.ends_with("+json") || matches!(mime.as_str(), "application/x-www-form-urlencoded" | "multipart/form-data");
+    let raw = if status >= 200 && status != 204 && status != 205 && !(300..400).contains(&status) && request["method"] != "HEAD"
+        && (mendel_html || structured) && header("content-length").and_then(|size| size.parse::<usize>().ok()).is_none_or(|size| size <= BODY_LIMIT)
     {
-        Value::Null
-    } else {
-        let mut result = tab.send("Fetch.getResponseBody", json!({ "requestId": id }), BODY_TIMEOUT).await.map_err(|_| anyhow!("could not read the original response body"))?;
+        let mut result = tab.send("Fetch.getResponseBody", json!({ "requestId": id }), tab.request_timeout).await.map_err(|_| anyhow!("could not confirm the original response body read"))?;
         if result["base64Encoded"] == true {
             result["body"].as_str().filter(|text| text.len() <= 4 * BODY_LIMIT.div_ceil(3)).and_then(|text| STANDARD.decode(text).ok())
                 .filter(|bytes| bytes.len() <= BODY_LIMIT).and_then(|bytes| String::from_utf8(bytes).ok()).map(Value::String).unwrap_or_default()
@@ -383,6 +499,17 @@ async fn read_body(tab: &Tab, id: &str, request: Value, response: &Value) -> any
         } else {
             Value::Null
         }
-    };
-    Ok(json!({ "status": status, "statusText": response["responseStatusText"], "headers": headers, "body": body, "request": request }))
+    } else { Value::Null };
+    let (body, mendel_flags, mendel) = if mendel_html {
+        let html = match raw {
+            Value::String(source) => Mendel::extract(source, mendel_keys.unwrap()),
+            _ => None,
+        };
+        match html {
+            Some((mendel, flags)) => (Value::Null, Value::String(flags.to_string()), Some(mendel)),
+            None => (Value::Null, Value::Null, None),
+        }
+    } else { (raw, Value::Null, None) };
+    Ok((json!({ "status": status, "statusText": response["responseStatusText"], "headers": headers, "body": body,
+        "request": request, "mendelFlags": mendel_flags }), mendel))
 }

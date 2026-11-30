@@ -39,11 +39,14 @@ export type PageStatus = {
   readonly recording?: boolean
 }
 
+export const extensionCapabilityFetchLease = "fetch-lease"
+
 const commandMethods = [
   "ping",
   "debugger.attach",
   "debugger.detach",
   "debugger.sendCommand",
+  "debugger.fetch",
   "tabs.create",
   "tabs.remove",
   "tabs.keepOpen",

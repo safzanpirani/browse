@@ -79,7 +79,7 @@ async fn next(socket: &mut Socket) -> Value {
 }
 
 /// What a modern fake extension announces in its hello. Older ones get a slice of this where a test needs one.
-const CAPABILITIES: &[&str] = &["tab-release", "tab-windows", "keep-open"];
+const CAPABILITIES: &[&str] = &["tab-release", "tab-windows", "keep-open", "fetch-lease"];
 /// The fake extension's version, except where a test is about an older extension.
 const TEST_VERSION: &str = "9.9.9";
 
@@ -138,7 +138,7 @@ impl Seen {
         self.0.lock().unwrap().iter().filter(|c| c["method"] == method).cloned().collect()
     }
     fn cdp(&self, method: &str) -> Vec<Value> {
-        self.commands("debugger.sendCommand").into_iter().filter(|c| c["params"]["method"] == method).collect()
+        self.0.lock().unwrap().iter().filter(|c| matches!(c["method"].as_str(), Some("debugger.sendCommand" | "debugger.fetch")) && c["params"]["method"] == method).cloned().collect()
     }
 }
 
@@ -151,9 +151,18 @@ struct TargetAnswers {
     held: HashMap<i64, Arc<Notify>>,
     /// What `Page.enable` answers instead of succeeding, until the test clears it.
     refuse: Option<String>,
+    fetch: FetchWire,
 }
 
 type TargetUrls = Arc<Mutex<TargetAnswers>>;
+
+#[derive(Default)]
+struct FetchWire {
+    enabled: std::collections::HashSet<i64>,
+    paused: std::collections::HashSet<(i64, String)>,
+    held: HashMap<String, Arc<Notify>>,
+    body: Option<Value>,
+}
 
 /// Answers the relay's commands like the extension, records them, and sends whatever is pushed to `events`.
 fn fake_extension(socket: Socket, next_tab: i64) -> (Arc<Seen>, mpsc::UnboundedSender<Value>) {
@@ -164,6 +173,7 @@ fn fake_extension_with_urls(socket: Socket, next_tab: i64, urls: TargetUrls) -> 
     let seen = Arc::new(Seen::default());
     let (events, mut outgoing) = mpsc::unbounded_channel::<Value>();
     let (mut sink, mut stream) = socket.split();
+    let event_urls = urls.clone();
     let (replies, mut replies_rx) = mpsc::unbounded_channel::<Value>();
     tokio::spawn(async move {
         loop {
@@ -172,6 +182,16 @@ fn fake_extension_with_urls(socket: Socket, next_tab: i64, urls: TargetUrls) -> 
                 Some(m) = replies_rx.recv() => m,
                 else => break,
             };
+            if message["testClose"] == true {
+                let _ = sink.close().await;
+                break;
+            }
+            if message["method"] == "debugger.event" && message["params"]["method"] == "Fetch.requestPaused" {
+                let tab = message["params"]["tabId"].as_i64().unwrap();
+                let id = message["params"]["params"]["requestId"].as_str().unwrap();
+                let mut state = event_urls.lock().unwrap();
+                if state.fetch.enabled.contains(&tab) { state.fetch.paused.insert((tab, id.to_owned())); }
+            }
             if sink.send(Message::Text(message.to_string().into())).await.is_err() {
                 break;
             }
@@ -213,6 +233,45 @@ fn fake_extension_with_urls(socket: Socket, next_tab: i64, urls: TargetUrls) -> 
                     }
                     json!({ "settings": settings.clone() })
                 }
+                "debugger.fetch" => {
+                    let tab = params["tabId"].as_i64().unwrap();
+                    let method = params["method"].as_str().unwrap();
+                    let request = &params["params"]["requestId"];
+                    let (result, hold) = {
+                        let mut state = urls.lock().unwrap();
+                        let fetch = &mut state.fetch;
+                        let result = match method {
+                            "Fetch.getResponseBody" => fetch.body.clone().unwrap_or_else(|| json!({ "base64Encoded": true, "body": "eyJ0b2tlbiI6IjEyMzQiLCJlY2hvIjoxMjM0LCJmbGFnIjoxfQ==" })),
+                            _ => json!({}),
+                        };
+                        let hold = fetch.held.remove(method);
+                        if method == "Fetch.enable" { fetch.enabled.insert(tab); }
+                        if let Some(request) = request.as_str() && method != "Fetch.getResponseBody" {
+                            fetch.paused.remove(&(tab, request.to_owned()));
+                        }
+                        (result, hold)
+                    };
+                    let urls = urls.clone();
+                    let replies = replies.clone();
+                    let disable = method == "Fetch.disable";
+                    tokio::spawn(async move {
+                        if let Some(hold) = hold { hold.notified().await; }
+                        if disable {
+                            let mut state = urls.lock().unwrap();
+                            state.fetch.enabled.remove(&tab);
+                            state.fetch.paused.retain(|(which, _)| *which != tab);
+                        }
+                        let _ = replies.send(json!({ "id": id, "result": result }));
+                    });
+                    continue;
+                }
+                "tabs.remove" | "debugger.detach" => {
+                    let tab = params["tabId"].as_i64().unwrap();
+                    let mut state = urls.lock().unwrap();
+                    state.fetch.enabled.remove(&tab);
+                    state.fetch.paused.retain(|(which, _)| *which != tab);
+                    json!({})
+                }
                 "debugger.sendCommand" => match params["method"].as_str().unwrap_or("") {
                     "Target.getTargetInfo" => {
                         let tab = params["tabId"].as_i64().unwrap();
@@ -240,7 +299,6 @@ fn fake_extension_with_urls(socket: Socket, next_tab: i64, urls: TargetUrls) -> 
                         }
                         json!({})
                     }
-                    "Fetch.getResponseBody" => json!({ "base64Encoded": true, "body": "eyJ0b2tlbiI6IjEyMzQiLCJlY2hvIjoxMjM0LCJmbGFnIjoxfQ==" }),
                     "Runtime.evaluate" => json!({ "result": { "type": "number", "value": 42 } }),
                     "Network.getCookies" => json!({ "cookies": [
                         { "domain": "example.com" }, { "domain": "bank.com" }, { "domain": ".example.com" }, { "domain": "shop.example.net" },
@@ -268,6 +326,9 @@ fn fake_extension_with_urls(socket: Socket, next_tab: i64, urls: TargetUrls) -> 
             };
             let _ = replies.send(json!({ "id": id, "result": result }));
         }
+        let mut state = urls.lock().unwrap();
+        state.fetch.enabled.clear();
+        state.fetch.paused.clear();
     });
     (seen, events)
 }

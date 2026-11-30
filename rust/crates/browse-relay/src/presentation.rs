@@ -297,6 +297,7 @@ impl Relay {
         if self.is_direct_tab(tab) {
             return self.run_direct_handoff(tab, message, timeout).await;
         }
+        let routing = crate::routing::before_handoff(self, tab).await?;
         let (done, outcome) = oneshot::channel();
         let id = crate::util::random_hex(16);
         let status = {
@@ -325,6 +326,7 @@ impl Relay {
             self.ext_best_effort(tab, "action.setBadge", badge);
             status
         };
+        drop(routing);
         rlog!("handoff.started", tabId = tab);
         // A call stopped while it waits (its client went away, the toolbar button) takes its card down with it.
         let mut pending = PendingHandoff { relay: self.clone(), id: id.clone(), tab, armed: true };

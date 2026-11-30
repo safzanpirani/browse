@@ -35,11 +35,13 @@ export async function attach(tabId: number) {
   void persist()
 }
 
-/** Detaches the debugger from the tab; the tab's debugger does not need to be attached by this call. */
+/** Fetch teardown needs confirmation; an unrelated debugger error must not free the lease. */
 export async function detach(tabId: number) {
+  await chrome.debugger.detach({ tabId }).catch((error: unknown) => {
+    if (!/not attached|no tab with (?:given )?id/i.test(message(error))) throw error
+  })
   attached.delete(tabId)
   void persist()
-  await chrome.debugger.detach({ tabId }).catch(() => undefined)
 }
 
 /** The tabs this worker holds a debugger attachment on. */

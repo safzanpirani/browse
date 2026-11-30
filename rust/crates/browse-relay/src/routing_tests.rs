@@ -5,6 +5,10 @@ use base64::Engine;
 use browse_core::Tool;
 
 async fn connected_routes(profile: &str, local: i64) -> (Harness, Arc<Seen>, mpsc::UnboundedSender<Value>) {
+    connected_faults(profile, local, TargetUrls::default()).await
+}
+
+async fn connected_faults(profile: &str, local: i64, state: TargetUrls) -> (Harness, Arc<Seen>, mpsc::UnboundedSender<Value>) {
     let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-route-test-{}", crate::util::random_hex(6))));
     let options = ServeOptions { port: Some(0), paths: paths.clone(), version: "0.0.0-test".into(), ..ServeOptions::default() };
     let mut tools: Vec<Arc<dyn Tool>> = crate::tools();
@@ -12,7 +16,7 @@ async fn connected_routes(profile: &str, local: i64) -> (Harness, Arc<Seen>, mps
     tools.extend(browse_script::tools(&tools));
     let h = Harness { handle: start(options, tools).await.unwrap(), paths };
     let socket = pair_with_token(h.handle.port(), &h.paths, profile).await;
-    let (seen, events) = fake_extension(socket, local);
+    let (seen, events) = fake_extension_with_urls(socket, local, state);
     events.send(json!({ "method": "ready" })).unwrap();
     eventually("the browser to connect", || h.handle.relay.st().connected()).await;
     (h, seen, events)
@@ -30,6 +34,12 @@ fn request(id: &str, url: &str, frame: &str) -> Value {
     json!({ "requestId": id, "frameId": frame, "resourceType": "Fetch", "request": {
         "url": url, "method": "GET", "headers": { "Authorization": "Bearer very-secret-header" }
     } })
+}
+
+fn document(id: &str, frame: &str) -> Value {
+    let mut event = request(id, "https://example.com/", frame);
+    event["resourceType"] = "Document".into();
+    event
 }
 
 fn commands(seen: &Seen, method: &str, id: &str) -> Vec<Value> {
@@ -72,6 +82,9 @@ async fn fetch_rewrites_the_original_response_and_unroute_disables_interception(
         { "name": "Content-Type", "value": "application/json" },
         { "name": "Content-Encoding", "value": "gzip" },
         { "name": "Content-Length", "value": "35" },
+        { "name": "Set-Cookie", "value": "probe=upstream; Path=/" },
+        { "name": "sEt-CoOkIe2", "value": "other=upstream" },
+        { "name": "Clear-Site-Data", "value": "\"cookies\"" },
         { "name": "Content-Security-Policy", "value": "default-src 'self'" }
     ]);
     page_event(&events, 7, "Fetch.requestPaused", response);
@@ -162,7 +175,7 @@ async fn abort_and_timeout_release_routes_without_closing_the_tab() {
 }
 
 #[tokio::test]
-async fn read_only_refuses_routing_and_lent_tab_release_detaches_without_closing() {
+async fn read_only_and_lent_tabs_refuse_routing_before_sending_fetch() {
     let (h, seen, events) = connected_routes("profile-route-lent", 90).await;
     let relay = h.handle.relay.clone();
     let browser = h.handle.browser();
@@ -172,10 +185,175 @@ async fn read_only_refuses_routing_and_lent_tab_release_detaches_without_closing
     assert!(seen.cdp("Fetch.enable").is_empty());
     events.send(json!({ "method": "toolbar.clicked", "params": { "tabId": 55 } })).unwrap();
     eventually("the lent tab", || relay.st().tabs.contains_key(&55)).await;
-    let output = execute(relay.clone(), 55, "await page.route('**', () => {}); await page.close(); return 'released'", 2_000).await;
+    let refused = execute(relay.clone(), 55, "await page.route('**', () => {})", 2_000).await;
+    assert!(refused.is_error && tool_text(&refused).contains("cannot intercept a lent tab"), "{}", tool_text(&refused));
+    assert!(relay.st().tabs.contains_key(&55));
+    assert!(seen.commands("debugger.fetch").is_empty());
+    let output = execute(relay.clone(), 55, "await page.close(); return 'released'", 2_000).await;
     assert!(!output.is_error, "{}", tool_text(&output));
     assert!(!relay.st().tabs.contains_key(&55));
     assert!(seen.commands("debugger.detach").iter().any(|c| c["params"]["tabId"] == 55));
     assert!(seen.commands("tabs.remove").is_empty());
+    assert!(seen.cdp("Fetch.enable").is_empty());
+}
+
+#[tokio::test]
+async fn documents_only_expose_selected_mendel_flags() {
+    let state = TargetUrls::default();
+    let html = r#"<script>let data = {"SNlM0e":"fixture-secret-outside-field","TSDtV":"{\"flags\":{\"1\":true,\"2\":7}}"}</script>"#;
+    state.lock().unwrap().fetch.body = Some(json!({ "body": html, "base64Encoded": false }));
+    let (h, seen, events) = connected_faults("profile-route-field", 71, state.clone()).await;
+    let tab = h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let job = tokio::spawn(execute(h.handle.relay.clone(), tab, r#"
+        let done = false;
+        await page.route('**', async (route) => {
+            const response = await route.fetch({mendelFlags: ['1']});
+            try { await response.text(); throw Error('HTML was readable') }
+            catch (error) { if (!error.message.includes('not structured text')) throw error }
+            const flags = await response.mendelFlags();
+            if (JSON.stringify(flags) !== '{"1":true}') throw Error('wrong projection');
+            if (JSON.stringify(response).includes('fixture-secret-outside-field')) throw Error('raw document crossed boundary');
+            await route.fulfill({mendelFlags: {'1':false}});
+            done = true;
+        });
+        while (!done) await page.waitForTimeout(5);
+        return 'rewritten';
+    "#, 2_000));
+    eventually("Fetch.enable", || !seen.cdp("Fetch.enable").is_empty()).await;
+    page_event(&events, 71, "Fetch.requestPaused", document("html", "T71"));
+    eventually("original document request", || !commands(&seen, "Fetch.continueRequest", "html").is_empty()).await;
+    let mut response = document("html", "T71");
+    response["responseStatusCode"] = 200.into();
+    response["responseHeaders"] = json!([{ "name": "Content-Type", "value": "text/html; charset=utf-8" }]);
+    page_event(&events, 71, "Fetch.requestPaused", response);
+    let output = job.await.unwrap();
+    assert!(!output.is_error, "{}", tool_text(&output));
+    let data = commands(&seen, "Fetch.fulfillRequest", "html").pop().unwrap();
+    let body = base64::engine::general_purpose::STANDARD.decode(data["params"]["params"]["body"].as_str().unwrap()).unwrap();
+    assert_eq!(String::from_utf8(body).unwrap(), html.replacen("true", "false", 1));
+    assert!(state.lock().unwrap().fetch.paused.is_empty());
+}
+
+#[tokio::test]
+async fn a_throwing_handler_resumes_the_request_once() {
+    let state = TargetUrls::default();
+    let (h, seen, events) = connected_faults("profile-route-throw", 72, state.clone()).await;
+    let tab = h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let job = tokio::spawn(execute(h.handle.relay.clone(), tab, r#"
+        await page.route('**', () => { throw Error('handler fault') });
+        await page.waitForTimeout(450);
+        return 'finished';
+    "#, 2_000));
+    eventually("Fetch.enable", || !seen.cdp("Fetch.enable").is_empty()).await;
+    page_event(&events, 72, "Fetch.requestPaused", document("throw", "T72"));
+    eventually("the handler's automatic continue", || !commands(&seen, "Fetch.continueRequest", "throw").is_empty()).await;
+    let output = job.await.unwrap();
+    assert!(!output.is_error && tool_text(&output).contains("handler fault"), "{}", tool_text(&output));
+    assert_eq!(commands(&seen, "Fetch.continueRequest", "throw").len(), 1);
+    assert!(state.lock().unwrap().fetch.paused.is_empty());
+}
+
+#[tokio::test]
+async fn an_unhandled_pause_expires_and_rejects_a_late_action() {
+    let state = TargetUrls::default();
+    let (h, seen, events) = connected_faults("profile-route-deadline", 73, state.clone()).await;
+    let tab = h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let session = crate::routing::start_with_timeout(h.handle.relay.clone(), tab, Duration::from_millis(120)).await.unwrap();
+    page_event(&events, 73, "Fetch.requestPaused", document("late", "T73"));
+    assert!(session.next().await.unwrap().is_some());
+    eventually("the pause's deadline to resume it", || !commands(&seen, "Fetch.continueRequest", "late").is_empty()).await;
+    assert!(session.act("late", "abort", json!({})).await.unwrap_err().to_string().contains("no longer paused"));
+    assert_eq!(commands(&seen, "Fetch.continueRequest", "late").len(), 1);
+    assert!(commands(&seen, "Fetch.failRequest", "late").is_empty());
+    assert!(state.lock().unwrap().fetch.paused.is_empty());
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_timed_out_body_read_resets_without_resuming_the_unconfirmed_read() {
+    let state = TargetUrls::default();
+    let hold = Arc::new(Notify::new());
+    state.lock().unwrap().fetch.held.insert("Fetch.getResponseBody".into(), hold.clone());
+    let (h, seen, events) = connected_faults("profile-route-body-timeout", 74, state.clone()).await;
+    let tab = h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let session = crate::routing::start_with_timeout(h.handle.relay.clone(), tab, Duration::from_millis(250)).await.unwrap();
+    page_event(&events, 74, "Fetch.requestPaused", document("reading", "T74"));
+    assert!(session.next().await.unwrap().is_some());
+    let reading = { let session = session.clone(); tokio::spawn(async move { session.act("reading", "fetch", Value::Null).await }) };
+    eventually("request allowed to reach response", || !commands(&seen, "Fetch.continueRequest", "reading").is_empty()).await;
+    let mut response = document("reading", "T74");
+    response["responseStatusCode"] = 200.into();
+    response["responseHeaders"] = json!([{ "name": "Content-Type", "value": "application/json" }]);
+    page_event(&events, 74, "Fetch.requestPaused", response);
+    eventually("the body read to reach Chrome", || !commands(&seen, "Fetch.getResponseBody", "reading").is_empty()).await;
+    assert!(reading.await.unwrap().is_err());
+    session.close().await.unwrap();
+    hold.notify_one();
+    assert_eq!(seen.cdp("Fetch.disable")[0]["params"]["reset"], true);
+    assert!(commands(&seen, "Fetch.continueResponse", "reading").is_empty());
+    assert!(state.lock().unwrap().fetch.paused.is_empty());
+}
+
+#[tokio::test]
+async fn closing_or_disconnecting_releases_a_pending_pause() {
+    for disconnect in [false, true] {
+        let state = TargetUrls::default();
+        let (h, _, events) = connected_faults("profile-route-release", 75, state.clone()).await;
+        let relay = h.handle.relay.clone();
+        let tab = h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap().tab;
+        let session = crate::routing::start(relay.clone(), tab).await.unwrap();
+        page_event(&events, 75, "Fetch.requestPaused", document("paused", "T75"));
+        assert!(session.next().await.unwrap().is_some());
+        assert_eq!(state.lock().unwrap().fetch.paused.len(), 1);
+        if disconnect {
+            events.send(json!({ "testClose": true })).unwrap();
+        } else {
+            assert!(!tool(&relay, "tabs", json!({ "action": "close", "tab": tab })).await.is_error);
+        }
+        eventually("tab release", || !relay.st().tabs.contains_key(&tab)).await;
+        assert!(session.next().await.unwrap().is_none());
+        eventually("Chrome cleared the pause", || state.lock().unwrap().fetch.paused.is_empty()).await;
+    }
+}
+
+#[tokio::test]
+async fn a_second_execute_cannot_enable_while_disable_is_in_flight() {
+    let state = TargetUrls::default();
+    let hold = Arc::new(Notify::new());
+    state.lock().unwrap().fetch.held.insert("Fetch.disable".into(), hold.clone());
+    let (h, seen, _) = connected_faults("profile-route-reuse", 76, state).await;
+    let relay = h.handle.relay.clone();
+    let tab = h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let session = crate::routing::start(relay.clone(), tab).await.unwrap();
+    let close = tokio::spawn(async move { session.close().await });
+    eventually("disable command without confirmation", || seen.cdp("Fetch.disable").len() == 1).await;
+    let output = execute(relay.clone(), tab, "await page.route('**', () => {})", 2_000).await;
+    assert!(output.is_error && tool_text(&output).contains("already active or stopping"), "{}", tool_text(&output));
     assert_eq!(seen.cdp("Fetch.enable").len(), 1);
+    hold.notify_one();
+    close.await.unwrap().unwrap();
+    assert!(!execute(relay, tab, "await page.route('**', () => {})", 2_000).await.is_error);
+    assert_eq!(seen.cdp("Fetch.enable").len(), 2);
+}
+
+#[tokio::test]
+async fn standalone_handoff_does_not_show_the_card_before_routes_stop() {
+    let state = TargetUrls::default();
+    let hold = Arc::new(Notify::new());
+    state.lock().unwrap().fetch.held.insert("Fetch.disable".into(), hold.clone());
+    let (h, seen, events) = connected_faults("profile-route-handoff", 77, state.clone()).await;
+    let relay = h.handle.relay.clone();
+    let tab = h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let session = crate::routing::start(relay.clone(), tab).await.unwrap();
+    page_event(&events, 77, "Fetch.requestPaused", document("before-card", "T77"));
+    assert!(session.next().await.unwrap().is_some());
+    let handoff = { let relay = relay.clone(); tokio::spawn(async move { tool(&relay, "handoff", json!({ "tab": tab, "message": "test", "timeoutSeconds": 3 })).await }) };
+    eventually("Fetch disable requested", || seen.cdp("Fetch.disable").len() == 1).await;
+    assert!(!relay.st().handoffs.contains_key(&tab));
+    assert!(!state.lock().unwrap().fetch.paused.is_empty());
+    hold.notify_one();
+    eventually("handoff card after disable", || seen.commands("pageStatus.set").iter().any(|c| c["params"]["status"]["state"] == "waiting")).await;
+    assert!(state.lock().unwrap().fetch.paused.is_empty());
+    relay.finish_handoff(tab, "continued");
+    assert!(!handoff.await.unwrap().is_error);
 }

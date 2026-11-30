@@ -15,6 +15,7 @@ import { PageScripts } from "../page-scripts"
 import { TabCleanup } from "../tab-cleanup"
 import { ToolbarNotice } from "../toolbar-notice"
 import { UserSettings } from "../user-settings"
+import { type FetchLeases } from "./fetch-lease"
 import {
   ATTACHED_TITLE,
   MAX_MESSAGE,
@@ -24,6 +25,7 @@ import {
   sessionName,
   sleep,
   SLOW_CDP,
+  string,
   text,
   TIMED_OUT,
   withTimeout,
@@ -74,6 +76,7 @@ export function createRelayCommands(deps: {
   }) => void
   readonly setUpdateNotice: (notice: AgentRelayUpdate | undefined) => void
   readonly sendCommand: (params: JsonObject | undefined) => Promise<JsonObject>
+  readonly fetchLeases: FetchLeases
   readonly group: (tabId: number, sessionId: string | undefined, current: WebSocket) => Promise<number>
   readonly ungroup: (tabId: number, options?: { finished?: boolean; released?: boolean }) => Promise<void>
   /** True for the first `tabs.ungroup` after a debugging-bar cancel of a tab an agent opened: it must stay as it is. */
@@ -125,6 +128,7 @@ export function createRelayCommands(deps: {
       case "debugger.attach": {
         const tabId = number(params, "tabId")
         TabCleanup.touch(tabId)
+        await deps.fetchLeases.beforeAttach(tabId, current)
         // A click's attach comes back here; a failure is told to the user instead of only returned to the relay.
         const clicked = ToolbarNotice.take(tabId)
         try {
@@ -140,8 +144,15 @@ export function createRelayCommands(deps: {
       }
       case "debugger.detach": {
         const tabId = number(params, "tabId")
+        const known = deps.relayTabs.has(tabId)
         deps.forget(tabId)
-        await DebuggerHub.detach(tabId)
+        try {
+          await deps.fetchLeases.detach(tabId)
+        } catch (error) {
+          if (known) deps.relayTabs.add(tabId)
+          deps.notify()
+          throw error
+        }
         // A released agent tab stays as it is: grouped and tracked, so the idle-cleanup setting (never, or a
         // number of minutes) decides when it closes. Any other detach finishes with the tab.
         if (params?.release !== true) await deps.ungroup(tabId, { finished: true })
@@ -150,6 +161,12 @@ export function createRelayCommands(deps: {
       case "debugger.sendCommand":
         TabCleanup.touch(number(params, "tabId"))
         return deps.sendCommand(params)
+      case "debugger.fetch": {
+        const tabId = number(params, "tabId")
+        if (!deps.relayTabs.has(tabId)) throw new Error("Fetch requires an attached browse tab")
+        return deps.fetchLeases.run(current, tabId, string(params, "lease"), string(params, "method"),
+          isJsonObject(params?.params) ? params.params : undefined, params?.reset === true)
+      }
       case "tabs.create": {
         // In the background of the user's window (or the agents' own unfocused window, by setting), never in front
         // of the user's tabs.

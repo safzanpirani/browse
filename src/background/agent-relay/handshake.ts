@@ -4,7 +4,7 @@ import {
   extensionCapabilityTabWindows,
   extensionProtocolVersion,
 } from "../../../cli/src/protocol"
-import { defaultRelayPort, isJsonObject, relayPortHint, relayPorts } from "../../agent-relay/protocol"
+import { defaultRelayPort, extensionCapabilityFetchLease, isJsonObject, relayPortHint, relayPorts } from "../../agent-relay/protocol"
 import {
   BROWSER_NAME_KEY,
   RELAY_ADDRESS_KEY,
@@ -82,6 +82,7 @@ export function createRelayHandshake(deps: {
   readonly generation: () => number
   readonly notify: () => void
   readonly resetAndConnect: (reason: string, closeReason?: string) => void
+  readonly beforeAuthenticated: (current: WebSocket) => Promise<void>
   readonly onAuthenticated: (current: WebSocket, skew: ProtocolSkew | undefined) => void
 }) {
   /** Sockets whose relay proved it holds this browser's token; nothing else is obeyed. */
@@ -270,7 +271,7 @@ export function createRelayHandshake(deps: {
           // when a relay releases it instead of closing it. `tab-windows` places a new tab by `newWindow`, `beside`
           // and `follow`, and says which window tabs are in (`tabs.windows`); `keep-open` lets a relay hold a tab
           // past idle cleanup.
-          capabilities: [extensionCapabilityTabRelease, extensionCapabilityTabWindows, extensionCapabilityKeepOpen],
+          capabilities: [extensionCapabilityTabRelease, extensionCapabilityTabWindows, extensionCapabilityKeepOpen, extensionCapabilityFetchLease],
           profileId: profile.id,
           profileName: profile.name ?? "browse",
           // What agents call this browser: the name set on the status page, else the relay names it from these
@@ -401,6 +402,8 @@ export function createRelayHandshake(deps: {
     // dialled exactly as given, so they must not overwrite the port the form and scans treat as proven.
     if (deps.automatic() && deps.hostPort().host === "127.0.0.1")
       await chrome.storage.local.set({ [PROVEN_PORT_KEY]: pending.port })
+    await deps.beforeAuthenticated(current)
+    if (deps.currentSocket() !== current || current.readyState !== WebSocket.OPEN) return
     trusted.add(current)
     tokenRefused = undefined
     codeRejected = false
