@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "browse"
-version = "0.1.5-omp.2"
+version = "0.1.5-omp.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -111,7 +111,7 @@ dependencies = [
 
 [[package]]
 name = "browse-bidi"
-version = "0.1.5-omp.2"
+version = "0.1.5-omp.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -128,7 +128,7 @@ dependencies = [
 
 [[package]]
 name = "browse-capture"
-version = "0.1.5-omp.2"
+version = "0.1.5-omp.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -149,7 +149,7 @@ dependencies = [
 
 [[package]]
 name = "browse-cdp"
-version = "0.1.5-omp.2"
+version = "0.1.5-omp.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -165,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "browse-conformance"
-version = "0.1.5-omp.2"
+version = "0.1.5-omp.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -185,7 +185,7 @@ dependencies = [
 
 [[package]]
 name = "browse-core"
-version = "0.1.5-omp.2"
+version = "0.1.5-omp.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -199,7 +199,7 @@ dependencies = [
 
 [[package]]
 name = "browse-page"
-version = "0.1.5-omp.2"
+version = "0.1.5-omp.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -218,7 +218,7 @@ dependencies = [
 
 [[package]]
 name = "browse-relay"
-version = "0.1.5-omp.2"
+version = "0.1.5-omp.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "browse-script"
-version = "0.1.5-omp.2"
+version = "0.1.5-omp.3"
 dependencies = [
  "anyhow",
  "async-trait",
