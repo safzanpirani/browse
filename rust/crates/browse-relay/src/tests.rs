@@ -162,6 +162,7 @@ struct FetchWire {
     paused: std::collections::HashSet<(i64, String)>,
     held: HashMap<String, Arc<Notify>>,
     body: Option<Value>,
+    refuse_disable: bool,
 }
 
 /// Answers the relay's commands like the extension, records them, and sends whatever is pushed to `events`.
@@ -240,6 +241,10 @@ fn fake_extension_with_urls(socket: Socket, next_tab: i64, urls: TargetUrls) -> 
                     let (result, hold) = {
                         let mut state = urls.lock().unwrap();
                         let fetch = &mut state.fetch;
+                        if method == "Fetch.disable" && fetch.refuse_disable {
+                            let _ = replies.send(json!({ "id": id, "error": "disable and detach unconfirmed" }));
+                            continue;
+                        }
                         let result = match method {
                             "Fetch.getResponseBody" => fetch.body.clone().unwrap_or_else(|| json!({ "base64Encoded": true, "body": "eyJ0b2tlbiI6IjEyMzQiLCJlY2hvIjoxMjM0LCJmbGFnIjoxfQ==" })),
                             _ => json!({}),

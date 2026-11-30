@@ -123,6 +123,8 @@ pub struct Tab {
     pub id: i64,
     pub link_key: String,
     pub target_id: String,
+    /// Changes only after a debugger setup has been confirmed, even when the tab's other state is kept.
+    pub attachment: u64,
     pub url: String,
     pub title: String,
     pub owner: Owner,

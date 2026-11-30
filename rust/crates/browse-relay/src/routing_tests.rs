@@ -55,6 +55,7 @@ async fn fetch_rewrites_the_original_response_and_unroute_disables_interception(
     page_event(&events, 7, "Page.frameNavigated", json!({ "frame": { "id": "T7", "url": "https://example.com/" } }));
     eventually("the original document", || relay.st().tabs[&tab].url == "https://example.com/").await;
     let job = tokio::spawn(execute(relay, tab, r#"
+        if (!page.routeSupports('cookie-safe-fulfill') || page.routeSupports('unknown')) throw Error('wrong route capability');
         let seen;
         const handler = async (route) => {
             const request = route.request(), response = await route.fetch(), body = await response.json();
@@ -356,4 +357,56 @@ async fn standalone_handoff_does_not_show_the_card_before_routes_stop() {
     assert!(state.lock().unwrap().fetch.paused.is_empty());
     relay.finish_handoff(tab, "continued");
     assert!(!handoff.await.unwrap().is_error);
+}
+
+#[tokio::test]
+async fn a_detached_body_read_reconnects_the_same_tab_and_retires_its_quarantine() {
+    let state = TargetUrls::default();
+    let hold = Arc::new(Notify::new());
+    {
+        let mut state = state.lock().unwrap();
+        state.fetch.held.insert("Fetch.getResponseBody".into(), hold.clone());
+        state.fetch.refuse_disable = true;
+    }
+    let (h, seen, events) = connected_faults("profile-route-reconnect", 78, state.clone()).await;
+    let relay = h.handle.relay.clone();
+    let opened = tool(&relay, "tabs", json!({"action":"new", "id":"route-reconnect"})).await;
+    assert!(!opened.is_error, "{}", tool_text(&opened));
+    let original = h.handle.browser().tabs().await.unwrap().into_iter().find(|tab| tab.chosen.as_deref() == Some("route-reconnect")).unwrap();
+    let tab = original.tab;
+    let (old_attachment, old_state) = {
+        let st = relay.st();
+        (st.tabs[&tab].attachment, st.tabs[&tab].state.clone())
+    };
+    let session = crate::routing::start(relay.clone(), tab).await.unwrap();
+    page_event(&events, 78, "Fetch.requestPaused", document("reading-before-drop", "T78"));
+    assert!(session.next().await.unwrap().is_some());
+    let reading = { let session = session.clone(); tokio::spawn(async move { session.act("reading-before-drop", "fetch", Value::Null).await }) };
+    eventually("original request reached server", || !commands(&seen, "Fetch.continueRequest", "reading-before-drop").is_empty()).await;
+    let mut response = document("reading-before-drop", "T78");
+    response["responseStatusCode"] = 200.into();
+    response["responseHeaders"] = json!([{ "name": "Content-Type", "value": "application/json" }]);
+    page_event(&events, 78, "Fetch.requestPaused", response);
+    eventually("a body read in flight", || !commands(&seen, "Fetch.getResponseBody", "reading-before-drop").is_empty()).await;
+
+    assert!(session.close().await.unwrap_err().to_string().contains("unconfirmed"));
+    assert!(reading.await.unwrap().is_err());
+    assert!(crate::routing::start(relay.clone(), tab).await.err().unwrap().to_string().contains("already active or stopping"));
+    assert_eq!(seen.cdp("Fetch.enable").len(), 1);
+    events.send(json!({ "testClose": true })).unwrap();
+    eventually("old attachment and pause cleared", || !relay.st().tabs.contains_key(&tab) && state.lock().unwrap().fetch.paused.is_empty()).await;
+    hold.notify_one();
+
+    // The extension's beforeConnect barrier cleared the lease and removed the detached target from its inventory;
+    // ready comes without an already-attached announcement. The relay must actively attach the same tab.
+    let socket = pair_with_token(h.handle.port(), &h.paths, "profile-route-reconnect").await;
+    let (reconnected, inventory) = fake_extension(socket, 78);
+    inventory.send(json!({ "method": "ready" })).unwrap();
+    eventually("same tab reattached", || relay.st().tabs.get(&tab).is_some_and(|entry| entry.attachment != old_attachment)).await;
+    assert!(reconnected.commands("debugger.attach").iter().any(|call| call["params"]["tabId"] == 78));
+    assert_eq!(relay.st().tabs[&tab].chosen.as_deref(), Some("route-reconnect"));
+    assert!(Arc::ptr_eq(&relay.st().tabs[&tab].state, &old_state));
+    assert!(!execute(relay, tab, "await page.route('**', () => {})", 2_000).await.is_error);
+    assert_eq!(reconnected.cdp("Fetch.enable").len(), 1);
+    assert_eq!(reconnected.cdp("Fetch.disable").len(), 1);
 }

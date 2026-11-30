@@ -22,6 +22,7 @@ test("a lost socket clears only its tab's pending Fetch before permitting reuse"
       return {}
     },
     detach: async () => { throw Error("unexpected detach") },
+    onDetached: () => { throw Error("unexpected detach") },
     onError: (_, error) => { throw error },
   })
   await leases.run(first, 1, "first", "Fetch.enable")
@@ -43,6 +44,7 @@ test("socket loss during a body read waits for detach, never Fetch.disable", asy
   const owner = socket(), next = socket()
   const body = gate<JsonObject>(), detached = gate<void>()
   const commands: string[] = []
+  const attached = new Set([7])
   let paused = true
   const leases = createFetchLeases({
     cdp: async (_, method) => {
@@ -50,6 +52,7 @@ test("socket loss during a body read waits for detach, never Fetch.disable", asy
       return method === "Fetch.getResponseBody" ? body.done : {}
     },
     detach: async () => { commands.push("detach"); await detached.done; paused = false },
+    onDetached: tab => { attached.delete(tab) },
     onError: (_, error) => { throw error },
   })
   await leases.run(owner, 7, "old", "Fetch.enable")
@@ -57,10 +60,13 @@ test("socket loss during a body read waits for detach, never Fetch.disable", asy
   leases.disconnect(owner)
   await expect(leases.run(next, 7, "next", "Fetch.enable")).rejects.toThrow("stopping")
   expect(paused).toBe(true)
-  const ready = leases.beforeAttach(7, next)
+  const ready = leases.beforeConnect(next)
   detached.release(undefined)
   await ready
   expect(paused).toBe(false)
+  expect(attached.has(7)).toBe(false) // Reconnect must not announce the explicitly detached debugger.
+  await leases.beforeAttach(7, next)
+  attached.add(7) // The relay must explicitly attach this same tab again.
   await leases.run(next, 7, "next", "Fetch.enable")
   body.release({body: "late"})
   await reading
@@ -79,6 +85,7 @@ test("failed disable falls back to detach and does not free an unconfirmed attac
       if (!allowDetach) throw Error("detach rejected")
       paused = false
     },
+    onDetached: () => {},
     onError: (_, error) => { throw error },
   })
   await leases.run(owner, 8, "old", "Fetch.enable")
@@ -89,4 +96,53 @@ test("failed disable falls back to detach and does not free an unconfirmed attac
   expect(await leases.run(owner, 8, "old", "Fetch.disable")).toEqual({detached: true})
   expect(paused).toBe(false)
   await leases.run(owner, 8, "new", "Fetch.enable")
+})
+
+test("a disconnected lease retries failed disable and detach without a reconnect", async () => {
+  const owner = socket(), recovered = gate<void>(), reported = gate<void>()
+  let detachAttempts = 0, disableAttempts = 0, paused = true
+  const leases = createFetchLeases({
+    cdp: async (_, method) => {
+      if (method === "Fetch.disable") { disableAttempts++; throw Error("disable rejected") }
+      return {}
+    },
+    detach: async () => {
+      detachAttempts++
+      if (detachAttempts < 3) throw Error("transient detach failure")
+      paused = false
+    },
+    onDetached: () => recovered.release(undefined),
+    onError: (_, error) => { expect(String(error)).toContain("transient detach failure"); reported.release(undefined) },
+  })
+  await leases.run(owner, 9, "old", "Fetch.enable")
+  leases.disconnect(owner)
+  await reported.done
+  expect(paused).toBe(true)
+  await expect(leases.run(socket(), 9, "new", "Fetch.enable")).rejects.toThrow("stopping")
+  await recovered.done
+  expect([paused, disableAttempts, detachAttempts]).toEqual([false, 3, 3])
+  await leases.run(socket(), 9, "new", "Fetch.enable")
+})
+
+test("a definitively rejected disable is retried if detach keeps failing", async () => {
+  const owner = socket(), recovered = gate<void>()
+  let disableAttempts = 0, detachAttempts = 0
+  const leases = createFetchLeases({
+    cdp: async (_, method) => {
+      if (method === "Fetch.disable") {
+        if (++disableAttempts === 1) throw Error("disable rejected")
+        recovered.release(undefined)
+      }
+      return {}
+    },
+    detach: async () => { detachAttempts++; throw Error("detach rejected") },
+    onDetached: () => { throw Error("unexpected detach") },
+    onError: () => {},
+  })
+  await leases.run(owner, 10, "old", "Fetch.enable")
+  leases.disconnect(owner)
+  await recovered.done
+  await leases.beforeConnect(socket())
+  expect([disableAttempts, detachAttempts]).toEqual([2, 1])
+  await leases.run(socket(), 10, "new", "Fetch.enable")
 })

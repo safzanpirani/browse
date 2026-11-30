@@ -49,6 +49,7 @@ type Slot = Option<Controller>;
 
 #[derive(Clone)]
 pub(crate) struct Controller {
+    attachment: u64,
     stop: watch::Sender<bool>,
     end: watch::Receiver<Option<End>>,
 }
@@ -105,7 +106,7 @@ struct Tab {
     id: TabId,
     local: i64,
     link: Arc<Link>,
-    events: broadcast::WeakSender<CdpEvent>,
+    attachment: u64,
     lease: String,
     request_timeout: Duration,
 }
@@ -114,7 +115,7 @@ impl Tab {
     fn current(&self, st: &crate::relay::State) -> Option<()> {
         let entry = st.tabs.get(&self.id)?;
         let (link, local) = st.browser_tab(self.id)?;
-        (local == self.local && Arc::ptr_eq(&link, &self.link) && entry.events.same_channel(&self.events.upgrade()?)).then_some(())
+        (local == self.local && Arc::ptr_eq(&link, &self.link) && entry.attachment == self.attachment).then_some(())
     }
 
     async fn send(&self, method: &str, params: Value, timeout: Duration) -> anyhow::Result<Value> {
@@ -171,11 +172,20 @@ async fn slot(relay: &Relay, id: TabId) -> anyhow::Result<Arc<Mutex<Slot>>> {
 
 /// Hold the activation gate until the handoff record is installed. No Fetch can start in the gap.
 pub(crate) async fn before_handoff(relay: &Relay, id: TabId) -> anyhow::Result<OwnedMutexGuard<Slot>> {
-    let guard = slot(relay, id).await?.lock_owned().await;
+    let mut guard = slot(relay, id).await?.lock_owned().await;
+    let attachment = relay.st().tabs.get(&id).context("The tab went away")?.attachment;
+    retire_replaced(&mut guard, attachment);
     if let Some(active) = guard.as_ref() {
         active.close().await.context("could not confirm request interception was stopped before handoff")?;
     }
     Ok(guard)
+}
+
+fn retire_replaced(slot: &mut Slot, attachment: u64) {
+    if slot.as_ref().is_some_and(|active| active.attachment != attachment) {
+        // setup_tab published a clean replacement. The old worker still owns its old socket and lease only.
+        if let Some(old) = slot.take() { let _ = old.stop.send(true); }
+    }
 }
 
 pub(crate) async fn start(relay: Arc<Relay>, id: TabId) -> anyhow::Result<Arc<dyn RequestRouting>> {
@@ -185,8 +195,6 @@ pub(crate) async fn start(relay: Arc<Relay>, id: TabId) -> anyhow::Result<Arc<dy
 pub(crate) async fn start_with_timeout(relay: Arc<Relay>, id: TabId, request_timeout: Duration) -> anyhow::Result<Arc<dyn RequestRouting>> {
     let slot = slot(&relay, id).await?;
     let mut slot = slot.lock().await;
-    ensure!(slot.as_ref().is_none_or(|active| active.end.borrow().as_ref().is_some_and(|end| end.clean)),
-        "request interception is already active or stopping on this tab");
     let (tab, events) = {
         let st = relay.st();
         let entry = st.tabs.get(&id).context("The tab went away")?;
@@ -196,7 +204,10 @@ pub(crate) async fn start_with_timeout(relay: Arc<Relay>, id: TabId, request_tim
         ensure!(!entry.backend.is_direct(), "page.route() needs a Chrome-family extension tab");
         let (link, local) = st.browser_tab(id).context("The tab's browser disconnected")?;
         ensure!(link.supports(crate::protocol::CAPABILITY_FETCH_LEASE), "page.route() requires an updated browse extension with Fetch lease support");
-        (Arc::new(Tab { relay: relay.clone(), id, local, link, events: entry.events.downgrade(),
+        retire_replaced(&mut slot, entry.attachment);
+        ensure!(slot.as_ref().is_none_or(|active| active.end.borrow().as_ref().is_some_and(|end| end.clean)),
+            "request interception is already active or stopping on this tab");
+        (Arc::new(Tab { relay: relay.clone(), id, local, link, attachment: entry.attachment,
             lease: crate::util::random_hex(16), request_timeout }), entry.events.subscribe())
     };
     let (paused, requests) = mpsc::channel(LIMIT);
@@ -204,7 +215,7 @@ pub(crate) async fn start_with_timeout(relay: Arc<Relay>, id: TabId, request_tim
     let (stop, mut stopping) = watch::channel(false);
     let (ended, end) = watch::channel(None);
     let (ready, enabled) = oneshot::channel();
-    let controller = Controller { stop, end };
+    let controller = Controller { attachment: tab.attachment, stop, end };
     *slot = Some(controller.clone());
     drop(slot);
     let session = Arc::new(Session { paused: Mutex::new(requests), actions, controller });

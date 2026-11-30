@@ -1,10 +1,11 @@
 // Fetch belongs to the socket that enabled it, not to the longer-lived debugger attachment.
 import { type JsonObject } from "../../agent-relay/protocol"
-import { TIMED_OUT, withTimeout } from "./wire"
+import { TIMED_OUT, sleep, withTimeout } from "./wire"
 
 const CDP_ACTIONS = { "Fetch.continueRequest": true, "Fetch.continueResponse": true, "Fetch.fulfillRequest": true,
   "Fetch.failRequest": true, "Fetch.getResponseBody": true }
-type Lease = { owner: WebSocket; id: string; pending: number; closing: Promise<JsonObject> | undefined; stopped: boolean }
+type Lease = { owner: WebSocket; id: string; pending: number; closing: Promise<JsonObject> | undefined;
+  stopped: boolean; reset: boolean; disconnected: boolean }
 
 export interface FetchLeases {
   run(owner: WebSocket, tab: number, id: string, method: string, params?: JsonObject, reset?: boolean): Promise<JsonObject>
@@ -18,6 +19,7 @@ export interface FetchLeases {
 export function createFetchLeases(deps: {
   cdp: (tab: number, method: string, params?: JsonObject) => Promise<JsonObject>
   detach: (tab: number) => Promise<void>
+  onDetached: (tab: number) => void
   onError: (tab: number, error: unknown) => void
   timeout?: number
 }): FetchLeases {
@@ -26,15 +28,23 @@ export function createFetchLeases(deps: {
 
   function stop(tab: number, lease: Lease, reset = false): Promise<JsonObject> {
     lease.stopped = true
+    lease.reset ||= reset || lease.pending > 0
     return lease.closing ??= (async () => {
-      let detached = false
       // CDP forbids disabling Fetch while a response body is being read. With a command still in flight, detach the
       // whole debugger so a late reply cannot resurrect the interception or act on a replacement lease.
-      if (reset || lease.pending > 0 || await withTimeout(deps.cdp(tab, "Fetch.disable").catch(() => TIMED_OUT), limit) === TIMED_OUT) {
-        if (await withTimeout(deps.detach(tab), limit) === TIMED_OUT) throw new Error("Could not confirm Fetch cleanup by detaching")
-        detached = true
+      const disabled = !lease.reset && await withTimeout(deps.cdp(tab, "Fetch.disable").then(() => true, () => false), limit)
+      // A rejected command can be retried. One whose result never arrived is ambiguous: only detach is safe.
+      lease.reset ||= disabled === TIMED_OUT
+      if (held.get(tab) !== lease) return { detached: true }
+      const detached = lease.reset || disabled !== true
+      if (detached && await withTimeout(deps.detach(tab), limit) === TIMED_OUT) {
+        lease.reset = true
+        throw new Error("Could not confirm Fetch cleanup by detaching")
       }
-      if (held.get(tab) === lease) held.delete(tab)
+      if (held.get(tab) === lease) {
+        if (detached) deps.onDetached(tab)
+        held.delete(tab)
+      }
       return { detached }
     })().catch((error: unknown) => {
       // Keep the lease quarantined; neither a new route nor an attach can skip an unconfirmed detach.
@@ -47,7 +57,7 @@ export function createFetchLeases(deps: {
     let lease = held.get(tab)
     if (method === "Fetch.enable") {
       if (lease) throw new Error("Fetch is still active or stopping on this tab")
-      lease = { owner, id, pending: 0, stopped: false, closing: undefined }
+      lease = { owner, id, pending: 0, stopped: false, closing: undefined, reset: false, disconnected: false }
       held.set(tab, lease)
     } else if (!lease || lease.owner !== owner || lease.id !== id) {
       if (method === "Fetch.disable") return {} // Tab detached, or this activation never reached Chrome.
@@ -65,7 +75,19 @@ export function createFetchLeases(deps: {
 
   function disconnect(socket: WebSocket) {
     for (const [tab, lease] of held) {
-      if (lease.owner === socket) void stop(tab, lease).catch((error: unknown) => deps.onError(tab, error))
+      if (lease.owner !== socket || lease.disconnected) continue
+      lease.disconnected = true
+      void retryDetachedSocket(tab, lease)
+    }
+  }
+
+  async function retryDetachedSocket(tab: number, lease: Lease) {
+    let backoff = 100
+    while (held.get(tab) === lease) {
+      try { await stop(tab, lease); return }
+      catch (error) { deps.onError(tab, error) }
+      await sleep(backoff)
+      backoff = Math.min(backoff * 2, 5_000)
     }
   }
 
@@ -78,7 +100,9 @@ export function createFetchLeases(deps: {
     detached(tab: number) { held.delete(tab) },
     async detach(tab: number) {
       const lease = held.get(tab)
-      if (!lease || (await stop(tab, lease, true)).detached !== true) await deps.detach(tab)
+      if (lease && (await stop(tab, lease, true)).detached === true) return
+      await deps.detach(tab)
+      deps.onDetached(tab)
     },
     async beforeAttach(tab: number, socket: WebSocket) {
       const lease = held.get(tab)

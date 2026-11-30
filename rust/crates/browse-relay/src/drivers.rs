@@ -252,6 +252,7 @@ impl Relay {
                     id: tab,
                     link_key: entry.key.clone(),
                     target_id: target.to_string(),
+                    attachment: 0,
                     url,
                     title: String::new(),
                     owner: Owner::Relay,

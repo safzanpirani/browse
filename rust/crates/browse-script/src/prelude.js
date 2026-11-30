@@ -732,6 +732,7 @@
       const margin = options.margin && Object.fromEntries(["top", "right", "bottom", "left"].map((side) => [side, inches(options.margin[side], `margin.${side}`)]))
       return tool("pdf", this._args({ path: options.path, format: options.format, width: inches(options.width, "width"), height: inches(options.height, "height"), landscape: options.landscape, margin, scale: options.scale, printBackground: options.printBackground, pageRanges: options.pageRanges || undefined, preferCSSPageSize: options.preferCSSPageSize }))
     }
+    routeSupports(feature) { return feature === "cookie-safe-fulfill" }
     async route(pattern, handler) {
       if (this !== defaultPage) throw makeError("page.route() only works on this execute's page; pass its tab to execute")
       const { tab } = this._args({})

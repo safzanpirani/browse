@@ -43,6 +43,7 @@ import {
   PROVEN_PORT_KEY,
   SPENT_KEY,
   TOKENS_KEY,
+  text,
   withTimeout,
   type AgentRelayLog,
   type Credential,
@@ -402,7 +403,14 @@ export function createRelayHandshake(deps: {
     // dialled exactly as given, so they must not overwrite the port the form and scans treat as proven.
     if (deps.automatic() && deps.hostPort().host === "127.0.0.1")
       await chrome.storage.local.set({ [PROVEN_PORT_KEY]: pending.port })
-    await deps.beforeAuthenticated(current)
+    try {
+      await deps.beforeAuthenticated(current)
+    } catch (error) {
+      // A valid token must not be rejected because Chrome has not yet confirmed a Fetch teardown.
+      deps.log.add("fetch.inventory.blocked", { error: text(error) })
+      current.close(1011, "Fetch cleanup pending")
+      return
+    }
     if (deps.currentSocket() !== current || current.readyState !== WebSocket.OPEN) return
     trusted.add(current)
     tokenRefused = undefined
@@ -415,6 +423,7 @@ export function createRelayHandshake(deps: {
       // agent's, so the relay releases it rather than closing it.
       const agent = (await withTimeout(TabCleanup.isTracked(tabId), OWNER_TIMEOUT_MS)) === true
       if (deps.currentSocket() !== current) return
+      if (!deps.relayTabs.has(tabId)) continue
       current.send(JSON.stringify({ method: "debugger.attached", params: { tabId, ...(agent ? { agent: true } : {}) } }))
     }
     current.send(JSON.stringify({ method: "ready" }))

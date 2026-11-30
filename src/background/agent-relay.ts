@@ -332,7 +332,11 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
       const result: unknown = await chrome.debugger.sendCommand({ tabId }, method, params)
       return isJsonObject(result) ? result : {}
     },
-    detach: DebuggerHub.detach,
+    detach: DebuggerHub.requestDetach,
+    onDetached: (tabId) => {
+      DebuggerHub.markDetached(tabId)
+      forget(tabId)
+    },
     onError: (tabId, error) => log.add("fetch.cleanup.error", { tabId, error: text(error) }),
   })
 

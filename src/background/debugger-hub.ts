@@ -36,10 +36,14 @@ export async function attach(tabId: number) {
 }
 
 /** Fetch teardown needs confirmation; an unrelated debugger error must not free the lease. */
-export async function detach(tabId: number) {
+export async function requestDetach(tabId: number) {
   await chrome.debugger.detach({ tabId }).catch((error: unknown) => {
     if (!/not attached|no tab with (?:given )?id/i.test(message(error))) throw error
   })
+}
+
+/** Update inventory only for a confirmed, still-current detach. */
+export function markDetached(tabId: number) {
   attached.delete(tabId)
   void persist()
 }
@@ -81,8 +85,7 @@ export async function restore() {
 
 chrome.debugger.onDetach.addListener((source) => {
   if (source.tabId === undefined) return
-  attached.delete(source.tabId)
-  void persist()
+  markDetached(source.tabId)
 })
 
 /** Set while the extension reloads itself: the detaches that follow mustn't erase the tabs it re-attaches. */

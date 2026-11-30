@@ -33,6 +33,10 @@ stub.chrome.tabs.get = async (id: number) => {
   return realGet(id)
 }
 const { DebuggerHub } = await import("../src/background/debugger-hub")
+async function detach(tabId: number) {
+  await DebuggerHub.requestDetach(tabId)
+  DebuggerHub.markDetached(tabId)
+}
 
 const stored = async () => ((await stub.chrome.storage.local.get("agentRelayAttached")).agentRelayAttached ?? []) as { tabId: number; url?: string }[]
 async function settled() {
@@ -60,7 +64,7 @@ describe("relay attachments across a worker restart", () => {
     await Promise.all(tabs.slice(1).map((tab) => DebuggerHub.attach(tab.id)))
     await new Promise((resolve) => setTimeout(resolve, 100))
     expect((await stored()).map((item) => item.tabId).sort()).toEqual(tabs.map((tab) => tab.id).sort())
-    for (const tab of tabs) await DebuggerHub.detach(tab.id)
+    for (const tab of tabs) await detach(tab.id)
     await settled()
     expect(await stored()).toEqual([])
     expect(DebuggerHub.attachedTabs()).toEqual([])
@@ -82,7 +86,7 @@ describe("relay attachments across a worker restart", () => {
     await DebuggerHub.restore()
     expect(calls).toEqual([`detach ${tab.id}`, `attach ${tab.id}`])
     expect(DebuggerHub.attachedTabs()).toContain(tab.id)
-    await DebuggerHub.detach(tab.id)
+    await detach(tab.id)
   })
 
   test("after a reload (attachments gone) only the same page is attached again, never a tab that reused the id", async () => {
@@ -91,6 +95,15 @@ describe("relay attachments across a worker restart", () => {
     await stub.chrome.storage.local.set({ agentRelayAttached: [{ tabId: same.id, url: "https://example.com/same" }, { tabId: other.id, url: "https://example.com/gone" }] })
     await DebuggerHub.restore()
     expect(calls).toEqual([`attach ${same.id}`])
-    await DebuggerHub.detach(same.id)
+    await detach(same.id)
+  })
+
+  test("only publishing a confirmed detach removes it from the inventory", async () => {
+    const tab = await stub.chrome.tabs.create({ windowId: window, url: "https://example.com/", active: false })
+    await DebuggerHub.attach(tab.id)
+    await DebuggerHub.requestDetach(tab.id)
+    expect(DebuggerHub.attachedTabs()).toContain(tab.id)
+    DebuggerHub.markDetached(tab.id)
+    expect(DebuggerHub.attachedTabs()).not.toContain(tab.id)
   })
 })

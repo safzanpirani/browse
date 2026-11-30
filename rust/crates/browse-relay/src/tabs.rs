@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
@@ -30,6 +31,7 @@ const INVENTORY_TIMEOUT: Duration = Duration::from_secs(5);
 const EVENT_BUFFER: usize = 256;
 /// How long a reconnecting browser's announced tabs may take before it counts as connected anyway.
 const INVENTORY_GRACE: Duration = Duration::from_millis(1500);
+static NEXT_ATTACHMENT: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 pub struct Attach {
@@ -193,6 +195,9 @@ impl Relay {
         let keep_open = options.keep_open;
         {
             let mut st = self.st();
+            if st.browser_tab(tab).is_none_or(|(current, _)| !Arc::ptr_eq(&current, &link)) {
+                bail!("The browser connection changed while attaching tab {tab}");
+            }
             let previous = st.tabs.remove(&tab);
             if let Some(previous) = &previous
                 && previous.target_id != target_id
@@ -212,6 +217,7 @@ impl Relay {
                     id: tab,
                     link_key: link.key.clone(),
                     target_id: target_id.clone(),
+                    attachment: NEXT_ATTACHMENT.fetch_add(1, Ordering::Relaxed),
                     url,
                     title,
                     owner,
