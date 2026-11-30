@@ -110,9 +110,14 @@ pub(crate) fn env_on(name: &str) -> bool {
 /// The refusal for `Page.bringToFront` unless the relay's foreground switch is on.
 const FOREGROUND_REFUSAL: &str = "browse blocked Page.bringToFront: it raises the user's browser window over their work. Use the handoff tool when the user needs to act in the tab, or set OPENCODE_BROWSER_ALLOW_FOREGROUND=1 on the relay to allow it.";
 
+// URL hosts and Chromium cookie domains can both spell IPv6 literals with brackets.
+fn unbracket_host(host: &str) -> &str {
+    host.strip_prefix('[').and_then(|host| host.strip_suffix(']')).unwrap_or(host)
+}
+
 fn hostname(raw: &str) -> Option<String> {
     let url = url::Url::parse(raw).ok()?;
-    url.host_str().filter(|h| !h.is_empty()).map(|h| h.trim_start_matches('[').trim_end_matches(']').to_lowercase())
+    url.host_str().filter(|h| !h.is_empty()).map(|h| unbracket_host(h).to_lowercase())
 }
 
 pub fn page_hosts(urls: &[String]) -> Vec<String> {
@@ -135,9 +140,9 @@ fn cookie_applies(domain: &str, host: &str) -> bool {
 /// `example.com`, which goes to that exact host only, not to `app.example.com`. A partitioned (CHIPS) cookie counts by
 /// its own domain, so a third-party partition inside the page isn't read.
 fn cookie_sent_to(cookie: &Value, host: &str) -> bool {
-    match cookie_domain(cookie).map(|d| d.to_lowercase()) {
+    match cookie_domain(cookie) {
         Some(domain) if domain.starts_with('.') => cookie_applies(&domain, host),
-        Some(domain) => !domain.is_empty() && domain == host,
+        Some(domain) => !domain.is_empty() && unbracket_host(&domain).eq_ignore_ascii_case(host),
         None => false,
     }
 }
@@ -397,6 +402,13 @@ mod tests {
             assert!(guard("Network.getCookies", &json!({ "urls": ["https://bank.com/"] }), false, &|| pages.clone()).is_some());
             assert!(guard("Network.getCookies", &json!({ "urls": ["https://app.example.com/"] }), false, &|| pages.clone()).is_none());
         }
+    }
+
+    #[test]
+    fn cookie_reads_keep_only_the_requested_ipv6_host() {
+        let pages = ["http://[::1]:8080/page".into()];
+        let result = json!({ "cookies": [{ "domain": "[::1]" }, { "domain": "[::2]" }, { "domain": "localhost" }] });
+        assert_eq!(scope_cookie_read(result, &pages), json!({ "cookies": [{ "domain": "[::1]" }] }));
     }
 
     #[test]
