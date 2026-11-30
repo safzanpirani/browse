@@ -239,7 +239,9 @@ fn fake_extension_with_urls(socket: Socket, next_tab: i64, urls: TargetUrls) -> 
                         json!({})
                     }
                     "Runtime.evaluate" => json!({ "result": { "type": "number", "value": 42 } }),
-                    "Network.getCookies" => json!({ "cookies": [{ "domain": "example.com" }, { "domain": "bank.com" }, { "domain": ".example.com" }] }),
+                    "Network.getCookies" => json!({ "cookies": [
+                        { "domain": "example.com" }, { "domain": "bank.com" }, { "domain": ".example.com" }, { "domain": "shop.example.net" },
+                    ] }),
                     "Big.method" => json!({ "result": { "type": "string", "value": "x".repeat(params["params"]["bytes"].as_u64().unwrap_or(0) as usize) } }),
                     "Unattachable.method" => {
                         let _ = replies.send(json!({ "id": id, "error": "Cannot attach to this target." }));
@@ -394,33 +396,41 @@ async fn tab_cookies_stay_in_the_tabs_browser_and_hosts() {
     let shop = |name: &str| TabOptions { group: Some("shop".into()), browser: Some(name.into()), ..TabOptions::default() };
     let mine = browser.open_tab(None, &shop("test-chrome")).await.unwrap().tab;
     let apex = browser.open_tab(None, &shop("test-chrome")).await.unwrap().tab;
+    let other = browser.open_tab(None, &shop("test-chrome")).await.unwrap().tab;
     let theirs = browser.open_tab(None, &shop("test-chrome-2")).await.unwrap().tab;
     let navigated = |tab: i64, url: &str| json!({ "method": "debugger.event", "params": { "tabId": tab, "method": "Page.frameNavigated", "params": { "frame": { "id": format!("T{tab}"), "url": url } } } });
     first_events.send(navigated(mine, "https://app.example.com/")).unwrap();
     first_events.send(navigated(apex, "https://example.com/")).unwrap();
+    first_events.send(navigated(other, "https://shop.example.net/")).unwrap();
     second_events.send(navigated(theirs, "https://bank.com/")).unwrap();
     eventually("all page URLs", || {
         let st = relay.st();
         st.tabs.get(&mine).is_some_and(|t| t.url == "https://app.example.com/")
             && st.tabs.get(&apex).is_some_and(|t| t.url == "https://example.com/")
+            && st.tabs.get(&other).is_some_and(|t| t.url == "https://shop.example.net/")
             && st.tabs.get(&theirs).is_some_and(|t| t.url == "https://bank.com/")
     })
     .await;
 
-    // With no URLs, both same-profile pages count; the other profile's group contributes no host.
+    // With no URLs, the same-profile pages count; the other profile's group contributes no host.
     let cookies = browser.cookies(mine, &[]).await.unwrap();
-    assert_eq!(cookies, json!([{ "domain": "example.com" }, { "domain": ".example.com" }]));
+    assert_eq!(cookies, json!([{ "domain": "example.com" }, { "domain": ".example.com" }, { "domain": "shop.example.net" }]));
     let calls = first_seen.cdp("Network.getCookies");
     let mut asked: Vec<&str> = calls.last().unwrap()["params"]["params"]["urls"]
         .as_array().unwrap().iter().map(|url| url.as_str().unwrap()).collect();
     asked.sort_unstable();
-    assert_eq!(asked, ["https://app.example.com/", "https://example.com/"]);
+    assert_eq!(asked, ["https://app.example.com/", "https://example.com/", "https://shop.example.net/"]);
 
     // The fake returns the same cookies regardless of the request. Asking only for app.example.com must drop the
     // host-only apex cookie, even though another page in the same profile is on example.com.
     let cookies = browser.cookies(mine, &["https://app.example.com/requested".into()]).await.unwrap();
     assert_eq!(cookies, json!([{ "domain": ".example.com" }]));
     assert_eq!(first_seen.cdp("Network.getCookies").last().unwrap()["params"]["params"]["urls"], json!(["https://app.example.com/requested"]));
+
+    let urls = ["https://app.example.com/requested".into(), "https://shop.example.net/requested".into()];
+    let cookies = browser.cookies(mine, &urls).await.unwrap();
+    assert_eq!(cookies, json!([{ "domain": ".example.com" }, { "domain": "shop.example.net" }]));
+    assert_eq!(first_seen.cdp("Network.getCookies").last().unwrap()["params"]["params"]["urls"], json!(urls));
     let asked = first_seen.cdp("Network.getCookies").len();
     let refused = browser.cookies(mine, &["https://app.example.com/".into(), "https://bank.com/".into()]).await.unwrap_err();
     assert!(refused.to_string().contains("bank.com"), "{refused}");
