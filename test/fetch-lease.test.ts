@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import { createFetchLeases } from "../src/background/agent-relay/fetch-lease"
 import { type JsonObject } from "../src/agent-relay/protocol"
+import { FETCH_CLEANUP_CLOSE } from "../src/background/agent-relay/wire"
 
 function gate<T>() {
   const { promise: done, resolve: release } = Promise.withResolvers<T>()
@@ -73,29 +74,44 @@ test("socket loss during a body read waits for detach, never Fetch.disable", asy
   expect(commands).toEqual(["Fetch.enable", "Fetch.getResponseBody", "detach", "Fetch.enable"])
 })
 
-test("failed disable falls back to detach and does not free an unconfirmed attachment", async () => {
-  const owner = socket()
-  let allowDetach = false, paused = true
+test("failed script cleanup closes a healthy socket and keeps its lease until Chrome confirms detach", async () => {
+  const recovered = gate<void>()
+  const closed: Array<[number, string]> = []
+  let readyState: number = WebSocket.OPEN, detachAttempts = 0, paused = true
+  const owner = {
+    get readyState() { return readyState },
+    close(code: number, reason: string) {
+      closed.push([code, reason])
+      readyState = WebSocket.CLOSING
+      queueMicrotask(() => {
+        readyState = WebSocket.CLOSED
+        leases.disconnect(owner)
+      })
+    },
+  } as WebSocket
   const leases = createFetchLeases({
     cdp: async (_, method) => {
       if (method === "Fetch.disable") throw Error("disable rejected")
       return {}
     },
     detach: async () => {
-      if (!allowDetach) throw Error("detach rejected")
+      if (++detachAttempts <= 2) throw Error("detach rejected")
       paused = false
     },
-    onDetached: () => {},
-    onError: (_, error) => { throw error },
+    onDetached: () => recovered.release(undefined),
+    onError: (_, error) => { expect(String(error)).toContain("detach rejected") },
   })
   await leases.run(owner, 8, "old", "Fetch.enable")
   await expect(leases.run(owner, 8, "old", "Fetch.disable")).rejects.toThrow("detach rejected")
-  await expect(leases.run(owner, 8, "new", "Fetch.enable")).rejects.toThrow("stopping")
+  expect(closed).toEqual([[FETCH_CLEANUP_CLOSE, "Fetch cleanup pending"]])
+  const reconnected = socket()
+  await expect(leases.run(reconnected, 8, "new", "Fetch.enable")).rejects.toThrow("stopping")
   expect(paused).toBe(true)
-  allowDetach = true
-  expect(await leases.run(owner, 8, "old", "Fetch.disable")).toEqual({detached: true})
+  await recovered.done
   expect(paused).toBe(false)
-  await leases.run(owner, 8, "new", "Fetch.enable")
+  expect(detachAttempts).toBe(3)
+  await leases.beforeConnect(reconnected)
+  await leases.run(reconnected, 8, "new", "Fetch.enable")
 })
 
 test("a disconnected lease retries failed disable and detach without a reconnect", async () => {

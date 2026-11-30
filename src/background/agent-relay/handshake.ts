@@ -36,6 +36,7 @@ import {
   CONNECT_TIMEOUT,
   DISCOVERED_KIND_KEY,
   DISCOVERED_PORT_KEY,
+  FETCH_CLEANUP_CLOSE,
   PAIRING_FILE,
   PAIRING_KEY,
   PORT_KEY,
@@ -408,7 +409,7 @@ export function createRelayHandshake(deps: {
     } catch (error) {
       // A valid token must not be rejected because Chrome has not yet confirmed a Fetch teardown.
       deps.log.add("fetch.inventory.blocked", { error: text(error) })
-      current.close(1011, "Fetch cleanup pending")
+      current.close(FETCH_CLEANUP_CLOSE, "Fetch cleanup pending")
       return
     }
     if (deps.currentSocket() !== current || current.readyState !== WebSocket.OPEN) return

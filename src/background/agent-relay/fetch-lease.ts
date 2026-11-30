@@ -1,6 +1,6 @@
 // Fetch belongs to the socket that enabled it, not to the longer-lived debugger attachment.
 import { type JsonObject } from "../../agent-relay/protocol"
-import { TIMED_OUT, sleep, withTimeout } from "./wire"
+import { FETCH_CLEANUP_CLOSE, TIMED_OUT, sleep, withTimeout } from "./wire"
 
 const CDP_ACTIONS = { "Fetch.continueRequest": true, "Fetch.continueResponse": true, "Fetch.fulfillRequest": true,
   "Fetch.failRequest": true, "Fetch.getResponseBody": true }
@@ -47,8 +47,12 @@ export function createFetchLeases(deps: {
       }
       return { detached }
     })().catch((error: unknown) => {
+      if (held.get(tab) !== lease) return { detached: true }
       // Keep the lease quarantined; neither a new route nor an attach can skip an unconfirmed detach.
       lease.closing = undefined
+      // Force the same disconnect/recovery path even when Chrome failed teardown on a healthy relay connection.
+      // A new socket cannot advertise inventory until Chrome confirms the old lease is gone.
+      if (lease.owner.readyState === WebSocket.OPEN) lease.owner.close(FETCH_CLEANUP_CLOSE, "Fetch cleanup pending")
       throw error
     })
   }

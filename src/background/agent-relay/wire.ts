@@ -82,6 +82,7 @@ export const DETACHED_COMMAND = /Detached while handling command/i
 /** Followed by the tab's current url; the relay reads it from there (NAVIGATE_DETACHED in relay.rs). */
 export const NAVIGATE_DETACHED = "Navigation detached the debugger; the tab is at "
 export const ATTACHED_TITLE = "browse · Agents can use this tab. Click to stop."
+export const FETCH_CLEANUP_CLOSE = 4007
 
 export const CLOSE_CODES: Record<number, string> = {
   1000: "normal",
@@ -94,6 +95,7 @@ export const CLOSE_CODES: Record<number, string> = {
   4004: "another browser or profile is connected",
   4005: "relay requires pairing (this extension is too old)",
   4006: "pairing failed",
+  [FETCH_CLEANUP_CLOSE]: "Fetch cleanup pending",
 }
 
 /** The browser's own name for the relay to name it by: Chrome, Edge, Brave, Opera or Chromium. */
