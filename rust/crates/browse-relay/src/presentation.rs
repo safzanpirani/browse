@@ -93,17 +93,31 @@ impl Drop for PendingHandoff {
 struct CardGuard {
     driver: Arc<dyn browse_core::TabDriver>,
     id: String,
+    /// Captured when the handoff starts: an aborted task can be dropped where there is no current runtime context.
+    runtime: Option<tokio::runtime::Handle>,
+}
+
+impl CardGuard {
+    fn new(driver: Arc<dyn browse_core::TabDriver>, id: String) -> Self {
+        Self { driver, id, runtime: tokio::runtime::Handle::try_current().ok() }
+    }
+
+    /// Takes the card down now and disarms the guard; if this future is itself cancelled mid-removal, the guard's
+    /// drop still asks for the card to come down.
+    async fn take_down(mut self) {
+        let _ = tokio::time::timeout(Duration::from_secs(2), crate::handoff_card::remove(self.driver.clone(), &self.id)).await;
+        self.runtime = None;
+    }
 }
 
 impl Drop for CardGuard {
     fn drop(&mut self) {
+        let Some(handle) = self.runtime.take() else { return };
         let driver = self.driver.clone();
         let id = self.id.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let _ = tokio::time::timeout(Duration::from_secs(2), crate::handoff_card::remove(driver, &id)).await;
-            });
-        }
+        handle.spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(2), crate::handoff_card::remove(driver, &id)).await;
+        });
     }
 }
 
@@ -376,7 +390,7 @@ impl Relay {
         };
         rlog!("handoff.started", tabId = tab, direct = true);
         let mut pending = PendingHandoff { relay: self.clone(), id: id.clone(), tab, armed: true };
-        let _card = CardGuard { driver: raw.clone(), id: id.clone() };
+        let card = CardGuard::new(raw.clone(), id.clone());
         let deadline = crate::util::now_ms() + timeout.as_millis() as u64;
         let shown = tokio::select! {
             outcome = outcome => Ok(outcome.unwrap_or("cancelled")),
@@ -387,12 +401,14 @@ impl Relay {
             Ok(outcome) => outcome,
             Err(error) => {
                 drop(pending);
+                card.take_down().await;
                 bail!("Couldn't show the handoff in tab {tab}: {error}");
             }
         };
         pending.done();
         self.finish_handoff_id(tab, &id, outcome);
         rlog!("handoff.finished", tabId = tab, outcome = outcome);
+        card.take_down().await;
         Ok(HandoffResult { outcome: outcome.to_string(), note: None })
     }
 

@@ -50,6 +50,8 @@ struct FakeTab {
     evaluations: Mutex<Vec<String>>,
     waits: Mutex<VecDeque<&'static str>>,
     default_wait: Mutex<&'static str>,
+    /// The next N remove attempts fail as if the document navigated out from under them.
+    remove_errors: AtomicUsize,
     capture: FakeCapture,
 }
 
@@ -65,6 +67,7 @@ impl FakeTab {
             evaluations: Mutex::default(),
             waits: Mutex::default(),
             default_wait: Mutex::new("pending"),
+            remove_errors: AtomicUsize::new(0),
             capture: FakeCapture,
         })
     }
@@ -121,7 +124,14 @@ impl TabDriver for FakeTab {
     async fn evaluate(&self, _realm: &Realm, expression: &str, _opts: CallOptions) -> Eval {
         self.gone()?;
         self.evaluations.lock().unwrap().push(expression.to_string());
-        if expression.contains("browse-handoff:install") || expression.contains("browse-handoff:remove") {
+        if expression.contains("browse-handoff:install") || expression.contains("browse-handoff:clear") {
+            return Ok(Ok(Evaluated::Json(json!(true))));
+        }
+        if expression.contains("browse-handoff:remove") {
+            if self.remove_errors.load(Ordering::SeqCst) > 0 {
+                self.remove_errors.fetch_sub(1, Ordering::SeqCst);
+                return Err(DriverError::Stale);
+            }
             return Ok(Ok(Evaluated::Json(json!(true))));
         }
         if expression.contains("browse-handoff:wait") {
@@ -730,6 +740,106 @@ async fn a_direct_handoff_redraws_after_a_stale_evaluate_and_holds_agent_input()
     eventually("the card to be taken down", || watched.evaluated("browse-handoff:remove") >= 1).await;
     driver.pointer(press()).await.unwrap();
     assert_eq!(page.pointers.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_direct_handoff_takes_its_card_down_when_killed_cancelled_or_timed_out() {
+    let h = harness().await;
+    let relay = h.handle.relay.clone();
+    let fake = FakeBrowser::new();
+    register(&relay, &fake).await;
+    let browser = h.handle.browser();
+    let info = browser.open_tab(Some("https://example.com/"), &TabOptions::default()).await.unwrap();
+    let page = fake.tab(&fake.opened()[0]);
+
+    // Killed while waiting (the call's task is aborted): the guard still takes the card down.
+    let waiting = relay.clone();
+    let handoff = tokio::spawn(async move { waiting.run_handoff(info.tab, "Finish in the page", Duration::from_secs(30)).await });
+    let watched = page.clone();
+    eventually("the card to be drawn", || watched.evaluated("browse-handoff:install") >= 1).await;
+    handoff.abort();
+    let _ = handoff.await;
+    eventually("the killed call's card to come down", || watched.evaluated("browse-handoff:remove") >= 1).await;
+    assert!(relay.st().handoff_for_tab(info.tab).is_none());
+
+    // Cancelled by the relay: same teardown before the call answers.
+    let waiting = relay.clone();
+    let handoff = tokio::spawn(async move { waiting.run_handoff(info.tab, "Finish in the page", Duration::from_secs(30)).await });
+    let watched = page.clone();
+    eventually("the second card to be drawn", || watched.evaluated("browse-handoff:install") >= 2).await;
+    let before = page.evaluated("browse-handoff:remove");
+    relay.finish_handoff(info.tab, "cancelled");
+    let result = tokio::time::timeout(Duration::from_secs(5), handoff).await.unwrap().unwrap().unwrap();
+    assert_eq!(result.outcome, "cancelled");
+    assert!(page.evaluated("browse-handoff:remove") > before, "the cancelled card came down before the call returned");
+
+    // Timed out: the card comes down the same way.
+    let before = page.evaluated("browse-handoff:remove");
+    let result = tokio::time::timeout(Duration::from_secs(5), relay.run_handoff(info.tab, "Finish in the page", Duration::from_millis(80))).await.unwrap().unwrap();
+    assert_eq!(result.outcome, "timeout");
+    assert!(page.evaluated("browse-handoff:remove") > before, "the timed-out card came down");
+    assert!(relay.st().handoff_for_tab(info.tab).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_direct_handoff_clears_the_stale_card_before_drawing_its_own() {
+    let h = harness().await;
+    let relay = h.handle.relay.clone();
+    let fake = FakeBrowser::new();
+    register(&relay, &fake).await;
+    let browser = h.handle.browser();
+    let info = browser.open_tab(Some("https://example.com/"), &TabOptions::default()).await.unwrap();
+    let page = fake.tab(&fake.opened()[0]);
+
+    let first = {
+        let relay = relay.clone();
+        tokio::spawn(async move { relay.run_handoff(info.tab, "First message", Duration::from_secs(30)).await })
+    };
+    let watched = page.clone();
+    eventually("the first card", || watched.evaluated("browse-handoff:install") >= 1).await;
+    let second = {
+        let relay = relay.clone();
+        tokio::spawn(async move { relay.run_handoff(info.tab, "Second message", Duration::from_secs(30)).await })
+    };
+    eventually("the second card", || watched.evaluated("browse-handoff:install") >= 2).await;
+    let first = tokio::time::timeout(Duration::from_secs(5), first).await.unwrap().unwrap().unwrap();
+    assert_eq!(first.outcome, "cancelled", "a new handoff cancels the old one");
+
+    let evaluations = page.evaluations.lock().unwrap().clone();
+    let index = |marker: &str| -> Vec<usize> {
+        evaluations.iter().enumerate().filter(|(_, expression)| expression.contains(marker)).map(|(i, _)| i).collect()
+    };
+    let installs = index("browse-handoff:install");
+    let clears = index("browse-handoff:clear");
+    let removes = index("browse-handoff:remove");
+    assert!(installs.len() >= 2, "{evaluations:?}");
+    assert!(
+        clears.iter().any(|&clear| clear > installs[0] && clear < installs[1]),
+        "the new handoff clears the page before drawing its card: {evaluations:?}"
+    );
+    assert!(removes.iter().any(|&remove| remove > installs[0]), "the old card is taken down: {evaluations:?}");
+
+    second.abort();
+    let _ = second.await;
+    assert!(relay.st().handoff_for_tab(info.tab).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_remove_that_loses_a_race_with_navigation_is_success() {
+    let h = harness().await;
+    let relay = h.handle.relay.clone();
+    let fake = FakeBrowser::new();
+    register(&relay, &fake).await;
+    let browser = h.handle.browser();
+    let info = browser.open_tab(Some("https://example.com/"), &TabOptions::default()).await.unwrap();
+    let page = fake.tab(&fake.opened()[0]);
+    page.remove_errors.store(1, Ordering::SeqCst);
+
+    let result = tokio::time::timeout(Duration::from_secs(5), relay.run_handoff(info.tab, "Finish in the page", Duration::from_millis(80))).await.unwrap().unwrap();
+    assert_eq!(result.outcome, "timeout", "a lost removal doesn't turn into a handoff error");
+    assert!(page.evaluated("browse-handoff:remove") >= 2, "the removal retries on the new document instead of failing");
+    assert!(page.remove_errors.load(Ordering::SeqCst) == 0);
+    assert!(relay.st().handoff_for_tab(info.tab).is_none());
 }
 
 #[tokio::test]

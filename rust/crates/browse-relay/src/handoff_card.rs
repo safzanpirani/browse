@@ -21,7 +21,14 @@ pub const INSTALL: &str = r#"/*browse-handoff:install*/(id, message, deadline) =
   const g = globalThis;
   const all = g.__browseHandoffs || (g.__browseHandoffs = {});
   const results = g.__browseHandoffResults || (g.__browseHandoffResults = {});
-  if (results[id]) return true;
+  const ended = g.__browseHandoffEnded || (g.__browseHandoffEnded = {});
+  if (ended[id] || results[id]) return true;
+  for (const key of Object.keys(all)) {
+    if (key === id) continue;
+    ended[key] = true;
+    const stale = all[key];
+    if (stale) stale.remove(null);
+  }
   const existing = all[id];
   if (existing && existing.host.isConnected) { existing.ensure(); return true; }
   if (existing) existing.remove(null);
@@ -125,6 +132,21 @@ pub const INSTALL: &str = r#"/*browse-handoff:install*/(id, message, deadline) =
   return true;
 }"#;
 
+/// Takes down any card left in this document by an earlier handoff.
+pub const CLEAR: &str = r#"/*browse-handoff:clear*/() => {
+  const g = globalThis;
+  const all = g.__browseHandoffs || {};
+  const ended = g.__browseHandoffEnded || (g.__browseHandoffEnded = {});
+  for (const key of Object.keys(all)) {
+    ended[key] = true;
+    const stale = all[key];
+    if (stale) stale.remove(null);
+  }
+  const results = g.__browseHandoffResults || {};
+  for (const key of Object.keys(results)) delete results[key];
+  return true;
+}"#;
+
 /// Waits up to `ms` for a click: "continue", "cancel", "pending" (no click yet), or null (no card in this document).
 pub const WAIT: &str = r#"/*browse-handoff:wait*/(id, ms) => {
   const results = globalThis.__browseHandoffResults || {};
@@ -145,9 +167,12 @@ pub const WAIT: &str = r#"/*browse-handoff:wait*/(id, ms) => {
 
 /// Takes the card down.
 pub const REMOVE: &str = r#"/*browse-handoff:remove*/(id) => {
-  const s = (globalThis.__browseHandoffs || {})[id];
+  const g = globalThis;
+  const ended = g.__browseHandoffEnded || (g.__browseHandoffEnded = {});
+  ended[id] = true;
+  const s = (g.__browseHandoffs || {})[id];
   if (s) s.remove(null);
-  if (globalThis.__browseHandoffResults) delete globalThis.__browseHandoffResults[id];
+  if (g.__browseHandoffResults) delete g.__browseHandoffResults[id];
   return true;
 }"#;
 
@@ -177,6 +202,11 @@ async fn settle(events: &mut broadcast::Receiver<PageEvent>) {
 pub async fn run(driver: Arc<dyn TabDriver>, id: &str, message: &str, deadline: u64) -> anyhow::Result<&'static str> {
     let mut events = driver.events();
     let started = Instant::now();
+    // Any card an earlier handoff left behind (its guard raced the tab, or the relay was restarted) is gone before
+    // this one draws its own message.
+    if let Ok(frame) = main_frame(&driver).await {
+        let _ = evaluate(&driver, &frame, format!("({CLEAR})()"), false).await;
+    }
     let mut shown = false;
     let install = format!("({INSTALL})({}, {}, {deadline})", json!(id), json!(message));
     let wait = format!("({WAIT})({}, {WAIT_MS})", json!(id));
@@ -215,8 +245,17 @@ pub async fn run(driver: Arc<dyn TabDriver>, id: &str, message: &str, deadline: 
     }
 }
 
-/// Takes the card down, best effort.
+/// Takes the card down, best effort. A document the tab navigated away from took the card with it, and a tab that
+/// closed has nowhere left to draw one: a lost frame or execution context is success, not an error.
 pub async fn remove(driver: Arc<dyn TabDriver>, id: &str) {
-    let Ok(frame) = main_frame(&driver).await else { return };
-    let _ = evaluate(&driver, &frame, format!("({REMOVE})({})", json!(id)), false).await;
+    let expression = format!("({REMOVE})({})", json!(id));
+    for attempt in 0..2 {
+        let Ok(frame) = main_frame(&driver).await else { return };
+        if evaluate(&driver, &frame, expression.clone(), false).await.is_ok() {
+            return;
+        }
+        if attempt == 0 {
+            tokio::task::yield_now().await;
+        }
+    }
 }

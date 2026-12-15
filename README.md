@@ -403,6 +403,11 @@ when it starts: it stops after 30 minutes without use, or run `browse restart` f
 - "The browser isn't answering" while the computer is very busy: raise `OPENCODE_BROWSER_EXTENSION_TIMEOUT_MS` and
   `OPENCODE_BROWSER_PING_TIMEOUT_MS`.
 - Logs: `~/.local/state/browse/logs/relay.log`.
+- Downloading Gmail attachments: Playwright downloads aren't available, and fetching the `view=att` URL from the mail
+  page is blocked by CORS because it redirects to `mail-attachment.googleusercontent.com`. Read that redirect URL from
+  the message page with `page.evaluate`, open a second page on the attachment origin (for example
+  `https://mail-attachment.googleusercontent.com/robots.txt`), and fetch the URL from it with `page.evaluate`.
+  `page.setContent` writes its HTML with `document.write`, so scripts in that HTML run.
 - Another program's server on port 19988: browse takes the next free port from 19990–19997 and the extension finds it
   there. A port held by something that doesn't answer HTTP stops it; stop that program or set `OPENCODE_BROWSER_PORT`.
 - The extension says it's not paired, or the relay refused it: run `browse install` again, or `browse pair` and enter
