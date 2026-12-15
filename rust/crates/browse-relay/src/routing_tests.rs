@@ -46,6 +46,39 @@ fn commands(seen: &Seen, method: &str, id: &str) -> Vec<Value> {
     seen.cdp(method).into_iter().filter(|call| call["params"]["params"]["requestId"] == id).collect()
 }
 
+/// A returned value far over the execute cap comes back clipped through the real HTTP response, and the relay
+/// answers the next request.
+#[tokio::test]
+async fn an_execute_result_over_the_cap_comes_back_clipped_and_the_relay_keeps_answering() {
+    let (h, _seen, _events) = connected_routes("profile-big-result", 140).await;
+    let port = h.handle.port();
+    let token = h.handle.token().to_string();
+    let started = std::time::Instant::now();
+    let (status, response) = http(
+        port,
+        "POST",
+        "/tools/call",
+        Some(&token),
+        Some(json!({ "name": "execute", "arguments": { "code": "return 'x'.repeat(200000)" } })),
+    )
+    .await;
+    assert_eq!(status, 200, "{response}");
+    let preview: String = response.to_string().chars().take(500).collect();
+    assert_ne!(response["isError"], true, "{preview}");
+    let text = response["content"][0]["text"].as_str().unwrap();
+    assert_eq!(text.chars().take_while(|c| *c == 'x').count(), 100_000, "the result is clipped at the execute cap");
+    let tail: String = text.chars().skip(99_990).take(500).collect();
+    assert!(tail.contains("truncated 100000 characters"), "{tail}");
+    assert!(tail.contains("The result is 200000 characters, more than the 100000 an execute returns"), "{tail}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    let next_started = std::time::Instant::now();
+    let (status, next) = http(port, "POST", "/tools/call", Some(&token), Some(json!({ "name": "status", "arguments": {} }))).await;
+    assert_eq!(status, 200, "{next}");
+    assert!(next["content"][0]["text"].is_string());
+    assert!(next_started.elapsed() < Duration::from_secs(5));
+}
+
 #[tokio::test]
 async fn fetch_rewrites_the_original_response_and_unroute_disables_interception() {
     let (h, seen, events) = connected_routes("profile-route-fetch", 7).await;

@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use browse_core::{
@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast};
 use tokio_tungstenite::tungstenite::Message;
 
-use super::{connected, eventually, fake_extension, harness, http, pair_with_token, text, tool};
+use super::{connected, eventually, eventually_within, fake_extension, harness, http, pair_with_token, text, tool};
 use crate::browser::BrowserRef;
 use crate::relay::{DIRECT_TAB_BASE, Relay};
 
@@ -216,6 +216,9 @@ pub(super) struct FakeBrowser {
     closed: Mutex<Vec<String>>,
     shutdowns: AtomicUsize,
     quits: AtomicUsize,
+    hang_attach: AtomicBool,
+    hang_shutdown: AtomicBool,
+    attach_attempts: AtomicUsize,
 }
 
 impl FakeBrowser {
@@ -229,6 +232,9 @@ impl FakeBrowser {
             closed: Mutex::default(),
             shutdowns: AtomicUsize::new(0),
             quits: AtomicUsize::new(0),
+            hang_attach: AtomicBool::new(false),
+            hang_shutdown: AtomicBool::new(false),
+            attach_attempts: AtomicUsize::new(0),
         })
     }
 
@@ -280,11 +286,18 @@ impl BrowserDriver for FakeBrowser {
         Ok(())
     }
     async fn attach(&self, target: &TargetId) -> DriverResult<Arc<dyn TabDriver>> {
+        self.attach_attempts.fetch_add(1, Ordering::SeqCst);
+        if self.hang_attach.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         let tab = self.tabs.lock().unwrap().get(target.as_str()).cloned().ok_or(DriverError::Stale)?;
         Ok(tab)
     }
     async fn shutdown(&self) {
         self.shutdowns.fetch_add(1, Ordering::SeqCst);
+        if self.hang_shutdown.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
     }
     async fn quit(&self) -> DriverResult<()> {
         self.quits.fetch_add(1, Ordering::SeqCst);
@@ -334,6 +347,51 @@ async fn a_direct_tab_opens_navigates_and_closes() {
     assert_eq!(fake.closed(), vec![target]);
     assert!(!relay.st().tabs.contains_key(&info.tab));
     assert_eq!(relay.st().gone_tab(info.tab).unwrap().why, "it was closed with the tabs tool");
+}
+
+/// A driver whose attach never answers fails the open with a reported timeout, closes the target it opened, and
+/// the relay keeps accepting work.
+#[tokio::test]
+async fn a_direct_attach_that_hangs_times_out_and_the_relay_keeps_working() {
+    let h = harness().await;
+    let relay = h.handle.relay.clone();
+    let fake = FakeBrowser::new();
+    register(&relay, &fake).await;
+    fake.hang_attach.store(true, Ordering::SeqCst);
+    let browser = h.handle.browser();
+    let options = TabOptions { browser: Some("firefox".into()), ..TabOptions::default() };
+    let started = Instant::now();
+    let error = browser.open_tab(Some("https://example.com/"), &options).await.unwrap_err().to_string();
+    assert!(error.contains("attach") && error.contains("didn't answer"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(relay.st().tabs.is_empty());
+    assert_eq!(fake.closed(), fake.opened(), "the target whose attach timed out is closed");
+
+    fake.hang_attach.store(false, Ordering::SeqCst);
+    let opened = browser.open_tab(Some("https://example.com/"), &options).await.unwrap();
+    assert!(relay.st().tabs.contains_key(&opened.tab));
+}
+
+/// A popup whose attach hangs is closed after the timeout and never wedges the relay for other calls.
+#[tokio::test]
+async fn a_direct_popup_attach_that_hangs_times_out_without_blocking_the_relay() {
+    let h = harness().await;
+    let relay = h.handle.relay.clone();
+    let fake = FakeBrowser::new();
+    register(&relay, &fake).await;
+    let browser = h.handle.browser();
+    let options = TabOptions { browser: Some("firefox".into()), ..TabOptions::default() };
+    browser.open_tab(None, &options).await.unwrap();
+    let opener = fake.opened()[0].clone();
+    fake.hang_attach.store(true, Ordering::SeqCst);
+    let popup = fake.popup(&opener);
+    eventually_within("the popup attach attempt", Duration::from_secs(2), || fake.attach_attempts.load(Ordering::SeqCst) >= 2).await;
+    eventually_within("the hung popup to close", Duration::from_secs(5), || fake.closed().contains(&popup)).await;
+    assert!(!relay.st().tabs.values().any(|t| t.target_id == popup));
+
+    fake.hang_attach.store(false, Ordering::SeqCst);
+    let opened = browser.open_tab(None, &options).await.unwrap();
+    assert!(relay.st().tabs.contains_key(&opened.tab));
 }
 
 /// Window placement is the extension's: a directly driven browser refuses newWindow and windowOf before opening
@@ -583,6 +641,26 @@ async fn relay_shutdown_closes_direct_tabs_and_ends_each_session_once() {
     assert!(relay.st().drivers.is_empty());
 }
 
+/// A restart whose driver session never ends still finishes: the shutdown's per-step timeout drops the wait.
+#[tokio::test]
+async fn relay_shutdown_does_not_wait_for_a_hanging_driver_session() {
+    let h = harness().await;
+    let relay = h.handle.relay.clone();
+    let fake = FakeBrowser::new();
+    register(&relay, &fake).await;
+    h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap();
+    fake.hang_shutdown.store(true, Ordering::SeqCst);
+    let started = Instant::now();
+    h.handle.stop();
+    let finished = relay.clone();
+    eventually_within("the relay to finish", Duration::from_secs(3), || finished.finished.load(Ordering::SeqCst)).await;
+    assert!(started.elapsed() < Duration::from_secs(2), "shutdown took {:?}", started.elapsed());
+    assert_eq!(fake.shutdowns.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.closed(), fake.opened());
+    assert!(relay.st().drivers.is_empty());
+    assert!(relay.st().tabs.is_empty());
+}
+
 #[tokio::test]
 async fn a_browser_that_goes_away_takes_its_tabs_and_entry_with_it() {
     let h = harness().await;
@@ -669,6 +747,34 @@ async fn connects_a_loopback_bidi_endpoint_once() {
     assert_eq!(done["disconnected"], true);
     let ended = seen.clone();
     eventually("the session to end", || ended.lock().unwrap().iter().any(|m| m == "session.end")).await;
+}
+
+/// A browser that accepts the socket but never answers session.new times the connect out, frees its key, and can be
+/// connected again once it answers.
+#[tokio::test]
+async fn a_connect_whose_bidi_session_hangs_times_out_and_frees_the_key() {
+    let h = harness().await;
+    let relay = h.handle.relay.clone();
+    let hold = Arc::new(Notify::new());
+    let (hung, seen) = fake_bidi(Some(hold.clone())).await;
+    let token = h.handle.token().to_string();
+    let body = json!({ "protocol": "webdriver-bidi", "url": format!("ws://127.0.0.1:{hung}"), "key": "driver:bidi:hang-test" });
+    let started = Instant::now();
+    let (status, timed_out) = http(h.handle.port(), "POST", "/drivers/connect", Some(&token), Some(body)).await;
+    assert_eq!(status, 504, "{timed_out}");
+    assert_eq!(timed_out["code"], "driver-connect-failed");
+    assert!(timed_out["error"].as_str().unwrap().contains("didn't finish"), "{timed_out}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(seen.lock().unwrap().iter().any(|m| m == "session.new"));
+    assert!(relay.st().drivers.is_empty());
+    assert!(relay.st().connecting.is_empty(), "the connecting key is freed");
+    hold.notify_one();
+
+    let (working, _) = fake_bidi(None).await;
+    let retried = json!({ "protocol": "webdriver-bidi", "url": format!("ws://127.0.0.1:{working}"), "key": "driver:bidi:hang-test" });
+    let (status, connected) = http(h.handle.port(), "POST", "/drivers/connect", Some(&token), Some(retried)).await;
+    assert_eq!(status, 200, "{connected}");
+    assert_eq!(connected["browser"]["key"], "driver:bidi:hang-test");
 }
 
 #[tokio::test]

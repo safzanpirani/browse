@@ -24,6 +24,11 @@ use crate::tabs::{Release, real_url, url_allowed};
 pub const MAX_DRIVERS: usize = 8;
 /// How long relay shutdown spends closing a driver's tabs, and then ending its session.
 const TEARDOWN_STEP: Duration = Duration::from_millis(700);
+/// How long a directly driven browser may take to open or attach a target, or start a session.
+#[cfg(not(test))]
+const DRIVER_CALL_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(test)]
+const DRIVER_CALL_TIMEOUT: Duration = Duration::from_secs(1);
 /// How often the relay may try to attach the recorded Firefox profiles.
 const AUTO_ATTACH_EVERY: Duration = Duration::from_secs(2);
 
@@ -123,7 +128,7 @@ impl Relay {
         let entry = match registered {
             Ok(entry) => entry,
             Err(reason) => {
-                driver.shutdown().await;
+                let _ = tokio::time::timeout(TEARDOWN_STEP, driver.shutdown()).await;
                 bail!("{reason}");
             }
         };
@@ -164,12 +169,24 @@ impl Relay {
         if !entry.connected() {
             bail!("Browser '{}' disconnected.", entry.id);
         }
-        let target = entry.driver.open(None, &options).await.map_err(|error| anyhow!("Couldn't open a tab in {}: {error}", entry.name))?;
-        let raw = match entry.driver.attach(&target).await {
-            Ok(raw) => raw,
-            Err(error) => {
+        let target = match tokio::time::timeout(DRIVER_CALL_TIMEOUT, entry.driver.open(None, &options)).await {
+            Ok(Ok(target)) => target,
+            Ok(Err(error)) => bail!("Couldn't open a tab in {}: {error}", entry.name),
+            Err(_) => bail!("Couldn't open a tab in {}: the browser didn't answer within {} ms", entry.name, DRIVER_CALL_TIMEOUT.as_millis()),
+        };
+        let raw = match tokio::time::timeout(DRIVER_CALL_TIMEOUT, entry.driver.attach(&target)).await {
+            Ok(Ok(raw)) => raw,
+            Ok(Err(error)) => {
                 let _ = tokio::time::timeout(Duration::from_secs(5), entry.driver.close(&target)).await;
                 bail!("Couldn't attach to the new tab in {}: {error}", entry.name);
+            }
+            Err(_) => {
+                let _ = tokio::time::timeout(Duration::from_secs(5), entry.driver.close(&target)).await;
+                bail!(
+                    "Couldn't attach to the new tab in {}: the browser didn't answer within {} ms",
+                    entry.name,
+                    DRIVER_CALL_TIMEOUT.as_millis()
+                );
             }
         };
         let tab = self.insert_direct_tab(&entry, &target, raw.clone(), options.clone(), opener, chosen.map(str::to_string), false).await;
@@ -332,10 +349,16 @@ impl Relay {
         let relay = self.clone();
         let entry = entry.clone();
         tokio::spawn(async move {
-            let raw = match entry.driver.attach(&target).await {
-                Ok(raw) => raw,
-                Err(error) => {
+            let raw = match tokio::time::timeout(DRIVER_CALL_TIMEOUT, entry.driver.attach(&target)).await {
+                Ok(Ok(raw)) => raw,
+                Ok(Err(error)) => {
                     rlog!("tab.opened.error", openerTabId = opener_tab, error = error.to_string());
+                    return;
+                }
+                Err(_) => {
+                    let error = format!("the browser didn't answer within {} ms", DRIVER_CALL_TIMEOUT.as_millis());
+                    rlog!("tab.opened.error", openerTabId = opener_tab, error = error);
+                    let _ = tokio::time::timeout(Duration::from_secs(5), entry.driver.close(&target)).await;
                     return;
                 }
             };
@@ -403,9 +426,16 @@ impl Relay {
         let tabs: HashSet<i64> = self.st().tabs.values().filter(|t| is_entry(t, entry)).map(|t| t.id).collect();
         self.stop_calls_where(&format!("{} was disconnected from browse while this ran, so it was stopped.", entry.name), |call| call.tabs.iter().any(|tab| tabs.contains(tab)));
         if quit {
-            if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(5), entry.driver.quit()).await {
-                rlog!("driver.quit_failed", browser = entry.id.clone(), error = error.to_string());
-                let _ = tokio::time::timeout(Duration::from_secs(3), entry.driver.shutdown()).await;
+            match tokio::time::timeout(Duration::from_secs(5), entry.driver.quit()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    rlog!("driver.quit_failed", browser = entry.id.clone(), error = error.to_string());
+                    let _ = tokio::time::timeout(Duration::from_secs(3), entry.driver.shutdown()).await;
+                }
+                Err(_) => {
+                    rlog!("driver.quit_failed", browser = entry.id.clone(), error = "the browser didn't answer within 5 s");
+                    let _ = tokio::time::timeout(Duration::from_secs(3), entry.driver.shutdown()).await;
+                }
             }
         } else {
             let closes = tabs.iter().map(|tab| self.close_or_release_why(*tab, "driver-disconnected"));
@@ -651,10 +681,17 @@ pub(crate) async fn connect(relay: &Arc<Relay>, body: &Value) -> (StatusCode, Va
     }
     let (done, answer) = oneshot::channel();
     let task_relay = relay.clone();
+    struct Connecting(Arc<Relay>, String);
+    impl Drop for Connecting {
+        fn drop(&mut self) {
+            self.0.st().connecting.remove(&self.1);
+        }
+    }
+    let connecting = Connecting(relay.clone(), key.clone());
     tokio::spawn(async move {
         let relay = task_relay;
         let outcome = connect_now(&relay, &url, &host, port, key.clone(), name, allow_remote).await;
-        relay.st().connecting.remove(&key);
+        drop(connecting);
         let _ = done.send(outcome);
     });
     answer.await.unwrap_or_else(|_| failure(StatusCode::INTERNAL_SERVER_ERROR, "driver-connect-failed", "the connection task ended".into()))
@@ -689,9 +726,9 @@ async fn connect_now(relay: &Arc<Relay>, url: &str, host: &str, port: u16, key: 
     if !local && !allow_remote {
         return not_local();
     }
-    let driver = match browse_bidi::BiDiBrowserDriver::connect_stream(url, stream).await {
-        Ok(driver) => driver,
-        Err(error) => {
+    let driver = match tokio::time::timeout(DRIVER_CALL_TIMEOUT, browse_bidi::BiDiBrowserDriver::connect_stream(url, stream)).await {
+        Ok(Ok(driver)) => driver,
+        Ok(Err(error)) => {
             let message = error.to_string();
             let busy = message.contains("Maximum number of active sessions") || message.contains("is busy") || message.contains("refused a WebDriver BiDi session");
             return if busy {
@@ -703,6 +740,13 @@ async fn connect_now(relay: &Arc<Relay>, url: &str, host: &str, port: u16, key: 
             } else {
                 failure(StatusCode::BAD_GATEWAY, "driver-connect-failed", message)
             };
+        }
+        Err(_) => {
+            return failure(
+                StatusCode::GATEWAY_TIMEOUT,
+                "driver-connect-failed",
+                format!("{url} didn't finish starting a WebDriver BiDi session within {} ms", DRIVER_CALL_TIMEOUT.as_millis()),
+            );
         }
     };
     let capabilities = driver.capabilities();

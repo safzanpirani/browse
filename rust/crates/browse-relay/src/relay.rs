@@ -744,18 +744,27 @@ impl Relay {
     }
 
     /// Sends a command for a relay tab to the browser that owns it, translating the tab id both ways.
-    pub async fn ext_tab(&self, tab: i64, method: &str, mut params: Value) -> Result<Value, RpcError> {
+    pub async fn ext_tab(&self, tab: i64, method: &str, params: Value) -> Result<Value, RpcError> {
+        self.ext_tab_raw(tab, method, params, None).await
+    }
+
+    /// Like `ext_tab`, with a bounded wait for the extension's answer.
+    pub async fn ext_tab_timeout(&self, tab: i64, method: &str, params: Value, timeout: Duration) -> Result<Value, RpcError> {
+        self.ext_tab_raw(tab, method, params, Some(timeout)).await
+    }
+
+    async fn ext_tab_raw(&self, tab: i64, method: &str, mut params: Value, timeout: Option<Duration>) -> Result<Value, RpcError> {
         // A direct tab has no extension to show or group it: those calls do nothing.
         if self.is_direct_tab(tab) {
             return Ok(Value::Null);
         }
         let Some((link, local)) = self.st().browser_tab(tab) else { return Err(RpcError::NotConnected(NOT_CONNECTED.into())) };
         params["tabId"] = local.into();
-        let result = self.ext_link_raw(&link, method, params, None).await;
+        let result = self.ext_link_raw(&link, method, params, timeout).await;
         if let Err(RpcError::Remote(message)) = &result
             && missing_tab(message) {
                 self.me().forget_missing_tab(tab, method);
-            }
+        }
         result
     }
 

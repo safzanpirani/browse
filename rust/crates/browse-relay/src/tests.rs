@@ -149,6 +149,8 @@ impl Seen {
 struct TargetAnswers {
     queued: HashMap<i64, VecDeque<String>>,
     held: HashMap<i64, Arc<Notify>>,
+    /// `debugger.attach` for a tab waits on this before answering.
+    attach_held: HashMap<i64, Arc<Notify>>,
     /// What `Page.enable` answers instead of succeeding, until the test clears it.
     refuse: Option<String>,
     fetch: FetchWire,
@@ -223,6 +225,14 @@ fn fake_extension_with_urls(socket: Socket, next_tab: i64, urls: TargetUrls) -> 
                     json!({ "windows": windows })
                 }
                 "debugger.attach" => {
+                    let tab = params["tabId"].as_i64().unwrap();
+                    let hold = {
+                        let mut state = urls.lock().unwrap();
+                        state.attach_held.remove(&tab)
+                    };
+                    if let Some(hold) = hold {
+                        hold.notified().await;
+                    }
                     json!({})
                 }
                 "settings.get" | "settings.set" => {
@@ -1533,6 +1543,37 @@ async fn a_failed_recheck_closes_a_popup_whose_url_an_event_set() {
     eventually("the popup to close", || seen.commands("tabs.remove").iter().any(|c| c["params"]["tabId"] == 131)).await;
     eventually("the popup to leave the tabs list", || !relay.st().tabs.contains_key(&131)).await;
     assert!(relay.st().tabs[&opener].warnings.iter().any(|w| w.contains("could not confirm")), "the opener carries the news");
+}
+
+/// An attach command that never answers gives up at the attach's own timeout with a reported error, and the link
+/// still answers the next command once the late reply arrives.
+#[tokio::test]
+async fn an_attach_that_never_answers_times_out_and_the_link_stays_usable() {
+    let urls = TargetUrls::default();
+    let release = Arc::new(Notify::new());
+    urls.lock().unwrap().attach_held.insert(210, release.clone());
+    let (h, seen, _events) = connected_with_urls("profile-attach-timeout", 220, urls).await;
+    let relay = h.handle.relay.clone();
+    let link = relay.st().links[0].clone();
+    let tab = { relay.st().relay_tab_id(&link.key, 210) };
+    let mut attach = crate::tabs::Attach::new(tab, crate::relay::Owner::User);
+    attach.timeout = Duration::from_millis(150);
+    let started = std::time::Instant::now();
+    let error = tokio::time::timeout(Duration::from_secs(2), relay.setup_tab(attach))
+        .await
+        .expect("the attach command respects its timeout")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("debugger.attach") && error.contains("timed out"), "{error}");
+    assert!(started.elapsed() < Duration::from_millis(1000));
+    assert!(!relay.st().tabs.contains_key(&tab));
+    release.notify_one();
+    let opened = tokio::time::timeout(Duration::from_secs(2), h.handle.browser().open_tab(None, &TabOptions::default()))
+        .await
+        .expect("the relay answers the next command")
+        .unwrap();
+    assert_eq!(opened.tab, 220);
+    assert_eq!(seen.commands("tabs.create").len(), 1);
 }
 
 /// A tab the user lends (the toolbar button) is usable by its id from tabs list, and closing it gives it back.

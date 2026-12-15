@@ -157,7 +157,7 @@ impl Relay {
         let link = self.st().browser_tab(tab).map(|(link, _)| link).ok_or_else(|| anyhow!(crate::protocol::NOT_CONNECTED))?;
         let limit = Some(attach.timeout);
         if !attach.already_attached {
-            self.ext_tab(tab, "debugger.attach", json!({})).await?;
+            self.ext_tab_timeout(tab, "debugger.attach", json!({}), attach.timeout).await?;
         }
         self.debugger(tab, None, "Page.enable", json!({}), limit).await?;
         if let Err(RpcError::Timeout(message)) = self.debugger(tab, None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": false }), limit).await {
@@ -738,7 +738,11 @@ impl Relay {
             for attempt in 0..3 {
                 match relay.setup_tab(attach.clone()).await {
                     Ok(_) => break,
-                    Err(error) if attempt == 2 || error.to_string().contains("did not answer") => {
+                    Err(error)
+                        if attempt == 2
+                            || error.to_string().contains("did not answer")
+                            || error.to_string().contains("timed out") =>
+                    {
                         rlog!("extension.inventory.failed", tabId = tab, error = error.to_string());
                         // Too late for the reconciliation (the browser is already ready): let the tab go here.
                         if link.is_ready() && !relay.st().tabs.contains_key(&tab) {

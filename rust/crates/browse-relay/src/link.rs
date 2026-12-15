@@ -61,9 +61,25 @@ impl std::fmt::Display for RpcError {
 
 impl std::error::Error for RpcError {}
 
-struct Pending {
+pub struct Pending {
     reply: oneshot::Sender<Result<Value, RpcError>>,
     debugger_tab: Option<i64>,
+}
+
+/// Removes a command's pending entry (and ping count) when its caller stops waiting, answered or not.
+struct PendingCall<'a> {
+    id: u64,
+    pending: &'a Mutex<HashMap<u64, Pending>>,
+    pings: Option<&'a AtomicUsize>,
+}
+
+impl Drop for PendingCall<'_> {
+    fn drop(&mut self) {
+        self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&self.id);
+        if let Some(pings) = self.pings {
+            pings.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
 }
 
 pub struct Link {
@@ -276,27 +292,20 @@ impl Link {
         if ping {
             self.pings.fetch_add(1, Ordering::SeqCst);
         }
+        let _pending = PendingCall { id, pending: &self.pending, pings: ping.then_some(&self.pings) };
         let replies = self.replies.load(Ordering::SeqCst);
         let mut message = json!({ "id": id, "method": method });
         if !params.is_null() {
             message["params"] = params;
         }
         if self.out.send(Message::Text(message.to_string().into())).is_err() {
-            self.pending.lock().unwrap().remove(&id);
-            if ping {
-                self.pings.fetch_sub(1, Ordering::SeqCst);
-            }
             return Err(RpcError::NotConnected(NOT_CONNECTED.into()));
         }
         let outcome = tokio::time::timeout(limit, receive).await;
-        if ping {
-            self.pings.fetch_sub(1, Ordering::SeqCst);
-        }
         match outcome {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(RpcError::Closed("Extension disconnected".into())),
             Err(_) => {
-                self.pending.lock().unwrap().remove(&id);
                 if ping {
                     let since = *self.unanswered_since.lock().unwrap().get_or_insert_with(Instant::now);
                     if since.elapsed() >= self.timeouts.wedged_after {
