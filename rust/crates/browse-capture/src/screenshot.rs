@@ -139,6 +139,16 @@ fn clamp_clip((x, y, width, height): (f64, f64, f64, f64), (vx, vy, vw, vh): (f6
     (left, top, width, height)
 }
 
+/// Stops a page clip at the real content edge, shrinking rather than moving it, so a capture never asks Chrome for
+/// unpainted rows past the document that it would pad black.
+fn clamp_content((x, y, width, height): (f64, f64, f64, f64), (content_width, content_height): (f64, f64)) -> (f64, f64, f64, f64) {
+    let left = x.clamp(0.0, (content_width - 1.0).max(0.0));
+    let top = y.clamp(0.0, (content_height - 1.0).max(0.0));
+    let right = (x + width).min(content_width).max(left + 1.0);
+    let bottom = (y + height).min(content_height).max(top + 1.0);
+    (left, top, right - left, bottom - top)
+}
+
 /// The tab and driver a capture uses; element regions are resolved here into viewport clips. An element
 /// outside the viewport that would fit is scrolled into view first, so capturing it doesn't resize the page.
 async fn resolve(ctx: &ToolContext, args: &Value, region: Region) -> anyhow::Result<(TabId, Arc<dyn TabDriver>, Region)> {
@@ -177,7 +187,18 @@ async fn capture(
     css_scale: bool,
     max_side: f64,
 ) -> anyhow::Result<Shot> {
-    let viewport = page::viewport(driver).await?;
+    let mut viewport = page::viewport(driver).await?;
+    let live = page::live(driver).await;
+    if let Some(live) = live {
+        // The live page is what the compositor rasterizes: `Page.getLayoutMetrics` can still report the emulated
+        // viewport size or the scroll offset from before a programmatic scroll in a background tab.
+        viewport.page_x = live.page_x;
+        viewport.page_y = live.page_y;
+        viewport.width = live.width;
+        viewport.height = live.height;
+        viewport.content_width = live.content_width.max(live.width);
+        viewport.content_height = live.content_height.max(live.height);
+    }
     let dpr = viewport.device_pixel_ratio;
     // Regions are in CSS pixels; the clip is in device-independent pixels, which page zoom makes larger.
     let zoom = viewport.page_zoom;
@@ -189,12 +210,13 @@ async fn capture(
         (viewport.width * zoom).round(),
         (viewport.height * zoom).round(),
     );
+    let content_width = viewport.content_width.max(1.0) * zoom;
+    let content_height = viewport.content_height.max(1.0) * zoom;
     let (x, y, width, height, beyond) = match region {
         Region::Viewport => (viewport_rect.0, viewport_rect.1, viewport_rect.2, viewport_rect.3, false),
         Region::FullPage => {
-            let (width, height) = (viewport.content_width.max(1.0), viewport.content_height.max(1.0));
-            let beyond = outside(&viewport, (-viewport.page_x, -viewport.page_y, width, height));
-            (0.0, 0.0, width * zoom, height * zoom, beyond)
+            let beyond = outside(&viewport, (-viewport.page_x, -viewport.page_y, viewport.content_width.max(1.0), viewport.content_height.max(1.0)));
+            (0.0, 0.0, content_width, content_height, beyond)
         }
         Region::Clip(x, y, w, h) => {
             let beyond = outside(&viewport, (*x, *y, *w, *h));
@@ -203,8 +225,9 @@ async fn capture(
         Region::Element { .. } => bail_user!("resolve the element first"),
     };
     let (x, y, width, height) = whole_clip((x, y, width, height));
+    let content_bounds = (content_width.round().max(1.0), content_height.round().max(1.0));
     let (x, y, width, height) = if beyond {
-        (x, y, width, height)
+        clamp_content((x, y, width, height), content_bounds)
     } else {
         if viewport_rect.2 < 1.0 || viewport_rect.3 < 1.0 {
             bail_user!("the tab has no visible area to capture");
@@ -521,6 +544,44 @@ mod tests {
         );
     }
 
+    /// A page whose emulated visual viewport differs from its laid-out layout viewport (a background tab).
+    fn emulated_layout(
+        cdp: &FakeCdp,
+        page_x: f64,
+        page_y: f64,
+        visual_width: f64,
+        visual_height: f64,
+        layout_width: f64,
+        layout_height: f64,
+        content_width: f64,
+        content_height: f64,
+    ) {
+        cdp.reply(
+            "Page.getLayoutMetrics",
+            json!({
+                "cssVisualViewport": { "pageX": page_x, "pageY": page_y, "clientWidth": visual_width, "clientHeight": visual_height, "zoom": 1.0 },
+                "visualViewport": { "clientWidth": visual_width },
+                "cssLayoutViewport": { "pageX": page_x, "pageY": page_y, "clientWidth": layout_width, "clientHeight": layout_height },
+                "cssContentSize": { "width": content_width, "height": content_height },
+            }),
+        );
+    }
+
+    /// Runtime values read from the page itself (window.scrollX/Y, document.clientWidth/Height, scroll size).
+    fn live(cdp: &FakeCdp, page_x: f64, page_y: f64, width: f64, height: f64, content_width: f64, content_height: f64) {
+        cdp.reply("Page.getFrameTree", json!({ "frameTree": { "frame": { "id": "MAIN", "loaderId": "L", "url": "https://example.test/" } } }));
+        cdp.reply("Page.createIsolatedWorld", json!({ "executionContextId": 1 }));
+        cdp.reply(
+            "Runtime.evaluate",
+            json!({
+                "result": { "type": "object", "value": {
+                    "pageX": page_x, "pageY": page_y, "width": width, "height": height,
+                    "contentWidth": content_width, "contentHeight": content_height,
+                } }
+            }),
+        );
+    }
+
     fn clip_of(params: &Value) -> (f64, f64, f64, f64) {
         let clip = &params["clip"];
         let field = |name: &str| clip[name].as_f64().unwrap();
@@ -740,5 +801,43 @@ mod tests {
         let error = capture(driver_of(&cdp).as_ref(), &Region::Viewport, Format::Png, None, true, MAX_SAVED_SIDE).await.err().expect("the capture must fail");
         assert!(error.to_string().contains("no visible area"), "{error}");
         assert!(cdp.calls("Page.captureScreenshot").is_empty());
+    }
+
+    /// A background tab emulated to 1280x900 but still laid out (and rasterized) at 1280x818 must capture the real
+    /// surface, not request a 900-pixel viewport that the driver has to stretch or pad.
+    #[tokio::test]
+    async fn a_viewport_below_the_emulated_height_uses_the_layout_surface() {
+        let cdp = fake();
+        emulated_layout(&cdp, 0.0, 420.0, 1280.0, 900.0, 1280.0, 818.0, 1280.0, 1238.0);
+        surface(&cdp, 1280, 818);
+        let shot = shoot(&cdp, Region::Viewport, true, MAX_SAVED_SIDE).await;
+        assert_eq!((shot.width, shot.height), (1280, 818));
+        assert_eq!(origin(&shot), (0, 0));
+        assert_eq!(shot.scale, 1.0);
+        assert_no_clips(&cdp);
+    }
+
+    /// After a programmatic scroll in a background tab the metrics scroll offset can be stale and the emulated height
+    /// can disagree with the real surface. An off-screen clip must use the live scroll offset, the real viewport height
+    /// (so it is recognized as beyond) and stop at the document's content edge instead of requesting black padding.
+    #[tokio::test]
+    async fn a_beyond_clip_uses_live_scroll_real_height_and_content_bounds() {
+        let cdp = fake();
+        emulated_layout(&cdp, 0.0, 0.0, 1280.0, 900.0, 1280.0, 818.0, 1280.0, 1238.0);
+        live(&cdp, 0.0, 420.0, 1280.0, 818.0, 1280.0, 1238.0);
+        capture(driver_of(&cdp).as_ref(), &Region::Clip(0.0, 760.0, 1280.0, 100.0), Format::Png, None, true, MAX_SAVED_SIDE).await.unwrap();
+
+        let (params, clip) = last_clip(&cdp);
+        assert_eq!(params["captureBeyondViewport"], json!(true), "{params}");
+        // 420 (live scroll) + 760 = 1180; the 100px clip reaches 1280, past the 1238px document, so it stops at 1238.
+        assert_eq!(clip, (0.0, 1180.0, 1280.0, 58.0));
+        assert_eq!(params["clip"]["scale"], json!(1.0), "{params}");
+    }
+
+    #[test]
+    fn clamp_content_stops_at_the_document_edge_without_moving_the_origin() {
+        assert_eq!(clamp_content((0.0, 760.0, 1280.0, 100.0), (1280.0, 1238.0)), (0.0, 760.0, 1280.0, 100.0));
+        assert_eq!(clamp_content((0.0, 1180.0, 1280.0, 100.0), (1280.0, 1238.0)), (0.0, 1180.0, 1280.0, 58.0));
+        assert_eq!(clamp_content((-10.0, -10.0, 100.0, 50.0), (1280.0, 1238.0)), (0.0, 0.0, 90.0, 40.0));
     }
 }
