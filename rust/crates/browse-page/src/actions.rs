@@ -17,6 +17,8 @@ use crate::target::{self, Resolved, ResolveOptions, Spec};
 const RETRY: Duration = Duration::from_millis(100);
 /// Covered-element checks retried before failing: enough for a fading toast or a layout shift, not for a modal.
 const HIT_RETRIES: usize = 3;
+/// Pointer moves retried when the element shifts under the pointer before the press.
+const MOVE_RETRIES: usize = 3;
 
 #[derive(Clone, Copy)]
 pub struct PointerOptions {
@@ -131,47 +133,128 @@ async fn prepare(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved
     }
 }
 
+/// A point computed for an element: local to its frame, on the page, and the iframe owners to hit-test through.
+struct TargetPoint {
+    local: Point,
+    page: Point,
+    chain: Vec<(Element, Point)>,
+    in_viewport: bool,
+}
+
+async fn target_point(page: &Arc<TabPage>, element: &Element, options: PointerOptions) -> Result<Option<TargetPoint>> {
+    let point = page.call_element(element, "clickPoint", vec![v(options.position.map(|p| json!({ "x": p.x, "y": p.y })))], true).await?;
+    if point.is_null() {
+        return Ok(None);
+    }
+    let local = Point { x: point["x"].as_f64().unwrap_or(0.0), y: point["y"].as_f64().unwrap_or(0.0) };
+    let in_viewport = point["inViewport"].as_bool().unwrap_or(true);
+    let (page, chain) = to_page(page, element, local).await?;
+    Ok(Some(TargetPoint { local, page, chain, in_viewport }))
+}
+
+fn covered_error(name: &str, at: Point, cover: &str) -> anyhow::Error {
+    anyhow!(
+        "Can't reach {name}: {cover} is on top of it at ({:.0}, {:.0}). Close or dismiss what covers it (for example press Escape, or click its close button), scroll, or pass force: true to send the input anyway.",
+        at.x,
+        at.y
+    )
+}
+
 /// Scrolls the element into view, picks a point in it and checks that nothing covers that point, retrying a fade or
 /// a shift until the deadline. Returns None when it has no box to hit-test; wait_for_point says whether to retry
 /// that until the deadline or answer at once. No state waits: the states are prepare's job.
 async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, deadline: Instant, options: PointerOptions, wait_for_point: bool) -> std::result::Result<Option<Point>, Prepare> {
     let element = &resolved.element;
     let name = if resolved.label.is_empty() { "the element".to_string() } else { resolved.label.clone() };
-    scroll_into_view(page, input, element).await?;
+    let mut scrolled = false;
     let mut hit_attempts = 0;
     loop {
-        let point = page.call_element(element, "clickPoint", vec![v(options.position.map(|p| json!({ "x": p.x, "y": p.y })))], true).await?;
-        if point.is_null() {
+        let target = target_point(page, element, options).await?;
+        let Some(target) = target else {
             if !wait_for_point || Instant::now() >= deadline || options.force {
                 return Ok(None);
             }
             tokio::time::sleep(RETRY).await;
+            if !scrolled {
+                scroll_into_view(page, input, element).await?;
+                scrolled = true;
+            }
+            continue;
+        };
+        if !options.hit_test || options.force {
+            if !scrolled {
+                scroll_into_view(page, input, element).await?;
+                scrolled = true;
+                continue;
+            }
+            return Ok(Some(target.page));
+        }
+        if !target.in_viewport && !scrolled {
             scroll_into_view(page, input, element).await?;
+            scrolled = true;
             continue;
         }
-        let local = Point { x: point["x"].as_f64().unwrap_or(0.0), y: point["y"].as_f64().unwrap_or(0.0) };
-        if !point["inViewport"].as_bool().unwrap_or(true) {
-            let _ = page.call_element(element, "scrollIntoView", vec![], true).await;
-        }
-        let (page_point, chain) = to_page(page, element, local).await?;
-        if !options.hit_test || options.force {
-            return Ok(Some(page_point));
-        }
-        match hit_test(page, element, local, &chain).await? {
-            None => return Ok(Some(page_point)),
+        match hit_test(page, element, target.local, &target.chain).await? {
+            None => return Ok(Some(target.page)),
             Some(cover) => {
+                // Scroll only when the element isn't hit-testable where it is: scrolling a visible element
+                // moves the page for nothing, and a scroll handler can move an anchored overlay (a menu that
+                // flips sides after scrollIntoView) between this check and the press. Retry once after scrolling.
+                if !scrolled {
+                    scroll_into_view(page, input, element).await?;
+                    scrolled = true;
+                    continue;
+                }
                 hit_attempts += 1;
                 if hit_attempts >= HIT_RETRIES || Instant::now() >= deadline {
-                    return Err(Prepare::Failed(anyhow!(
-                        "Can't reach {name}: {cover} is on top of it at ({:.0}, {:.0}). Close or dismiss what covers it (for example press Escape, or click its close button), scroll, or pass force: true to send the input anyway.",
-                        page_point.x,
-                        page_point.y
-                    )));
+                    return Err(Prepare::Failed(covered_error(&name, target.page, &cover)));
                 }
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
         }
     }
+}
+
+/// Moves the pointer onto the element's click point and re-checks once the move lands that the element is
+/// still under that point. A hover layout shift, a React re-render or an anchored overlay repositioning after a
+/// scroll can move the element between locate's check and the press; pressing at the old point would hit
+/// whatever is there (for a menu, an outside click that closes it without selecting). Moves again when it moved.
+pub async fn move_to_element(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, mut at: Point, options: PointerOptions) -> Result<Point> {
+    let name = if resolved.label.is_empty() { "the element".to_string() } else { resolved.label.clone() };
+    for attempt in 0..=MOVE_RETRIES {
+        input.move_to(at, 1).await?;
+        let Some(target) = target_point(page, &resolved.element, options).await? else {
+            bail!("{name} has no visible box to click");
+        };
+        if !target.in_viewport {
+            let _ = page.call_element(&resolved.element, "scrollIntoView", vec![], true).await;
+            if attempt < MOVE_RETRIES {
+                if let Some(after) = target_point(page, &resolved.element, options).await? {
+                    at = after.page;
+                }
+                continue;
+            }
+            bail!("{name} has no visible box to click");
+        }
+        let same = (target.page.x - at.x).abs() < 0.5 && (target.page.y - at.y).abs() < 0.5;
+        if !same {
+            at = target.page;
+            continue;
+        }
+        if options.hit_test && !options.force
+            && let Some(cover) = hit_test(page, &resolved.element, target.local, &target.chain).await?
+        {
+            return Err(covered_error(&name, target.page, &cover));
+        }
+        return Ok(at);
+    }
+    bail!("{name} kept moving under the pointer; take a new snapshot and retry")
+}
+
+/// Clicks a resolved element, re-aiming the pointer if the element moved while it travelled there.
+pub async fn click_element(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, at: Point, options: PointerOptions, button: &str, count: i64) -> Result<()> {
+    move_to_element(page, input, resolved, at, options).await?;
+    input.click_after_move(button, count).await
 }
 
 /// The iframe owners between an element's frame and the page, innermost first, with each frame's offset in its parent.

@@ -372,10 +372,12 @@ async fn click(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     let options = pointer_options(&args, true);
     run_action(&c, AfterOptions::default(), move |c, input, out| {
         Box::pin(async move {
+            let mut target = None;
             let at = match (&spec, point) {
                 (Some(spec), _) => {
                     let (resolved, at) = actions::locate(&c.page, &c.tab_state, input, spec, options).await?;
                     out.insert("clicked".into(), target_label(spec, &resolved.label));
+                    target = Some(resolved);
                     at
                 }
                 (None, Some(point)) => {
@@ -389,7 +391,10 @@ async fn click(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                 (None, None) => unreachable!(),
             };
             let held = actions::with_modifiers(input, &modifiers).await?;
-            input.click(at, &button, count).await?;
+            match &target {
+                Some(resolved) => actions::click_element(&c.page, input, resolved, at, options, &button, count).await?,
+                None => input.click(at, &button, count).await?,
+            }
             actions::release_modifiers(input, &held).await?;
             Ok(())
         })
@@ -503,8 +508,9 @@ async fn fill_one(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Durati
                 if kind == "radio" && !desired {
                     bail!("{} is a radio button; check another option instead of unchecking it", label);
                 }
-                let (_, at) = actions::locate(&c.page, &c.tab_state, input, &field.spec, PointerOptions { timeout, force, position: None, hit_test: true, enabled: true }).await?;
-                input.click(at, "left", 1).await?;
+                let check_options = PointerOptions { timeout, force, position: None, hit_test: true, enabled: true };
+                let (clicked, at) = actions::locate(&c.page, &c.tab_state, input, &field.spec, check_options).await?;
+                actions::click_element(&c.page, input, &clicked, at, check_options, "left", 1).await?;
                 let now = c.page.call_element(&resolved.element, "isChecked", vec![], true).await.ok().and_then(|v| v.as_bool());
                 if now == Some(current) {
                     bail!("Clicking {} did not change its checked state", label);
@@ -563,9 +569,10 @@ async fn focus_target(c: &Ctx, input: &mut Input<'_>, args: &Value) -> Result<Op
         if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() == Some(true) {
             return Ok(Some(target_label(&spec, &resolved.label)));
         }
-        let (resolved, at) = actions::locate(&c.page, &c.tab_state, input, &spec, pointer_options(args, true)).await?;
+        let click_options = pointer_options(args, true);
+        let (resolved, at) = actions::locate(&c.page, &c.tab_state, input, &spec, click_options).await?;
         let was_focused = c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() == Some(true);
-        input.click(at, "left", 1).await?;
+        actions::click_element(&c.page, input, &resolved, at, click_options, "left", 1).await?;
         let label = target_label(&spec, &resolved.label);
         // The click lands mid-field; typing into a field that wasn't focused appends, unless a position was given.
         if !was_focused && args.get("position").is_none() {
@@ -1147,16 +1154,10 @@ async fn upload_through_file_chooser(
     timeout: Duration,
     explicit_timeout: bool,
 ) -> Result<(crate::page::Element, ChooserInterception)> {
-    let (resolved, at) = actions::locate(
-        &c.page,
-        &c.tab_state,
-        input,
-        spec,
-        PointerOptions { timeout, force: false, position: None, hit_test: true, enabled: true },
-    )
-    .await?;
+    let options = PointerOptions { timeout, force: false, position: None, hit_test: true, enabled: true };
+    let (resolved, at) = actions::locate(&c.page, &c.tab_state, input, spec, options).await?;
     // Move first, so only the press that follows arming can open the chooser.
-    input.move_to(at, 1).await?;
+    actions::move_to_element(&c.page, input, &resolved, at, options).await?;
     let interception = ChooserInterception::arm(&c.page, timeout).await?;
     let started = Instant::now();
     let clicked = async {
