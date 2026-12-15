@@ -427,6 +427,11 @@ bun run typecheck && bun test ./test
 cd rust && cargo test --workspace && cargo run -p browse -- status
 ```
 
+`cargo test` needs a Chromium for the end-to-end suites (`crates/browse-page/tests/chromium.rs`,
+`crates/browse-capture/tests/live.rs`): they skip when no browser is installed, so a green run on a box without one
+proves only that they compiled. A download under `~/.cache/ms-playwright` is found automatically, or set
+`BROWSE_TEST_CHROME=<binary>`.
+
 A build from a checkout (`cargo run -p browse -- install`) is used in place and never updates itself. The extension in
 `dist/` keeps the manifest key, so it loads with the unpacked ID the relay trusts; run `browse pair` to pair it.
 [RELEASING.md](RELEASING.md) has the release flow (dev builds from every push to `dev`; stable releases only from the

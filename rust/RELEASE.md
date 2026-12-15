@@ -19,6 +19,15 @@ BROWSE_VERSION=0.0.18 script/release.sh linux-x64  # one
 bun ../scripts/npm-package.ts platforms --binaries dist --out dist/npm   # the platform packages
 ```
 
+A macOS binary also builds from a Linux box with `cargo-zigbuild` and an SDK, no Xcode:
+
+```sh
+SDKROOT=~/sdks/MacOSX.sdk cargo zigbuild --release --locked -p browse --target aarch64-apple-darwin
+```
+
+Without `SDKROOT` the link fails on the `Security` and `CoreFoundation` frameworks. The result is unsigned: run
+`codesign -s - -f browse` on the Mac before running it.
+
 | Install script name | Rust target | Release service target |
 |---|---|---|
 | linux-x64 | x86_64-unknown-linux-gnu (glibc 2.17) | linux-x64 |
