@@ -1342,3 +1342,28 @@ document.addEventListener('mousemove', () => {
     let scroll = h.ok("eval", json!({ "expression": "window.scrollY" })).await;
     assert_eq!(scroll, "0", "clicking a visible menu item does not scroll the page");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_moving_button_only_needs_another_move_when_the_pointer_misses() {
+    let h = harness!(false);
+    let url = h.server.page(
+        "/moving-button",
+        r#"<!doctype html><button style="position:absolute;left:40px;top:30px;width:120px">Save</button>
+<script>
+const button = document.querySelector('button');
+let shift = 10;
+document.onmousemove = () => {
+  button.style.left = (button.offsetLeft + shift) + 'px';
+  shift = -shift;
+};
+document.onmousedown = () => document.title = 'pressed';
+button.onclick = () => { document.title = 'saved'; shift = 200; };
+</script>"#,
+    );
+    h.ok("navigate", json!({ "url": url })).await;
+    h.ok("click", json!({ "selector": "button" })).await;
+    assert_eq!(h.ok("eval", json!({ "expression": "document.title" })).await, "\"saved\"");
+    let error = tokio::time::timeout(std::time::Duration::from_secs(5), h.err("click", json!({ "selector": "button" }))).await.unwrap();
+    assert!(error.contains("kept moving"), "{error}");
+    assert_eq!(h.ok("eval", json!({ "expression": "document.title" })).await, "\"saved\"");
+}

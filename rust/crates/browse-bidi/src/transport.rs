@@ -205,7 +205,14 @@ impl BiDiClient {
             )));
         }
         let capabilities = json!({ "alwaysMatch": { "unhandledPromptBehavior": { "default": "ignore" } } });
-        let session = match client.send("session.new", json!({ "capabilities": capabilities })).await {
+        // Once session.new is on the wire, dropping this future must queue session.end before the socket closes,
+        // even if Firefox creates the session after our caller times out. A refusal owns no session to end.
+        client.ended.store(false, Ordering::SeqCst);
+        let result = client.send("session.new", json!({ "capabilities": capabilities })).await;
+        if result.is_err() {
+            client.ended.store(true, Ordering::SeqCst);
+        }
+        let session = match result {
             Ok(session) => session,
             Err(BiDiError::Command { error, message }) if error == "session not created" => {
                 return Err(DriverError::Refused(format!(
@@ -214,7 +221,6 @@ impl BiDiClient {
             }
             Err(error) => return Err(crate::map_error(error)),
         };
-        client.ended.store(false, Ordering::SeqCst);
         client.capabilities = session.get("capabilities").cloned().unwrap_or(Value::Null);
         Ok(Arc::new(client))
     }

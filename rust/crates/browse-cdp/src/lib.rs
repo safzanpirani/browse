@@ -1704,17 +1704,22 @@ impl TabDriver for CdpTabDriver {
             if let Some(height) = viewport.layout_height.filter(|h| *h > 0.0) {
                 viewport.height = height;
             }
-            if let Ok(frames) = self.frames().await
-                && let Some(frame) = frames.first()
-                && let Ok(Ok(Evaluated::Json(live))) = self
-                    .evaluate(
+            let zoom = viewport.page_zoom;
+            let whole = width == (viewport.width * zoom).round() && height == (viewport.height * zoom).round();
+            // A viewport-sized crop always starts at the surface origin. Only a subregion needs the live
+            // scroll position; bound that optional read so a blocked isolated world cannot stall the shot.
+            if !whole && let Ok(Some(live)) = tokio::time::timeout(Duration::from_secs(2), async {
+                let frames = self.frames().await.ok()?;
+                let frame = frames.first()?;
+                let Ok(Ok(Evaluated::Json(live))) = self.evaluate(
                         &Realm { frame: frame.id.clone(), world: World::Isolated },
                         r#"(() => {
   const de = document.documentElement;
-  const se = document.scrollingElement || de;
+  const root = document.compatMode === 'BackCompat' ? document.body : de;
+  const se = document.scrollingElement || root;
   const finite = (value) => typeof value === "number" && Number.isFinite(value);
-  const width = finite(de && de.clientWidth) && de.clientWidth > 0 ? de.clientWidth : (finite(window.innerWidth) ? window.innerWidth : 0);
-  const height = finite(de && de.clientHeight) && de.clientHeight > 0 ? de.clientHeight : (finite(window.innerHeight) ? window.innerHeight : 0);
+  const width = root?.clientWidth || window.innerWidth;
+  const height = root?.clientHeight || window.innerHeight;
   return {
     pageX: finite(window.scrollX) ? window.scrollX : (se ? se.scrollLeft : 0),
     pageY: finite(window.scrollY) ? window.scrollY : (se ? se.scrollTop : 0),
@@ -1724,8 +1729,9 @@ impl TabDriver for CdpTabDriver {
 })()"#,
                         CallOptions { returns: Returns::Json, await_promise: false, user_activation: false },
                     )
-                    .await
-            {
+                    .await else { return None };
+                Some(live)
+            }).await {
                 let number = |key: &str| live.get(key).and_then(Value::as_f64).filter(|n| n.is_finite());
                 if let Some(value) = number("width").filter(|n| *n > 0.0) {
                     viewport.width = value;
@@ -1740,9 +1746,8 @@ impl TabDriver for CdpTabDriver {
                     viewport.page_y = value;
                 }
             }
-            let zoom = viewport.page_zoom;
             let on_screen = raster::OnScreen {
-                region: (x - viewport.page_x * zoom, y - viewport.page_y * zoom, width, height),
+                region: if whole { (0.0, 0.0, width, height) } else { (x - viewport.page_x * zoom, y - viewport.page_y * zoom, width, height) },
                 viewport: (viewport.width * zoom, viewport.height * zoom),
                 ratio: viewport.device_pixel_ratio,
                 scale,

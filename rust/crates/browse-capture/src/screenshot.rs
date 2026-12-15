@@ -129,13 +129,11 @@ fn whole_clip((x, y, width, height): (f64, f64, f64, f64)) -> (f64, f64, f64, f6
     (x.round(), y.round(), width.round().max(1.0), height.round().max(1.0))
 }
 
-/// Keeps a whole-pixel clip inside the rounded viewport, in page coordinates, moving it rather than shrinking it where
-/// possible. A clip that doesn't reach beyond the viewport is captured with captureBeyondViewport off, so an overhang
-/// would come back unpainted.
+/// Keep the crop inside the viewport without rounding its origin before subtracting the fractional scroll.
 fn clamp_clip((x, y, width, height): (f64, f64, f64, f64), (vx, vy, vw, vh): (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
     let (width, height) = (width.min(vw), height.min(vh));
-    let left = x.clamp(vx, vx + vw - width);
-    let top = y.clamp(vy, vy + vh - height);
+    let left = x.clamp(vx, vx + (vw - width));
+    let top = y.clamp(vy, vy + (vh - height));
     (left, top, width, height)
 }
 
@@ -205,8 +203,8 @@ async fn capture(
     let mut clip_scale = if css_scale { 1.0 / (dpr * zoom) } else { 1.0 };
     // The viewport's own clip keeps its size, so screenshot_diff baselines of the same viewport still match.
     let viewport_rect = (
-        (viewport.page_x * zoom).round(),
-        (viewport.page_y * zoom).round(),
+        viewport.page_x * zoom,
+        viewport.page_y * zoom,
         (viewport.width * zoom).round(),
         (viewport.height * zoom).round(),
     );
@@ -224,15 +222,16 @@ async fn capture(
         }
         Region::Element { .. } => bail_user!("resolve the element first"),
     };
-    let (x, y, width, height) = whole_clip((x, y, width, height));
-    let content_bounds = (content_width.round().max(1.0), content_height.round().max(1.0));
+    // Only beyond-viewport clips are sent to Chrome. On screen the driver crops the captured surface in
+    // device pixels, so preserve fractional positions until it has applied the device pixel ratio.
     let (x, y, width, height) = if beyond {
-        clamp_content((x, y, width, height), content_bounds)
+        let content_bounds = (content_width.round().max(1.0), content_height.round().max(1.0));
+        clamp_content(whole_clip((x, y, width, height)), content_bounds)
     } else {
         if viewport_rect.2 < 1.0 || viewport_rect.3 < 1.0 {
             bail_user!("the tab has no visible area to capture");
         }
-        clamp_clip((x, y, width, height), viewport_rect)
+        clamp_clip((x, y, width.round().max(1.0), height.round().max(1.0)), viewport_rect)
     };
     let mut note = None;
     let longest = width.max(height) * clip_scale * dpr;
@@ -651,7 +650,7 @@ mod tests {
         let shot = shoot(&cdp, Region::Viewport, true, MAX_SAVED_SIDE).await;
         assert_eq!(((shot.width, shot.height), origin(&shot)), ((800, 600), (0, 0)));
         let shot = shoot(&cdp, Region::Clip(50.4, 30.6, 100.2, 50.3), true, MAX_SAVED_SIDE).await;
-        assert_eq!(((shot.width, shot.height), origin(&shot)), ((100, 50), (51, 31)));
+        assert_eq!(((shot.width, shot.height), origin(&shot)), ((100, 50), (50, 31)));
         // Near the edge the region is shifted inside the viewport, not shrunk.
         let shot = shoot(&cdp, Region::Clip(700.4, 550.0, 100.0, 50.0), true, MAX_SAVED_SIDE).await;
         assert_eq!(((shot.width, shot.height), origin(&shot)), ((100, 50), (700, 550)));
@@ -691,7 +690,7 @@ mod tests {
             let shot = shoot(&cdp, Region::Clip(40.0, 30.0, 100.0, 50.0), true, MAX_SAVED_SIDE).await;
             shots.push(((shot.width, shot.height), origin(&shot)));
         }
-        assert_eq!(shots, [((100, 50), (40, 30)), ((100, 50), (40, 31))]);
+        assert_eq!(shots, [((100, 50), (40, 30)), ((100, 50), (40, 30))]);
         assert_no_clips(&cdp);
     }
 
@@ -733,7 +732,7 @@ mod tests {
         layout(&cdp, 10.3, 100.5, 800.0, 600.0, 1600.4, 2400.6);
         surface(&cdp, 800, 600);
         let shot = shoot(&cdp, Region::Clip(-0.3, -0.2, 100.0, 50.0), true, MAX_SAVED_SIDE).await;
-        assert_eq!(((shot.width, shot.height), origin(&shot)), ((100, 50), (0, 1)));
+        assert_eq!(((shot.width, shot.height), origin(&shot)), ((100, 50), (0, 0)));
         assert_no_clips(&cdp);
     }
 
@@ -787,6 +786,11 @@ mod tests {
         let shot = shoot(&cdp, Region::Clip(40.0, 40.0, 80.0, 40.0), true, MAX_SAVED_SIDE).await;
         assert_eq!((shot.width, shot.height, shot.scale), (80, 40, 1.0));
         assert_no_clips(&cdp);
+
+        // Fractional scroll and a half-device-independent-pixel offset must not shift the crop a device pixel.
+        live(&cdp, 0.0, 100.4, 960.0, 400.0, 960.0, 3000.0);
+        let shot = shoot(&cdp, Region::Clip(40.4, 40.0, 80.0, 40.0), false, MAX_SAVED_SIDE).await;
+        assert_eq!(origin(&shot), (101, 100));
 
         capture(driver_of(&cdp).as_ref(), &Region::FullPage, Format::Png, None, true, MAX_SAVED_SIDE).await.unwrap();
         let (params, clip) = last_clip(&cdp);

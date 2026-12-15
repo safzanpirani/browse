@@ -171,13 +171,14 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
     loop {
         let target = target_point(page, element, options).await?;
         let Some(target) = target else {
-            if !wait_for_point || Instant::now() >= deadline || options.force {
+            if scrolled && (!wait_for_point || Instant::now() >= deadline || options.force) {
                 return Ok(None);
             }
-            tokio::time::sleep(RETRY).await;
             if !scrolled {
                 scroll_into_view(page, input, element).await?;
                 scrolled = true;
+            } else {
+                tokio::time::sleep(RETRY).await;
             }
             continue;
         };
@@ -222,8 +223,8 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
 pub async fn move_to_element(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, mut at: Point, options: PointerOptions) -> Result<Point> {
     let name = if resolved.label.is_empty() { "the element".to_string() } else { resolved.label.clone() };
     for attempt in 0..=MOVE_RETRIES {
-        input.move_to(at, 1).await?;
-        let Some(target) = target_point(page, &resolved.element, options).await? else {
+        let landed = input.move_to(at, 1).await?;
+        let Some(mut target) = target_point(page, &resolved.element, options).await? else {
             bail!("{name} has no visible box to click");
         };
         if !target.in_viewport {
@@ -237,16 +238,26 @@ pub async fn move_to_element(page: &Arc<TabPage>, input: &mut Input<'_>, resolve
             bail!("{name} has no visible box to click");
         }
         let same = (target.page.x - at.x).abs() < 0.5 && (target.page.y - at.y).abs() < 0.5;
-        if !same {
-            at = target.page;
-            continue;
+        if options.hit_test && !options.force && (same || options.position.is_none()) {
+            // Human input lands slightly off centre. Check the actual press point in every frame, not the
+            // newly computed centre. A shift that leaves the pointer over the control needs no second trip.
+            let dx = landed.x - target.page.x;
+            let dy = landed.y - target.page.y;
+            target.local.x += dx;
+            target.local.y += dy;
+            for (_, point) in &mut target.chain {
+                point.x += dx;
+                point.y += dy;
+            }
+            match hit_test(page, &resolved.element, target.local, &target.chain).await? {
+                None => return Ok(landed),
+                Some(cover) if same => return Err(covered_error(&name, landed, &cover)),
+                Some(_) => {}
+            }
+        } else if same {
+            return Ok(landed);
         }
-        if options.hit_test && !options.force
-            && let Some(cover) = hit_test(page, &resolved.element, target.local, &target.chain).await?
-        {
-            return Err(covered_error(&name, target.page, &cover));
-        }
-        return Ok(at);
+        at = target.page;
     }
     bail!("{name} kept moving under the pointer; take a new snapshot and retry")
 }

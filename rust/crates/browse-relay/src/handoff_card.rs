@@ -19,13 +19,16 @@ const WAIT_MS: u64 = 15_000;
 /// Draws the card (once per handoff id per document) and returns true; false once the deadline has passed.
 pub const INSTALL: &str = r#"/*browse-handoff:install*/(id, message, deadline) => {
   const g = globalThis;
+  // One handoff per tab. A delayed install from a cancelled call must not clear its successor's card or click.
+  const latest = g.__browseHandoffLatest;
+  if (latest && (+id < +latest.id || (id === latest.id && latest.ended))) return true;
+  g.__browseHandoffLatest = { id, ended: false };
   const all = g.__browseHandoffs || (g.__browseHandoffs = {});
   const results = g.__browseHandoffResults || (g.__browseHandoffResults = {});
-  const ended = g.__browseHandoffEnded || (g.__browseHandoffEnded = {});
-  if (ended[id] || results[id]) return true;
+  for (const key of Object.keys(results)) if (key !== id) delete results[key];
+  if (results[id]) return true;
   for (const key of Object.keys(all)) {
     if (key === id) continue;
-    ended[key] = true;
     const stale = all[key];
     if (stale) stale.remove(null);
   }
@@ -132,23 +135,10 @@ pub const INSTALL: &str = r#"/*browse-handoff:install*/(id, message, deadline) =
   return true;
 }"#;
 
-/// Takes down any card left in this document by an earlier handoff.
-pub const CLEAR: &str = r#"/*browse-handoff:clear*/() => {
-  const g = globalThis;
-  const all = g.__browseHandoffs || {};
-  const ended = g.__browseHandoffEnded || (g.__browseHandoffEnded = {});
-  for (const key of Object.keys(all)) {
-    ended[key] = true;
-    const stale = all[key];
-    if (stale) stale.remove(null);
-  }
-  const results = g.__browseHandoffResults || {};
-  for (const key of Object.keys(results)) delete results[key];
-  return true;
-}"#;
-
 /// Waits up to `ms` for a click: "continue", "cancel", "pending" (no click yet), or null (no card in this document).
 pub const WAIT: &str = r#"/*browse-handoff:wait*/(id, ms) => {
+  const latest = globalThis.__browseHandoffLatest;
+  if (latest && (latest.id !== id || latest.ended)) return 'cancel';
   const results = globalThis.__browseHandoffResults || {};
   if (results[id]) return results[id];
   const s = (globalThis.__browseHandoffs || {})[id];
@@ -168,8 +158,8 @@ pub const WAIT: &str = r#"/*browse-handoff:wait*/(id, ms) => {
 /// Takes the card down.
 pub const REMOVE: &str = r#"/*browse-handoff:remove*/(id) => {
   const g = globalThis;
-  const ended = g.__browseHandoffEnded || (g.__browseHandoffEnded = {});
-  ended[id] = true;
+  const latest = g.__browseHandoffLatest;
+  if (!latest || +id >= +latest.id) g.__browseHandoffLatest = { id, ended: true };
   const s = (g.__browseHandoffs || {})[id];
   if (s) s.remove(null);
   if (g.__browseHandoffResults) delete g.__browseHandoffResults[id];
@@ -202,11 +192,6 @@ async fn settle(events: &mut broadcast::Receiver<PageEvent>) {
 pub async fn run(driver: Arc<dyn TabDriver>, id: &str, message: &str, deadline: u64) -> anyhow::Result<&'static str> {
     let mut events = driver.events();
     let started = Instant::now();
-    // Any card an earlier handoff left behind (its guard raced the tab, or the relay was restarted) is gone before
-    // this one draws its own message.
-    if let Ok(frame) = main_frame(&driver).await {
-        let _ = evaluate(&driver, &frame, format!("({CLEAR})()"), false).await;
-    }
     let mut shown = false;
     let install = format!("({INSTALL})({}, {}, {deadline})", json!(id), json!(message));
     let wait = format!("({WAIT})({}, {WAIT_MS})", json!(id));

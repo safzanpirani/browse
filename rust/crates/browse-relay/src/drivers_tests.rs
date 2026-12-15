@@ -124,7 +124,7 @@ impl TabDriver for FakeTab {
     async fn evaluate(&self, _realm: &Realm, expression: &str, _opts: CallOptions) -> Eval {
         self.gone()?;
         self.evaluations.lock().unwrap().push(expression.to_string());
-        if expression.contains("browse-handoff:install") || expression.contains("browse-handoff:clear") {
+        if expression.contains("browse-handoff:install") {
             return Ok(Ok(Evaluated::Json(json!(true))));
         }
         if expression.contains("browse-handoff:remove") {
@@ -770,8 +770,9 @@ async fn a_connect_whose_bidi_session_hangs_times_out_and_frees_the_key() {
     assert!(relay.st().connecting.is_empty(), "the connecting key is freed");
     hold.notify_one();
 
-    let (working, _) = fake_bidi(None).await;
-    let retried = json!({ "protocol": "webdriver-bidi", "url": format!("ws://127.0.0.1:{working}"), "key": "driver:bidi:hang-test" });
+    eventually("the late session to end", || seen.lock().unwrap().iter().any(|m| m == "session.end")).await;
+    hold.notify_one();
+    let retried = json!({ "protocol": "webdriver-bidi", "url": format!("ws://127.0.0.1:{hung}"), "key": "driver:bidi:hang-test" });
     let (status, connected) = http(h.handle.port(), "POST", "/drivers/connect", Some(&token), Some(retried)).await;
     assert_eq!(status, 200, "{connected}");
     assert_eq!(connected["browser"]["key"], "driver:bidi:hang-test");
@@ -911,22 +912,10 @@ async fn a_new_direct_handoff_clears_the_stale_card_before_drawing_its_own() {
     let first = tokio::time::timeout(Duration::from_secs(5), first).await.unwrap().unwrap().unwrap();
     assert_eq!(first.outcome, "cancelled", "a new handoff cancels the old one");
 
-    let evaluations = page.evaluations.lock().unwrap().clone();
-    let index = |marker: &str| -> Vec<usize> {
-        evaluations.iter().enumerate().filter(|(_, expression)| expression.contains(marker)).map(|(i, _)| i).collect()
-    };
-    let installs = index("browse-handoff:install");
-    let clears = index("browse-handoff:clear");
-    let removes = index("browse-handoff:remove");
-    assert!(installs.len() >= 2, "{evaluations:?}");
-    assert!(
-        clears.iter().any(|&clear| clear > installs[0] && clear < installs[1]),
-        "the new handoff clears the page before drawing its card: {evaluations:?}"
-    );
-    assert!(removes.iter().any(|&remove| remove > installs[0]), "the old card is taken down: {evaluations:?}");
-
-    second.abort();
-    let _ = second.await;
+    assert!(relay.st().handoff_for_tab(info.tab).is_some_and(|h| h.message == "Second message"));
+    *page.default_wait.lock().unwrap() = "continue";
+    let second = tokio::time::timeout(Duration::from_secs(5), second).await.unwrap().unwrap().unwrap();
+    assert_eq!(second.outcome, "continued", "only the replacement gets the user's answer");
     assert!(relay.st().handoff_for_tab(info.tab).is_none());
 }
 

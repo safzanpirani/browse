@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail};
+use anyhow::bail;
 use async_trait::async_trait;
 use browse_core::{
     BrowserDriver, BrowserEvent, CallOptions, CloseReason, DriverError, Evaluated, GuardedTabDriver, LoadState, PageEvent, Realm, Returns,
@@ -24,9 +24,10 @@ use crate::tabs::{Release, real_url, url_allowed};
 pub const MAX_DRIVERS: usize = 8;
 /// How long relay shutdown spends closing a driver's tabs, and then ending its session.
 const TEARDOWN_STEP: Duration = Duration::from_millis(700);
-/// How long a directly driven browser may take to open or attach a target, or start a session.
+/// Open and attach each span multiple browser commands. Connect also includes the WebSocket handshake and
+/// session.status (up to 10 s each) before session.new and session.subscribe, especially over a tunnel.
 #[cfg(not(test))]
-const DRIVER_CALL_TIMEOUT: Duration = Duration::from_secs(15);
+const DRIVER_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(test)]
 const DRIVER_CALL_TIMEOUT: Duration = Duration::from_secs(1);
 /// How often the relay may try to attach the recorded Firefox profiles.

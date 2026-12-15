@@ -3,6 +3,7 @@
 //! works in a tab; and handoffs, where the agent waits for the user to finish something in the tab.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::bail;
@@ -366,7 +367,7 @@ impl Relay {
     async fn run_direct_handoff(self: &Arc<Self>, tab: i64, message: &str, timeout: Duration) -> anyhow::Result<HandoffResult> {
         let (done, outcome) = oneshot::channel();
         let id = crate::util::random_hex(16);
-        let raw = {
+        let (raw, card_id) = {
             let mut st = self.st();
             let Some(entry) = st.tabs.get(&tab) else { bail!("Tab {tab} isn't attached") };
             let Some(raw) = entry.raw_driver.clone() else { bail!("Tab {tab} lost its browser driver") };
@@ -386,15 +387,19 @@ impl Relay {
                     done: Some(done),
                 },
             );
-            raw
+            // Order page commands by registration, not by when their futures happen to reach the browser. Start
+            // from wall time so a card left in the same document by a previous relay can also be replaced.
+            static NEXT_CARD: AtomicU64 = AtomicU64::new(0);
+            NEXT_CARD.fetch_max(crate::util::now_ms(), Ordering::Relaxed);
+            (raw, NEXT_CARD.fetch_add(1, Ordering::Relaxed).to_string())
         };
         rlog!("handoff.started", tabId = tab, direct = true);
         let mut pending = PendingHandoff { relay: self.clone(), id: id.clone(), tab, armed: true };
-        let card = CardGuard::new(raw.clone(), id.clone());
+        let card = CardGuard::new(raw.clone(), card_id);
         let deadline = crate::util::now_ms() + timeout.as_millis() as u64;
         let shown = tokio::select! {
             outcome = outcome => Ok(outcome.unwrap_or("cancelled")),
-            clicked = crate::handoff_card::run(raw.clone(), &id, message, deadline) => clicked,
+            clicked = crate::handoff_card::run(raw.clone(), &card.id, message, deadline) => clicked,
             _ = tokio::time::sleep(timeout) => Ok("timeout"),
         };
         let outcome = match shown {

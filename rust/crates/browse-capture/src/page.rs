@@ -34,24 +34,25 @@ pub(crate) struct Live {
 
 const LIVE: &str = r#"(() => {
   const de = document.documentElement;
-  const body = document.body;
-  const se = document.scrollingElement || de;
+  // In quirks mode the root element's clientHeight is the document's height, not the viewport's.
+  const root = document.compatMode === 'BackCompat' ? document.body : de;
+  const se = document.scrollingElement || root;
   const finite = (value) => typeof value === "number" && Number.isFinite(value);
-  const max = (...values) => Math.max(...values.map((value) => finite(value) ? value : 0));
-  const width = finite(de && de.clientWidth) && de.clientWidth > 0 ? de.clientWidth : (finite(window.innerWidth) ? window.innerWidth : 0);
-  const height = finite(de && de.clientHeight) && de.clientHeight > 0 ? de.clientHeight : (finite(window.innerHeight) ? window.innerHeight : 0);
+  const width = root?.clientWidth || window.innerWidth;
+  const height = root?.clientHeight || window.innerHeight;
   return {
     pageX: finite(window.scrollX) ? window.scrollX : (se ? se.scrollLeft : 0),
     pageY: finite(window.scrollY) ? window.scrollY : (se ? se.scrollTop : 0),
     width: width,
     height: height,
-    contentWidth: max(se ? se.scrollWidth : 0, de ? de.scrollWidth : 0, body ? body.scrollWidth : 0, width),
-    contentHeight: max(se ? se.scrollHeight : 0, de ? de.scrollHeight : 0, body ? body.scrollHeight : 0, height),
+    contentWidth: Math.max(se?.scrollWidth || 0, width),
+    contentHeight: Math.max(se?.scrollHeight || 0, height),
   };
 })()"#;
 
 pub(crate) async fn live(driver: &dyn TabDriver) -> Option<Live> {
-    let value = evaluate(driver, LIVE).await.ok()?;
+    // A paused renderer or a viewer without an isolated world must not hold up a compositor capture.
+    let value = tokio::time::timeout(std::time::Duration::from_secs(2), evaluate(driver, LIVE)).await.ok()?.ok()?;
     let number = |key: &str| value.get(key).and_then(Value::as_f64).filter(|n| n.is_finite());
     let width = number("width").filter(|n| *n > 0.0)?;
     let height = number("height").filter(|n| *n > 0.0)?;
