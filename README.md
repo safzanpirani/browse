@@ -32,7 +32,8 @@ Developer Edition and Firefox Nightly (beta, via the WebExtension or directly ov
   `--profile <name|dir>` is upstream's option for which Firefox profile to drive.
 - `browse find [site] [--json]`: every paired browser, connected or not, with the tabs agents can use in it; with a
   site, the matching tabs and the command to run next. It never starts a relay.
-- `browse stop` stops the relay; `browse restart` restarts it.
+- `browse stop` stops the relay; `browse restart` restarts it. `POST /extension/reload?browser=<id>` with the relay
+  token reloads one profile's unpacked extension from its folder.
 - `browse install --client omp [--mcp] [--bin-dir <dir>] [--skills-dir <dir>]` writes a `browse` launcher for this
   build and the omp browse skill (`rust/crates/browse/src/omp-skill.md` with the paired browsers' table);
   `browse uninstall --client omp` removes them.

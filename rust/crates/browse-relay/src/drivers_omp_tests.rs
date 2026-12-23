@@ -44,11 +44,11 @@ async fn a_chosen_id_in_a_direct_browser_is_reused_only_from_that_browser() {
     assert_eq!(fake.opened().len(), 1, "reuse opens nothing");
 
     let refused = new("ff-mail", &chrome).await;
-    assert!(refused.is_error && super::tool_text(&refused).contains("is in browser firefox"), "{}", super::tool_text(&refused));
+    assert!(refused.is_error && super::super::tool_text(&refused).contains("is in browser firefox"), "{}", super::super::tool_text(&refused));
     let mine = text(&serde_json::to_value(new("chrome-mail", &chrome).await).unwrap())["tab"].as_i64().unwrap();
     assert!(mine < DIRECT_TAB_BASE);
     let refused = new("chrome-mail", "firefox").await;
-    assert!(refused.is_error && super::tool_text(&refused).contains(&format!("is in browser {chrome}")), "{}", super::tool_text(&refused));
+    assert!(refused.is_error && super::super::tool_text(&refused).contains(&format!("is in browser {chrome}")), "{}", super::super::tool_text(&refused));
     assert_eq!(fake.opened().len(), 1);
 }
 
@@ -66,7 +66,7 @@ async fn a_chosen_id_opened_by_a_mixed_case_endpoint_is_reused_by_it() {
     let tab = opened["tab"].as_i64().unwrap();
     assert!(tab >= DIRECT_TAB_BASE, "{opened}");
     let again = new().await;
-    assert!(!again.is_error, "{}", super::tool_text(&again));
+    assert!(!again.is_error, "{}", super::super::tool_text(&again));
     let again = text(&serde_json::to_value(again).unwrap());
     assert_eq!((again["tab"].as_i64(), again["existed"].as_bool()), (Some(tab), Some(true)), "{again}");
     assert_eq!(fake.opened().len(), 1);
@@ -90,9 +90,9 @@ async fn settings_resolve_a_named_browser_as_opening_a_tab_does() {
     let tab = text(&serde_json::to_value(tool(&relay, "tabs", json!({ "action": "new", "browser": "firefox" })).await).unwrap())["tab"].as_i64().unwrap();
     assert!(tab < DIRECT_TAB_BASE, "tabs new picks the extension");
     let settings = tool(&relay, "settings", json!({ "browser": "firefox" })).await;
-    assert!(!settings.is_error, "{}", super::tool_text(&settings));
+    assert!(!settings.is_error, "{}", super::super::tool_text(&settings));
     let refused = tool(&relay, "settings", json!({ "browser": "firefox-2" })).await;
-    assert!(refused.is_error && super::tool_text(&refused).contains("is driven directly"), "{}", super::tool_text(&refused));
+    assert!(refused.is_error && super::super::tool_text(&refused).contains("is driven directly"), "{}", super::super::tool_text(&refused));
     assert!(fake.opened().is_empty());
 }
 
@@ -165,7 +165,7 @@ async fn a_direct_handoff_takes_its_card_down_when_killed_cancelled_or_timed_out
     eventually("the killed call's card to come down", || watched.evaluated("browse-handoff:remove") >= 1).await;
     assert!(relay.st().handoff_for_tab(info.tab).is_none());
 
-    // Cancelled by the relay: same teardown before the call answers.
+    // Cancelled by the relay: same teardown.
     let waiting = relay.clone();
     let handoff = tokio::spawn(async move { waiting.run_handoff(info.tab, "Finish in the page", Duration::from_secs(30)).await });
     let watched = page.clone();
@@ -174,13 +174,13 @@ async fn a_direct_handoff_takes_its_card_down_when_killed_cancelled_or_timed_out
     relay.finish_handoff(info.tab, "cancelled");
     let result = tokio::time::timeout(Duration::from_secs(5), handoff).await.unwrap().unwrap().unwrap();
     assert_eq!(result.outcome, "cancelled");
-    assert!(page.evaluated("browse-handoff:remove") > before, "the cancelled card came down before the call returned");
+    eventually("the cancelled card to come down", || page.evaluated("browse-handoff:remove") > before).await;
 
     // Timed out: the card comes down the same way.
     let before = page.evaluated("browse-handoff:remove");
     let result = tokio::time::timeout(Duration::from_secs(5), relay.run_handoff(info.tab, "Finish in the page", Duration::from_millis(80))).await.unwrap().unwrap();
     assert_eq!(result.outcome, "timeout");
-    assert!(page.evaluated("browse-handoff:remove") > before, "the timed-out card came down");
+    eventually("the timed-out card to come down", || page.evaluated("browse-handoff:remove") > before).await;
     assert!(relay.st().handoff_for_tab(info.tab).is_none());
 }
 

@@ -17,7 +17,9 @@
 # Overrides: BROWSE_MAC_HOST (mac), BROWSE_PORT (19988, the relay port on both hosts), BROWSE_MAC_LAUNCHER (the Mac's
 # ~/.local/bin/browse), BROWSE_MAC_HOME (the Mac's data root, ~/.local/share/browse), BROWSE_MAC_SKILL (the Mac's
 # installed ~/.agents/skills/browse), BROWSE_MAC_LINUX_BINARY (the Mac's build for this host, by default
-# <its rust workspace>/target/<this host's musl target>/release/browse), BROWSE_APP (~/apps/browse here).
+# browse-<this host's musl target> beside the Mac's binary), BROWSE_MAC_CHECKOUT (the fork's checkout on the Mac, for this
+# skill, ~/Development/projects/browse), BROWSE_MAC_FALLBACK_HOST (a second host the tunnel tries), BROWSE_APP
+# (~/apps/browse here).
 set -uo pipefail
 
 mac="${BROWSE_MAC_HOST:-mac}"
@@ -49,6 +51,7 @@ mac_path() { if [[ -n $1 ]]; then shq "$1"; else printf '"$HOME/%s"' "$2"; fi; }
 mac_launcher="$(mac_path "${BROWSE_MAC_LAUNCHER:-}" .local/bin/browse)"
 mac_home="$(mac_path "${BROWSE_MAC_HOME:-}" .local/share/browse)"
 mac_skill="$(mac_path "${BROWSE_MAC_SKILL:-}" .agents/skills/browse)"
+mac_checkout="$(mac_path "${BROWSE_MAC_CHECKOUT:-}" Development/projects/browse)"
 # The same paths for messages.
 mac_launcher_name="${BROWSE_MAC_LAUNCHER:-~/.local/bin/browse}"
 mac_home_name="${BROWSE_MAC_HOME:-~/.local/share/browse}"
@@ -64,12 +67,12 @@ swap_in() {
   rm -rf "$2.old"
 }
 
-# The browse binary the Mac's launcher runs (its exec line, as `browse install --client omp` writes it), in the
-# checkout's Rust workspace: <checkout>/rust/target/release/browse.
+# The browse binary the Mac's launcher runs (its exec line, as `browse install --client omp` writes it):
+# ~/.local/opt/browse-omp-rust/<version>/browse, with the build for this host beside it.
 mac_binary() {
   local exe
   exe="$(on_mac "cat $mac_launcher" | sed -n "s/^exec '\([^']*\)' \"\$@\"$/\1/p")"
-  [[ $exe == /*/rust/target/*/browse ]] || die "cannot read the browse binary from the Mac's launcher ($mac_launcher_name); is the Rust browse installed there (\`browse install --client omp\`)?"
+  [[ $exe == /*/browse ]] || die "cannot read the browse binary from the Mac's launcher ($mac_launcher_name); is the Rust browse installed there (\`browse install --client omp\`)?"
   printf '%s' "$exe"
 }
 # This host's Rust target: a static musl build runs on any Linux.
@@ -139,9 +142,10 @@ authed_curl() {
 }
 
 # The tunnel's ssh options. ControlPath=none: a multiplexed client hands its forward to the shared master and exits, so
-# `down` could not close it. BatchMode: neither the service nor a background `up` can answer a prompt.
+# `down` could not close it. BatchMode: neither the service nor a background `up` can answer a prompt. ConnectTimeout
+# also bounds the banner exchange, so an attempt against a sleeping Mac gives up instead of hanging.
 ssh_opts=(-N -o BatchMode=yes -o ControlPath=none -o ExitOnForwardFailure=yes -o StreamLocalBindUnlink=yes
-  -o ServerAliveInterval=30 -o ServerAliveCountMax=3)
+  -o ConnectTimeout=20 -o ServerAliveInterval=10 -o ServerAliveCountMax=2)
 
 # Waits until tunnel_ok; ssh to the Mac has taken 12-45 s to authenticate when the Mac is busy, hence the long deadline.
 # <log command> prints the tunnel's log on failure. Under systemd a dead attempt is retried, so only the deadline fails.
@@ -166,9 +170,7 @@ case "${1:-status}" in
   sync)
     target="$(linux_target)" || exit 1
     exe="$(mac_binary)" || exit 1
-    workspace="${exe%/target/*}"
-    checkout="${workspace%/rust}"
-    build="${BROWSE_MAC_LINUX_BINARY:-$workspace/target/$target/release/browse}"
+    build="${BROWSE_MAC_LINUX_BINARY:-${exe%/*}/browse-$target}"
     live="$app/cli"
     # One sync at a time, through the whole run (release, token, launcher, skill, cleanup): they share these paths.
     mkdir -p "$app/releases" || die "cannot create $app/releases"
@@ -189,10 +191,10 @@ case "${1:-status}" in
     }
     trap discard EXIT
     on_mac "cat $(shq "$build")" > "$next/browse" && [[ -s $next/browse ]] && chmod 755 "$next/browse" \
-      || die "cannot copy $mac:$build. Build it on the Mac: cd $workspace && offbox run -f rust/target/$target/release/browse:$workspace/target/$target/release/browse -- mbx zigbuild --release --locked -p browse --target $target"
+      || die "cannot copy $mac:$build. Build it from the fork (rust/RELEASE.md) with --target $target and put it there"
     mkdir -p "$next/skills" \
-      && on_mac "COPYFILE_DISABLE=1 tar -C $(shq "$checkout/skills") -czf - browse-remote" | tar --warning=no-unknown-keyword -xzf - -C "$next/skills" \
-      || die "cannot copy the browse-remote skill from $mac:$checkout/skills"
+      && on_mac "COPYFILE_DISABLE=1 tar -C $mac_checkout/skills -czf - browse-remote" | tar --warning=no-unknown-keyword -xzf - -C "$next/skills" \
+      || die "cannot copy the browse-remote skill from $mac:${BROWSE_MAC_CHECKOUT:-~/Development/projects/browse}/skills"
     # Both sides must run one build: the copy here answers the Mac binary's --version.
     mine="$(OPENCODE_BROWSER_HOME="$home" OPENCODE_BROWSER_AUTOSTART=false OPENCODE_BROWSER_UPDATE_CHECK=0 "$next/browse" --version)" \
       || die "the new browse in $next does not run here"
@@ -329,21 +331,36 @@ EOF
     done
     listens "$port" "$listener" || die "socat did not bind 127.0.0.1:$port"
     # Both children are supervised: the listener exiting ends the run (systemd then restarts it); ssh exiting is
-    # retried after 5 s while the listener keeps the port.
+    # retried while the listener keeps the port. A tunnel that dies within a minute doubles the wait (5 s up to 5 min):
+    # a sleeping Mac keeps every half-open attempt, and a retry every few seconds once filled its sshd MaxStartups.
+    delay=5
     while :; do
       # A killed ssh can leave its socket behind; removing it means $sock exists only once this ssh has authenticated.
       rm -f "$sock"
-      ssh "${ssh_opts[@]}" -L "$sock:127.0.0.1:$port" "$mac" &
+      active_host="$mac"
+      if [[ -n ${BROWSE_MAC_FALLBACK_HOST:-} ]]; then
+        for cand in "$mac" "$BROWSE_MAC_FALLBACK_HOST"; do
+          if ssh -o BatchMode=yes -o ConnectTimeout=3 -o ControlPath=none "$cand" true >/dev/null 2>&1; then
+            active_host="$cand"
+            break
+          fi
+        done
+      fi
+      printf "%s\n" "$active_host" > "$state/active.host"
+      ssh "${ssh_opts[@]}" -L "$sock:127.0.0.1:$port" "$active_host" &
       ssh_pid=$!
       record ssh "$ssh_pid"
+      started=$SECONDS
       while kill -0 "$ssh_pid" 2>/dev/null; do
         kill -0 "$listener" 2>/dev/null || die "the listener exited"
         sleep 1
       done
       wait "$ssh_pid"
-      echo "ssh exited ($?); reconnecting in 5 s" >&2
+      status=$?
+      if (( SECONDS - started >= 60 )); then delay=5; else (( delay = delay * 2 > 300 ? 300 : delay * 2 )); fi
+      echo "ssh exited ($status); reconnecting in $delay s" >&2
       rm -f "$state/ssh.pid"
-      for _ in {1..5}; do kill -0 "$listener" 2>/dev/null || die "the listener exited"; sleep 1; done
+      for (( i = 0; i < delay; i++ )); do kill -0 "$listener" 2>/dev/null || die "the listener exited"; sleep 1; done
     done
     ;;
   service)

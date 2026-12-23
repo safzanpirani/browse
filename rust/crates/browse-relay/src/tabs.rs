@@ -219,7 +219,8 @@ impl Relay {
         let is_reattach = matches!(attach.kind, AttachKind::Reattach { .. });
         let is_reattached = matches!(attach.kind, AttachKind::Inventory { .. } | AttachKind::Reattach { .. });
         let fresh_popup = matches!(attach.kind, AttachKind::Fresh { fresh_popup: true, .. } | AttachKind::Reattach { fresh_popup: true, .. });
-        let limit = Some(if matches!(attach.kind, AttachKind::Inventory { .. }) { INVENTORY_TIMEOUT } else { ATTACH_TIMEOUT });
+        let attach_limit = if matches!(attach.kind, AttachKind::Inventory { .. }) { INVENTORY_TIMEOUT } else { ATTACH_TIMEOUT };
+        let limit = Some(attach_limit);
         let link = self.st().browser_tab(tab).map(|(link, _)| link).ok_or_else(|| anyhow!(crate::protocol::NOT_CONNECTED))?;
         if matches!(attach.kind, AttachKind::Reattach { .. }) {
             self.announce_reattach(tab);
@@ -229,7 +230,7 @@ impl Relay {
             if attach.evict {
                 params["evict"] = true.into();
             }
-            let attached = self.ext_tab_timeout(tab, "debugger.attach", params, limit.unwrap_or(ATTACH_TIMEOUT)).await?;
+            let attached = self.ext_tab_timeout(tab, "debugger.attach", params, attach_limit).await?;
             // Only frames the extension says it removed count as a dismissal; an older extension that doesn't say
             // (no `evicted`) counts as none, so an Escape still reaches the page.
             if attach.evict && attached.get("evicted").and_then(Value::as_u64).is_some_and(|n| n > 0) {

@@ -196,3 +196,20 @@ async fn a_chosen_id_resolves_its_browser_by_id_before_name() {
     assert_eq!((same["tab"].as_i64(), same["existed"].as_bool()), (Some(named), Some(true)), "its own id finds the tab");
     assert_eq!(second_seen.commands("tabs.create").len(), 0);
 }
+
+/// `POST /extension/reload?browser=<id>` reloads that profile's extension only; an unknown id reloads none.
+#[tokio::test]
+async fn an_extension_reload_can_name_one_browser() {
+    let (h, seen, _events) = connected("profile-reload", 240).await;
+    let id = h.handle.relay.st().links[0].id.clone();
+    let token = h.handle.token().to_string();
+    let reload = |path: String| {
+        let token = token.clone();
+        let port = h.handle.port();
+        async move { http(port, "POST", &path, Some(&token), None).await.1["reloaded"].clone() }
+    };
+    assert_eq!(reload("/extension/reload?browser=somebody-else".into()).await, 0);
+    assert!(seen.commands("runtime.reload").is_empty());
+    assert_eq!(reload(format!("/extension/reload?browser={id}")).await, 1);
+    eventually("the reload", || seen.commands("runtime.reload").len() == 1).await;
+}

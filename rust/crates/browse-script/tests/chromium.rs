@@ -309,7 +309,7 @@ await page.click("#b", {{ delay: 50 }});
 await page.locator("#b").dblclick({{ delay: 50.5 }});
 const box = await page.locator("#b").boundingBox();
 await page.mouse.click(box.x + 10, box.y + 10, {{ delay: 99999 }});
-return {{ clicks: await page.evaluate(() => window.clicks), held: await page.evaluate(() => window.held) }}
+return {{ clicks: await page.evaluate(() => window.clicks, null, false), held: await page.evaluate(() => window.held, null, false) }}
 "###
         ))
         .await;

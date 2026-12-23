@@ -55,21 +55,21 @@ a long-lived server would keep sending the token after the tunnel closed, so age
 
 ## Both sides run the same build
 
-`mac-relays.sh sync` reads the binary the Mac's `~/.local/bin/browse` runs (`<checkout>/rust/target/release/browse`),
-copies the Mac's Linux build for this host (`<checkout>/rust/target/aarch64-unknown-linux-musl/release/browse` on
-ampere; `BROWSE_MAC_LINUX_BINARY` overrides) and this skill into a new `~/apps/browse/releases/<stamp>`, checks that it
+`mac-relays.sh sync` reads the binary the Mac's `~/.local/bin/browse` runs
+(`~/.local/opt/browse-omp-rust/<version>/browse`), copies the Linux build for this host beside it
+(`browse-aarch64-unknown-linux-musl` for ampere; `BROWSE_MAC_LINUX_BINARY` overrides) and this skill (from the Mac's
+`~/Development/projects/browse`; `BROWSE_MAC_CHECKOUT` overrides) into a new `~/apps/browse/releases/<stamp>`, checks that it
 answers the same `--version` as the Mac's, then points the `~/apps/browse/cli` symlink at it. It also copies the relay
 token from the Mac's `~/.local/share/browse/relay-token`, rewrites the launcher and this skill, and installs the Mac's
 `~/.agents/skills/browse` here with a note on this host (a browse skill here that `sync` didn't write is left alone).
 One sync runs at a time (`~/apps/browse/.sync.lock`). Run it after every rebuild or install on the Mac.
 
-Build the Linux binary on the Mac first (offbox builds it on server-pc and copies it back; `-f` takes the remote path
-from the checkout root):
+Build it with the Mac's binary, on server-pc, and put both in the version's folder:
 
 ```bash
-cd ~/Development/projects/browse/rust && offbox run \
-  -f rust/target/aarch64-unknown-linux-musl/release/browse:$PWD/target/aarch64-unknown-linux-musl/release/browse \
-  -- mbx zigbuild --release --locked -p browse --target aarch64-unknown-linux-musl
+cd ~/Development/projects/browse/rust && offbox run --on spc -- 'mbx zigbuild --release --locked -p browse --target aarch64-unknown-linux-musl'
+scp server-pc:offbox/<checkout>/rust/target/aarch64-unknown-linux-musl/release/browse \
+  ~/.local/opt/browse-omp-rust/<version>/browse-aarch64-unknown-linux-musl
 ```
 
 When this script changed, the first `sync` runs the old copy. Bootstrap from the Mac's checkout instead, as on a new

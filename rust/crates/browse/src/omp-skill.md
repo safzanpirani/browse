@@ -62,6 +62,8 @@ Default timeout 60 s (`--timeoutMs <ms>`, 0 for none).
 `browse handoff --tab 12 --message "Sign in, then click Continue"` shows a card in the tab and waits (default 10 min)
 until the user clicks Continue. Use it for logins, 2FA, captchas and payments; never solve a captcha yourself.
 `browse demonstrate --tab 12 --message "Show me how to export"` records what the user does.
+A password manager's popup or a passkey prompt on an agent tab stays open: hand the tab off, or press Escape to dismiss
+it.
 
 ## Captures
 

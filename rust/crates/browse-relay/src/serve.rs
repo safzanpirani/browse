@@ -626,7 +626,10 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
             json_response(StatusCode::OK, &json!({ "dropped": !links.is_empty() || dropped_ffext }))
         }
         ("POST", "/extension/reload") => {
-            let links: Vec<_> = relay.st().links.iter().filter(|l| l.connected()).cloned().collect();
+            // `?browser=<id>` reloads one profile's extension, so an update can go through them one after another.
+            let query = request.uri().query().unwrap_or_default().to_owned();
+            let only = url::form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k == "browser").map(|(_, v)| v);
+            let links: Vec<_> = relay.st().links.iter().filter(|l| l.connected() && only.as_ref().is_none_or(|id| l.id == **id)).cloned().collect();
             for link in &links {
                 link.send_raw(&json!({ "id": 0, "method": "runtime.reload" }));
             }

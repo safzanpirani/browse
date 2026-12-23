@@ -566,6 +566,7 @@ mod tests {
     }
 
     /// A page whose emulated visual viewport differs from its laid-out layout viewport (a background tab).
+    #[allow(clippy::too_many_arguments)]
     fn emulated_layout(
         cdp: &FakeCdp,
         page_x: f64,
