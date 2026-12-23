@@ -505,6 +505,17 @@ async fn new_page_keeps_the_options_of_its_tab() {
     assert!(!failed && text.contains("Page(tab 8)"), "{text}");
     assert_eq!(calls, vec![task.clone()], "the new page keeps its tab's options, not its id");
 
+    let (text, failed, calls) = run(json!({ "code": "await context.newPage(); await browser.newPage({ browser: 'personal' }); await context.newPage({ windowOf: 11 })", "tab": 7, "browser": "work" })).await;
+    assert!(!failed, "{text}");
+    let mut selected = task.clone();
+    selected["browser"] = json!("work");
+    let mut explicit = task.clone();
+    explicit["browser"] = json!("personal");
+    let mut beside = task.clone();
+    beside.as_object_mut().unwrap().remove("browser");
+    beside["windowOf"] = json!(11);
+    assert_eq!(calls, vec![selected, explicit, beside]);
+
     let (text, failed, calls) = run(json!({ "code": "await browser.newPage({ group: 'other', keepOpen: false })", "tab": 7 })).await;
     assert!(!failed, "{text}");
     assert_eq!(calls, vec![json!({ "action": "new", "group": "other", "allowedOrigins": ["example.com"], "keepOpen": false, "browser": "chrome-mac" })], "options given replace the inherited ones");

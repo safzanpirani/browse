@@ -753,7 +753,7 @@ impl Host {
         });
         let host_for_rt = run_host.clone();
         let rt = engine::runtime_for(move || host_for_rt.to_host_value(), program_lines);
-        let options = engine::program_options(&job);
+        let options = engine::program_options(&job, self.browser.is_some());
         let program = rt.program(&compiled, &options);
 
         let rt_handle = tokio::runtime::Handle::current();

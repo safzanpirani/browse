@@ -126,10 +126,7 @@ impl TabDriver for FakeTab {
     async fn evaluate(&self, _realm: &Realm, expression: &str, _opts: CallOptions) -> Eval {
         self.gone()?;
         self.evaluations.lock().unwrap().push(expression.to_string());
-        if expression.contains("browse-handoff:install") {
-            return Ok(Ok(Evaluated::Json(json!(true))));
-        }
-        if expression.contains("browse-handoff:remove") {
+        if expression.contains("browse-handoff:install") || expression.contains("browse-handoff:remove") {
             return Ok(Ok(Evaluated::Json(json!(true))));
         }
         if expression.contains("browse-handoff:wait") {
@@ -210,8 +207,8 @@ pub(super) struct FakeBrowser {
     shutdowns: AtomicUsize,
     quits: AtomicUsize,
     hang_attach: AtomicBool,
+    hang_quit: AtomicBool,
     hang_shutdown: AtomicBool,
-    attach_attempts: AtomicUsize,
     hang_close: AtomicBool,
 }
 
@@ -230,8 +227,8 @@ impl FakeBrowser {
             shutdowns: AtomicUsize::new(0),
             quits: AtomicUsize::new(0),
             hang_attach: AtomicBool::new(false),
+            hang_quit: AtomicBool::new(false),
             hang_shutdown: AtomicBool::new(false),
-            attach_attempts: AtomicUsize::new(0),
             hang_close: AtomicBool::new(false),
         })
     }
@@ -350,7 +347,6 @@ impl BrowserDriver for FakeBrowser {
         Ok(())
     }
     async fn attach(&self, target: &TargetId) -> DriverResult<Arc<dyn TabDriver>> {
-        self.attach_attempts.fetch_add(1, Ordering::SeqCst);
         if self.hang_attach.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
@@ -365,6 +361,9 @@ impl BrowserDriver for FakeBrowser {
     }
     async fn quit(&self) -> DriverResult<()> {
         self.quits.fetch_add(1, Ordering::SeqCst);
+        if self.hang_quit.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         Ok(())
     }
 }

@@ -1,7 +1,13 @@
 /*browse-handoff:install*/(id, message, deadline) => {
   const g = globalThis;
+  // A delayed install must not clear its successor's card or consume its click.
+  const latest = g.__browseHandoffLatest;
+  if (latest && (+id < +latest.id || (id === latest.id && latest.ended))) return true;
+  g.__browseHandoffLatest = { id, ended: false };
   const all = g.__browseHandoffs || (g.__browseHandoffs = {});
   const results = g.__browseHandoffResults || (g.__browseHandoffResults = {});
+  for (const key of Object.keys(results)) if (key !== id) delete results[key];
+  for (const key of Object.keys(all)) if (key !== id) all[key].remove(null);
   if (results[id]) return true;
   const existing = all[id];
   if (existing && existing.host.isConnected) { existing.ensure(); return true; }

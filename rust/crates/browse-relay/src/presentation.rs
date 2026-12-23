@@ -3,6 +3,7 @@
 //! works in a tab; and handoffs, where the agent waits for the user to finish something in the tab.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::bail;
@@ -584,7 +585,7 @@ impl Relay {
     ) -> anyhow::Result<StartedHandoff> {
         enum HandoffUi {
             Extension(Value, Option<Arc<tokio::sync::Mutex<()>>>),
-            Direct(Arc<dyn browse_core::TabDriver>),
+            Direct(Arc<dyn browse_core::TabDriver>, String),
         }
         let message = message.trim();
         let message = if message.is_empty() { "Finish this step in the tab, then click Continue" } else { message };
@@ -617,7 +618,12 @@ impl Relay {
                 },
             );
             let ui = match direct {
-                Some(raw) => HandoffUi::Direct(raw),
+                Some(raw) => {
+                    // Order cards under the registration lock, not by when their commands reach the page.
+                    static NEXT_CARD: AtomicU64 = AtomicU64::new(0);
+                    NEXT_CARD.fetch_max(browse_core::time::now_ms(), Ordering::Relaxed);
+                    HandoffUi::Direct(raw, NEXT_CARD.fetch_add(1, Ordering::Relaxed).to_string())
+                }
                 None => {
                     let (status, badge, _) = desired(&st, tab).expect("the tab is attached");
                     let epoch = st.next_epoch();
@@ -653,9 +659,9 @@ impl Relay {
                 }
                 None
             }
-            HandoffUi::Direct(raw) => {
+            HandoffUi::Direct(raw, card_id) => {
                 rlog!("handoff.started", tabId = tab, direct = true);
-                Some(raw)
+                Some((raw, card_id))
             }
         };
         start_guard.disarm();
@@ -669,12 +675,12 @@ impl Relay {
                     Ok(Err(_)) => "cancelled",
                     Err(_) => "timeout",
                 }),
-                Some(raw) => {
-                    let _card = CardGuard { driver: raw.clone(), id: task_id.clone() };
+                Some((raw, card_id)) => {
+                    let card = CardGuard { driver: raw.clone(), id: card_id };
                     let deadline = browse_core::time::now_ms() + timeout.as_millis() as u64;
                     tokio::select! {
                         outcome = outcome_rx => Ok(outcome.unwrap_or("cancelled")),
-                        clicked = crate::handoff_card::run(raw.clone(), &task_id, &message, deadline) => clicked,
+                        clicked = crate::handoff_card::run(raw, &card.id, &message, deadline) => clicked,
                         _ = tokio::time::sleep(timeout) => Ok("timeout"),
                     }
                 }

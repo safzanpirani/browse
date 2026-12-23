@@ -130,10 +130,11 @@ pub fn compile(code: &str) -> Result<(Compiled, (u32, u32)), Diagnostic> {
     Ok((compiled, (stmt_offset + 1, stmt_offset + user_lines)))
 }
 
-pub fn program_options(job: &Job) -> ProgramOptions {
+pub fn program_options(job: &Job, has_browser: bool) -> ProgramOptions {
     let config = json!({
         "tools": job.tools,
         "tab": job.tab,
+        "hasBrowser": has_browser,
         "timeoutMs": job.timeout_ms,
         "globals": GLOBALS,
     });

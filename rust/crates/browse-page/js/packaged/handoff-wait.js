@@ -1,4 +1,6 @@
 /*browse-handoff:wait*/(id, ms) => {
+  const latest = globalThis.__browseHandoffLatest;
+  if (latest && (latest.id !== id || latest.ended)) return 'cancel';
   const results = globalThis.__browseHandoffResults || {};
   if (results[id]) return results[id];
   const s = (globalThis.__browseHandoffs || {})[id];

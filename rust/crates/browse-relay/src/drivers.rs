@@ -611,7 +611,7 @@ impl Relay {
     }
 
     fn adopt_direct_popup(self: &Arc<Self>, entry: &Arc<DriverEntry>, target: TargetId, opener: TargetId) {
-        let (opener_tab, options) = {
+        let (opener_tab, options, owner) = {
             let st = self.st();
             if st.tabs.values().any(|t| is_entry(t, entry) && t.target_id == target.as_str()) {
                 return;
@@ -633,13 +633,20 @@ impl Relay {
                 });
                 return;
             }
-            (opener.id, opener.options.clone())
+            (opener.id, opener.options.clone(), opener.owner)
         };
         let relay = self.clone();
         let entry = entry.clone();
         tokio::spawn(async move {
-            let raw = match answered(entry.driver.attach(&target)).await {
+            let attached = tokio::time::timeout(DRIVER_CALL_TIMEOUT, entry.driver.attach(&target)).await;
+            let raw = match attached.unwrap_or(Err(DriverError::Timeout(DRIVER_CALL_TIMEOUT))) {
                 Ok(raw) => raw,
+                Err(error @ DriverError::Timeout(_)) if owner == Owner::Relay => {
+                    // A popup of an agent tab must not escape its allowlist when attach hangs. BiDi release is a no-op.
+                    rlog!("tab.opened.error", openerTabId = opener_tab, error = error.to_string());
+                    let _ = tokio::time::timeout(Duration::from_secs(5), entry.driver.close(&target)).await;
+                    return;
+                }
                 Err(error) => {
                     rlog!("tab.opened.error", openerTabId = opener_tab, error = error.to_string());
                     let _ = entry.driver.release(&target).await;
@@ -732,7 +739,8 @@ impl Relay {
         let tabs: HashSet<i64> = self.st().tabs.values().filter(|t| is_entry(t, entry)).map(|t| t.id).collect();
         self.stop_calls_where(&format!("{} was disconnected from browse while this ran, so it was stopped.", entry.name), |call| call.tabs.iter().any(|tab| tabs.contains(tab)));
         if quit {
-            if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(5), entry.driver.quit()).await {
+            let limit = Duration::from_secs(5);
+            if let Err(error) = tokio::time::timeout(limit, entry.driver.quit()).await.unwrap_or(Err(DriverError::Timeout(limit))) {
                 rlog!("driver.quit_failed", browser = entry.id.clone(), error = error.to_string());
                 let _ = tokio::time::timeout(Duration::from_secs(3), entry.driver.shutdown()).await;
             }

@@ -924,6 +924,8 @@ return { __browsePrelude: function (host, configJson, stateJson) {
       // Without its tab's options a new page could escape them: open one only with options given (even {}).
       if (inherited === null && !explicit) throw makeError("context.newPage(): page's tab is gone, so its options are unknown. Pass the options to use ({} for none): context.newPage({ allowedOrigins, group })")
       const settings = { ...(inherited || {}), ...given }
+      // An inherited browser must not mask execute's profile or conflict with the requested window.
+      if (given.browser === undefined && (config.hasBrowser || String(given.windowOf ?? "").trim())) delete settings.browser
       if (settings.readOnly) {
         const page = new Page(undefined)
         page._openWith = settings

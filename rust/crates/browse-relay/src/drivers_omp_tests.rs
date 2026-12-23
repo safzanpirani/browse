@@ -25,6 +25,31 @@ async fn a_direct_attach_that_hangs_times_out_and_the_relay_keeps_working() {
     assert!(relay.st().tabs.contains_key(&opened.tab));
 }
 
+#[tokio::test]
+async fn a_popup_is_closed_when_its_attach_hangs() {
+    let h = harness().await;
+    let relay = h.handle.relay.clone();
+    let fake = FakeBrowser::new();
+    register(&relay, &fake).await;
+    let info = h.handle.browser().open_tab(Some("https://example.com/"), &allowed(&["example.com"])).await.unwrap();
+    fake.hang_attach.store(true, Ordering::SeqCst);
+    let popup = fake.popup(&fake.opened()[0]);
+    eventually("the unattached popup to close", || fake.closed().contains(&popup)).await;
+    assert!(relay.st().tabs.contains_key(&info.tab));
+}
+
+#[tokio::test]
+async fn a_hung_quit_still_ends_the_session() {
+    let h = harness().await;
+    let relay = h.handle.relay.clone();
+    let fake = FakeBrowser::new();
+    let entry = register(&relay, &fake).await;
+    fake.hang_quit.store(true, Ordering::SeqCst);
+    relay.disconnect_driver(&entry, true).await;
+    assert_eq!(fake.shutdowns.load(Ordering::SeqCst), 1);
+    assert!(relay.st().drivers.is_empty());
+}
+
 /// A chosen id in a directly driven browser is reused when `browser` names that browser, as opening it did, and
 /// refused when it names the extension's browser; the extension's own chosen tab is refused for the direct one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

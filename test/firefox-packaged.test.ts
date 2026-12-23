@@ -30,6 +30,23 @@ describe("Firefox content script packaged relay scripts", () => {
     expect(Object.keys(g.__browseFfextPackaged as object).sort()).toEqual([...FIREFOX_PACKAGED_SCRIPTS])
   })
 
+  test("late installs and removals cannot replace a newer handoff or lose its click", async () => {
+    let removed = false
+    const cards = { "1": { remove() { removed = true; delete cards["1"] } } } as Record<string, { remove(): void }>
+    await loadPackaged({ __browseHandoffs: cards, __browseHandoffResults: { "2": "continue" } })
+    const dispatcher = createContentDispatcher()
+    const call = (name: string, ...args: unknown[]) => dispatcher.dispatch("packaged", { name, args, awaitPromise: true })
+    await call("handoff-install", "2", "Second", Date.now() + 1000)
+    expect(removed).toBe(true)
+    await call("handoff-remove", "1")
+    await call("handoff-install", "1", "First", Date.now() + 1000)
+    expect(await call("handoff-wait", "1", 10)).toEqual({ kind: "json", value: "cancel" })
+    expect(await call("handoff-wait", "2", 10)).toEqual({ kind: "json", value: "continue" })
+    await call("handoff-remove", "2")
+    await call("handoff-install", "2", "Second", Date.now() + 1000)
+    expect(await call("handoff-wait", "2", 10)).toEqual({ kind: "json", value: "cancel" })
+  })
+
   test("runs scripts by name with JSON args and refuses anything else", async () => {
     await loadPackaged({ location: { href: "https://example.com/" }, document: { title: "Renamed Title" } })
     const dispatcher = createContentDispatcher()

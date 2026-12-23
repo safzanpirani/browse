@@ -86,5 +86,12 @@ pub async fn run(driver: Arc<dyn TabDriver>, id: &str, message: &str, deadline: 
 /// Takes the card down, best effort.
 pub async fn remove(driver: Arc<dyn TabDriver>, id: &str) {
     let Ok(frame) = main_frame(&driver).await else { return };
-    let _ = evaluate(&driver, &frame, packaged::HANDOFF_REMOVE.call(&[json!(id)]), false).await;
+    let expression = packaged::HANDOFF_REMOVE.call(&[json!(id)]);
+    if evaluate(&driver, &frame, expression.clone(), false).await.is_err() {
+        // A navigation can replace the execution context between finding the frame and removing the card.
+        tokio::task::yield_now().await;
+        if let Ok(frame) = main_frame(&driver).await {
+            let _ = evaluate(&driver, &frame, expression, false).await;
+        }
+    }
 }
