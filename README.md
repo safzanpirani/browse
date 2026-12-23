@@ -21,8 +21,9 @@ Developer Edition and Firefox Nightly (beta, via the WebExtension or directly ov
 ## This fork (omp)
 
 `safzanpirani/browse` branch `omp-rust` is upstream's Rust browse plus what Safzan's omp agents use. It versions itself
-`<upstream>-omp.<n>` (now `0.1.5-omp.3`; the extension says `0.1.5.3`), never updates itself from the release service
-(that would install upstream's build), and has an orange-bordered icon so it can't be mistaken for the store build.
+`<upstream>-omp.<n>` (now `0.5.1-omp.3`; the extension's own number changes only when it is rebuilt), never updates
+itself from the release service (that would install upstream's build), and has an orange-bordered icon so it can't be
+mistaken for the store build.
 
 - `--profile <browser>` on any command, or `OPENCODE_BROWSER_PROFILE`: the tabs the command opens (`navigate`, `tabs
   new`, `execute`) and the `settings` it reads go to that paired browser. `browse --profile work mcp` does the same
@@ -35,8 +36,17 @@ Developer Edition and Firefox Nightly (beta, via the WebExtension or directly ov
 - `browse stop` stops the relay; `browse restart` restarts it. `POST /extension/reload?browser=<id>` with the relay
   token reloads one profile's unpacked extension from its folder.
 - `browse install --client omp [--mcp] [--bin-dir <dir>] [--skills-dir <dir>]` writes a `browse` launcher for this
-  build and the omp browse skill (`rust/crates/browse/src/omp-skill.md` with the paired browsers' table);
-  `browse uninstall --client omp` removes them.
+  build and the omp browse skill (`rust/crates/browse/src/omp-skill.md` with the paired browsers' table), over a skill
+  you edited by hand; `browse uninstall --client omp` removes them.
+- `navigate` and every single action return `page`: the outline with refs, or what changed since the last one (at most
+  300 ms more, 1 s for a new document; else it says the page is still changing). An error about a target ends with the
+  page. Calls inside `execute`, and lent, handed-off and read-only tabs, get none; frames and field values are left out.
+- A snapshot ref means one element in one row. Once its row's text, place or links changed (for Delete, Send, Pay and
+  unknown names: anything around it), or the element was replaced, it is refused, and the page checks again as the press
+  arrives (`browse-page/js/helpers.js`, `tests/refs.rs`). Selectors are not checked this way. Ref numbers are never reused
+  and start at a random number per tab.
+- Snapshots quote the first plain text outside headings, paragraphs and controls, and the text of a frame that has
+  nothing else.
 - Network captures treat `x-goog-authuser` and `authuser` as data, and short known numbers (`1`, `true`) stay data
   unless a field, header or cookie named them a credential (`token`, `X-OTP`, `otp=`), a password or a one-time code.
 - `execute` has `context.cookies(urls?)` (and `page.context().cookies()` for that page's tab): the tab's own
