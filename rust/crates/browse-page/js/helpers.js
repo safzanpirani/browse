@@ -196,7 +196,21 @@
 
     // Compact snapshot capture (today's snapshot()).
     capture(settings) {
-      return withEpoch(domEpoch(), capture(settings))
+      const result = withEpoch(domEpoch(), capture(settings))
+      if (settings.unasked && this.refIds) {
+        // A positional selector can still match after two rows swap. Only advertise a saved
+        // ref at that position if it still names this very node and its original row.
+        result.currentRefs = Object.create(null)
+        for (const { selector } of result.entries) {
+          if (!selector || (selector.includes(" >> ") && !this.inj)) continue
+          const element = this.first(selector)
+          const id = this.refIds.get(element)
+          if (id && this.refElements.get(id)?.deref() === element && !this.refMoved(id, element)) {
+            result.currentRefs[selector] = id
+          }
+        }
+      }
+      return result
     },
     captureWithin(element, settings) {
       return withEpoch(domEpoch(), capture(element, settings))
@@ -310,16 +324,12 @@
     // ref keeps meaning that element even when a lookalike is inserted before it. With merge (a find snapshot, which
     // shows part of the page), the refs it didn't show keep the elements they meant, never looked up again.
     rememberRefs(refs, merge) {
-      const kept = new Map()
-      const keptRows = new Map()
-      for (const [id, ref] of merge ? this.refElements ?? [] : []) {
-        // Keep disconnected WeakRefs too so refResolve still sees the original element was replaced.
-        if (!ref.deref()) continue
-        kept.set(id, ref)
-        if (this.refRows?.has(id)) keptRows.set(id, this.refRows.get(id))
+      // Keep the WeakRef even after GC: an old ID must not fall back to the one remaining twin.
+      if (!merge || !this.refElements) {
+        this.refElements = new Map()
+        this.refIds = new WeakMap()
+        this.refRows = new Map()
       }
-      this.refElements = kept
-      this.refRows = keptRows
       // This snapshot's refs that share a role and name with another of its refs, by role and name.
       const lookalikes = new Map()
       for (const ref of refs) {
@@ -329,6 +339,7 @@
           const { matches } = this.refMatches(ref.role, ref.name, ref.selector)
           if (matches.length !== 1) continue
           this.refElements.set(ref.id, new WeakRef(matches[0]))
+          this.refIds.set(matches[0], ref.id)
           if (ref.role == null) continue
           const key = `${ref.role}\n${ref.name ?? ""}`
           if (!lookalikes.has(key)) lookalikes.set(key, [])
@@ -357,9 +368,7 @@
       const text = rowText(row)
       return text !== entry.text && entry.texts.has(text)
     },
-    // The element, "hidden" (a match exists but is hidden), "none", or "multiple:<count>:<preview>\n<preview>" when
-    // browse can't tell which element the ref meant. The remembered element wins while it is in the page; only when
-    // it is gone does the ref fall back to its role, name and selector.
+    // A remembered node that was replaced is stale even if its selector now has one match.
     refResolve(id, role, name, selector) {
       const naming = createNaming()
       const remembered = this.refElements?.get(id)?.deref()
@@ -378,13 +387,13 @@
       }).join("\n")
       if (matches.length > 1) return `multiple:${matches.length}:${preview(matches)}`
       if (matches.length === 1) {
-        // The original element was replaced: accept the new one only when nothing else reads the same.
-        if (remembered && role != null) {
+        // Still report ambiguity when several replacements are possible.
+        if (this.refElements?.has(id) && role != null) {
           const local = matches[0].localName
           const lookalikes = Array.from(document.querySelectorAll(local)).filter((element) => naming.roleFor(element) === role && !hiddenFromAria(element) && (name == null || naming.identityNameFor(element, role) === name))
           if (lookalikes.length > 1) return `multiple:${lookalikes.length}:${preview(lookalikes)}`
         }
-        return matches[0]
+        return this.refElements?.has(id) ? "none" : matches[0]
       }
       if (role != null && sameRole.some(hiddenFromAria)) return "hidden"
       return "none"

@@ -973,7 +973,7 @@ const captureSnapshotInBrowser = (
   // match for some text isn't read as the page not having it. A truncated or controls-only snapshot already says
   // it isn't the whole page.
   const textNote = (() => {
-    if (settings.discardNotes || settings.interactive || truncated || selected.length < entries.length || coveringElements.has(root)) return undefined
+    if ((settings.discardNotes && selected.length > 0) || settings.interactive || truncated || selected.length < entries.length || coveringElements.has(root)) return undefined
     const skippedTags = new Set(["script", "style", "noscript", "template", "input", "textarea", "select", "svg"])
     const isInline = (element: Element): boolean => {
       const display = styleOf(element).display
@@ -1020,6 +1020,7 @@ const captureSnapshotInBrowser = (
         return NodeFilter.FILTER_ACCEPT
       },
     }
+    if (excluded(root)) return undefined
     for (let index = 0; index < scopes.length; index++) {
       const walker = document.createTreeWalker(scopes[index]!, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, filter)
       for (let node = walker.nextNode(); node; node = walker.nextNode()) {
@@ -1034,19 +1035,26 @@ const captureSnapshotInBrowser = (
       }
     }
     const texts: string[] = []
+    let count = 0
     for (const [block, parts] of blocks) {
       const text = normalize(parts.join(" "))
       if (!text || shownNames.has(text)) continue
       // Visually hidden text (a 1px clipped screen reader label) isn't on screen.
       const rect = block.getBoundingClientRect()
       if (rect.width < 2 || rect.height < 2) continue
-      texts.push(text)
+      count++
+      if (texts.length < 6) texts.push(text)
     }
     if (texts.length === 0) return undefined
     // The first ones are quoted: a result message is often such a block ("It's gone!").
-    const shown = texts.slice(0, 6).map((text) => JSON.stringify(text.length > 120 ? `${text.slice(0, 119)}…` : text))
-    const cut = texts.length > 6 || texts.some((text) => text.length > 120)
-    return `${texts.length} visible text ${texts.length === 1 ? "block" : "blocks"} outside headings, paragraphs and controls: ${shown.join(" · ")}${texts.length > 6 ? " · …" : ""}${cut ? " (read the rest with eval and innerText, or a screenshot)" : ""}`
+    if (settings.discardNotes) {
+      const text = texts.join(" ")
+      const start = Array.from(text.slice(0, 400)).slice(0, 200).join("")
+      return `text ${JSON.stringify(start)}${start.length < text.length || count > texts.length ? " (cut)" : ""}`
+    }
+    const shown = texts.map((text) => JSON.stringify(text.length > 120 ? `${text.slice(0, 119)}…` : text))
+    const cut = count > 6 || texts.some((text) => text.length > 120)
+    return `${count} visible text ${count === 1 ? "block" : "blocks"} outside headings, paragraphs and controls: ${shown.join(" · ")}${count > 6 ? " · …" : ""}${cut ? " (read the rest with eval and innerText, or a screenshot)" : ""}`
   })()
   const notes = [...(rootNote ? [rootNote] : []), ...(scopeNote ? [scopeNote] : []), ...(textNote ? [textNote] : [])]
   return {

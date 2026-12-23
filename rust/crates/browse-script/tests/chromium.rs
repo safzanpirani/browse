@@ -371,4 +371,7 @@ async fn a_missed_target_returns_the_page_with_the_error() {
     assert!(text.contains("No element matches") && text.contains("The page now") && text.contains("button \"Pay now\""), "{text}");
     let text = h.err("execute", json!({ "code": "return missing.value", "tab": 1 })).await;
     assert!(!text.contains("The page now"), "{text}");
+    let other = h.server.page("/other", "<!doctype html><main>Other</main>");
+    let text = h.err("execute", json!({ "tab": 1, "code": format!("const other = await context.newPage(); await other.goto({other:?}); await other.locator('#absent').click({{ timeout: 300 }})") })).await;
+    assert!(text.contains("No element matches") && !text.contains("Pay now"), "{text}");
 }

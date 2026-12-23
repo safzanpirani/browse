@@ -412,7 +412,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
       details.push(`${element.options.length} options`);
     }
     if (element instanceof HTMLButtonElement || element instanceof HTMLInputElement || element instanceof HTMLSelectElement || element instanceof HTMLTextAreaElement) {
-      if (element.disabled)
+      if (element.matches(":disabled"))
         details.push("disabled");
     }
     if (element.getAttribute("aria-disabled") === "true" && !details.includes("disabled"))
@@ -1012,7 +1012,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
     const displayName = isFrame ? frameName(element) : isStructural ? structuralName(element, role) : accessibleName(element);
     if (isInteractive && isDuplicateCardLink(element, displayName))
       continue;
-    const identityName = isInteractive ? identityNameFor(element, role) : displayName, isDisabled = element.disabled === !0 || element.getAttribute("aria-disabled") === "true";
+    const identityName = isInteractive ? identityNameFor(element, role) : displayName, isDisabled = element.matches(":disabled") || element.getAttribute("aria-disabled") === "true";
     if (isInteractive && isDisabled && !displayName && !element.getAttribute("name") && !isNativeTextControl(element))
       continue;
     const fallbackName = role === "group" ? "Group" : role === "dialog" || role === "alertdialog" ? "Dialog" : role === "listbox" ? "Listbox" : role === "menu" ? "Menu" : role === "table" ? "Table" : role === "list" ? "List" : role === "tablist" ? "Tab list" : isInteractive ? element.getAttribute("name") || element.getAttribute("data-testid") || element.getAttribute("data-test-id") || element.getAttribute("data-test") || role : "", name = truncate(displayName || fallbackName, isParagraph || isSafetyText || isStructural ? 180 : 120);
@@ -1069,7 +1069,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
     ...rest,
     ...interactiveElement ? { selector: cssPath(interactiveElement) } : frameElement ? { selector: frameSelector(frameElement), iframe: !0 } : {}
   }), selected = settings.findAll ? entries.map(finish) : entries.map((entry, index) => ({ entry, index })).sort((left, right) => left.entry.priority - right.entry.priority || left.index - right.index).slice(0, settings.maxItems).sort((left, right) => left.index - right.index).map(({ entry }) => finish(entry)), needsSettle = Boolean(!settings.rootSelector && typeof MutationObserver < "u" && document.body && (Boolean(document.querySelector?.("[aria-busy='true'], .skeleton:not(.no-skeleton)")) || !selected.some((entry) => Boolean(entry.selector)) && typeof performance < "u" && performance.now() < 2500)), textNote = (() => {
-    if (settings.discardNotes || settings.interactive || truncated || selected.length < entries.length || coveringElements.has(root))
+    if (settings.discardNotes && selected.length > 0 || settings.interactive || truncated || selected.length < entries.length || coveringElements.has(root))
       return;
     const skippedTags = new Set(["script", "style", "noscript", "template", "input", "textarea", "select", "svg"]), isInline = (element) => {
       const display = styleOf(element).display;
@@ -1101,6 +1101,8 @@ return ((rootOrSettings, locatorSettings, naming) => {
         return NodeFilter.FILTER_ACCEPT;
       }
     };
+    if (excluded(root))
+      return;
     for (let index = 0;index < scopes.length; index++) {
       const walker = document.createTreeWalker(scopes[index], NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, filter);
       for (let node = walker.nextNode();node; node = walker.nextNode()) {
@@ -1118,6 +1120,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
       }
     }
     const texts = [];
+    let count = 0;
     for (const [block, parts] of blocks) {
       const text = normalize(parts.join(" "));
       if (!text || shownNames.has(text))
@@ -1125,12 +1128,18 @@ return ((rootOrSettings, locatorSettings, naming) => {
       const rect = block.getBoundingClientRect();
       if (rect.width < 2 || rect.height < 2)
         continue;
-      texts.push(text);
+      count++;
+      if (texts.length < 6)
+        texts.push(text);
     }
     if (texts.length === 0)
       return;
-    const shown = texts.slice(0, 6).map((text) => JSON.stringify(text.length > 120 ? `${text.slice(0, 119)}\u2026` : text)), cut = texts.length > 6 || texts.some((text) => text.length > 120);
-    return `${texts.length} visible text ${texts.length === 1 ? "block" : "blocks"} outside headings, paragraphs and controls: ${shown.join(" \u00b7 ")}${texts.length > 6 ? " \u00b7 \u2026" : ""}${cut ? " (read the rest with eval and innerText, or a screenshot)" : ""}`;
+    if (settings.discardNotes) {
+      const text = texts.join(" "), start = Array.from(text.slice(0, 400)).slice(0, 200).join("");
+      return `text ${JSON.stringify(start)}${start.length < text.length || count > texts.length ? " (cut)" : ""}`;
+    }
+    const shown = texts.map((text) => JSON.stringify(text.length > 120 ? `${text.slice(0, 119)}\u2026` : text)), cut = count > 6 || texts.some((text) => text.length > 120);
+    return `${count} visible text ${count === 1 ? "block" : "blocks"} outside headings, paragraphs and controls: ${shown.join(" \xB7 ")}${count > 6 ? " \xB7 \u2026" : ""}${cut ? " (read the rest with eval and innerText, or a screenshot)" : ""}`;
   })(), notes = [...rootNote ? [rootNote] : [], ...scopeNote ? [scopeNote] : [], ...textNote ? [textNote] : []];
   return {
     entries: selected,

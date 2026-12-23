@@ -519,7 +519,9 @@ async fn iframes_same_and_cross_origin() {
 <iframe title="Cross" src="{cross}" style="width:300px;height:100px;margin-top:50px"></iframe>"#
         ),
     );
-    h.json("navigate", json!({ "url": url, "waitUntil": "settle" })).await;
+    let opened = h.json("navigate", json!({ "url": url, "waitUntil": "settle" })).await;
+    let outline = opened["page"].as_str().expect("main page outline");
+    assert!(outline.contains("Outer") && !outline.contains("Inner button"), "{outline}");
     let snapshot = h.ok("snapshot", json!({})).await;
     assert!(snapshot.contains("iframe \"Same\""), "{snapshot}");
     let same = ref_of(&snapshot, "button \"Same button\"");
@@ -1282,7 +1284,10 @@ async fn read_only_tabs_refuse_input_tools() {
         }
     };
     let url = h.server.page("/readonly-form", READONLY_FORM);
-    h.json("navigate", json!({ "url": url })).await;
+    let opened = h.json("navigate", json!({ "url": url })).await;
+    assert!(opened.get("page").is_none(), "{opened}");
+    let missing = h.err("wait_for", json!({ "selector": "#missing", "timeout": 300 })).await;
+    assert!(!missing.contains("The page now"), "{missing}");
 
     let refused = h.err("select", json!({ "selector": "#plan", "values": ["Pro plan"] })).await;
     assert!(refused.contains("browse blocked select") && refused.contains("read-only"), "{refused}");

@@ -15,6 +15,29 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 /// More than this is cut at a line end: enough for a form or a results list, not for a whole article.
 const MAX_CHARS: usize = 3_000;
 
+tokio::task_local! {
+    pub(crate) static CALL_DEADLINE: tokio::time::Instant;
+}
+
+// A lent tab, handoff or restricted tab needs an explicit request to read its content.
+pub(crate) async fn permitted(ctx: &ToolContext, tab: TabId) -> bool {
+    ctx.browser.tabs().await.is_ok_and(|tabs| tabs.iter().any(|t| t.tab == tab && may_show(t)))
+}
+
+fn may_show(tab: &browse_core::TabInfo) -> bool {
+    !tab.lent && tab.handoff.is_none() && !tab.options.read_only && tab.options.allowed_origins.is_none()
+}
+
+// Leave room to return the completed action before its outer timeout fires.
+async fn optional(work: impl Future<Output = Option<String>>) -> Option<String> {
+    let budget = CALL_DEADLINE.try_with(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now())
+        .saturating_sub(Duration::from_millis(100)).min(TIMEOUT)).unwrap_or(TIMEOUT);
+    if budget.is_zero() {
+        return None;
+    }
+    tokio::time::timeout(budget, work).await.ok().flatten()
+}
+
 /// Adds `page` to an action's result: what changed on the page since the agent last saw it, or its outline when there is
 /// nothing to compare with (a new document). Not in a script (it asks for what it needs), while a dialog pauses the
 /// page, or when nothing changed.
@@ -22,9 +45,12 @@ pub(crate) async fn add_page(c: &Ctx, result: &mut Map<String, Value>) {
     if browse_core::is_in_script() || c.page.dialog().is_some() || c.page.pending_navigation().is_some() {
         return;
     }
-    let options = options(true, Unasked::Usual);
-    if let Ok(Ok(text)) = tokio::time::timeout(TIMEOUT, snapshot::snapshot(&c.page, &c.tab_state, &options)).await
-        && !unchanged(&text)
+    if let Some(text) = optional(async {
+        if !permitted(&c.ctx, c.page.tab()).await {
+            return None;
+        }
+        snapshot::snapshot(&c.page, &c.tab_state, &options(true, Unasked::Usual)).await.ok()
+    }).await && !unchanged(&text)
     {
         result.insert("page".into(), json!(cut(&text)));
     }
@@ -50,11 +76,12 @@ pub async fn after_error(ctx: &ToolContext, tab: Option<TabId>, error: &str) -> 
         return None;
     }
     let text = tokio::time::timeout(TIMEOUT + Duration::from_secs(1), async {
+        if !permitted(ctx, tab).await {
+            return None;
+        }
         let c = open_tab(ctx, tab).await.ok()?;
         let options = options(false, if error.contains("is stale") || error.contains("Unknown snapshot ref") { Unasked::NewRefsForLookalikes } else { Unasked::Usual });
-        let text = snapshot::snapshot(&c.page, &c.tab_state, &options).await;
-        c.page.release().await;
-        text.ok()
+        snapshot::snapshot(&c.page, &c.tab_state, &options).await.ok()
     })
     .await
     .ok()
@@ -62,8 +89,9 @@ pub async fn after_error(ctx: &ToolContext, tab: Option<TabId>, error: &str) -> 
     (!text.trim().is_empty()).then(|| format!("\n\nThe page now (use these refs or names; no snapshot call needed):\n{}", cut(&text)))
 }
 
-fn options(delta: bool, unasked: Unasked) -> snapshot::Options {
-    let args = json!({ "delta": delta, "timeout": TIMEOUT.as_millis() as u64 });
+pub(crate) fn options(delta: bool, unasked: Unasked) -> snapshot::Options {
+    // A frame can be a different signed-in site. Reading it requires an explicit snapshot.
+    let args = json!({ "delta": delta, "frames": false, "timeout": TIMEOUT.as_millis() as u64 });
     snapshot::Options { unasked: Some(unasked), ..snapshot::Options::from_args(&args) }
 }
 
@@ -80,6 +108,25 @@ fn cut(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_optional_read_cannot_spend_the_last_of_the_action_budget() {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        let result = CALL_DEADLINE.scope(deadline, optional(async { panic!("started a read without enough time") })).await;
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn private_tabs_require_an_explicit_read() {
+        let mut tab = browse_core::TabInfo::simple(1);
+        assert!(may_show(&tab));
+        tab.lent = true;
+        assert!(!may_show(&tab));
+        tab.lent = false;
+        tab.options.allowed_origins = Some(vec!["example.org".into()]);
+        tab.url = "https://other.test/".into();
+        assert!(!may_show(&tab));
+    }
 
     #[test]
     fn a_long_outline_is_cut_at_a_line_end_and_says_how_much_is_left() {

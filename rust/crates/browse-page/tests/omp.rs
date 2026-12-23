@@ -179,10 +179,30 @@ async fn calls_return_the_page_or_what_changed_in_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_frame_of_plain_text_shows_its_text() {
     let h = harness!(false);
-    h.server.page("/middle", "<!doctype html><body><div>MIDDLE</div></body>");
+    h.server.page("/middle", "<!doctype html><body><div>MIDDLE</div><div aria-hidden='true'>PRIVATE</div></body>");
     let url = h.server.page("/frames", r#"<!doctype html><title>Frames</title><h1>Outer</h1><iframe name="mid" src="/middle"></iframe>"#);
     h.ok("navigate", json!({ "url": url })).await;
     h.ok("eval", json!({ "expression": "new Promise((done) => { const f = document.querySelector('iframe'); f.contentDocument?.body?.textContent.includes('MIDDLE') ? done(1) : f.addEventListener('load', () => done(1)) })" })).await;
     let outline = h.ok("snapshot", json!({})).await;
-    assert!(outline.contains("text \"MIDDLE\""), "{outline}");
+    assert!(outline.contains("text \"MIDDLE\"") && !outline.contains("PRIVATE"), "{outline}");
+    let controls = h.ok("snapshot", json!({ "interactive": true })).await;
+    assert!(!controls.contains("MIDDLE"), "{controls}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn automatic_outlines_leave_out_form_values() {
+    let h = harness!(false);
+    let url = h.server.page("/private", r#"<!doctype html><h1>Account</h1>
+<label>Code<input readonly value="private-code"></label>
+<input type="hidden" value="private-hidden"><input type="password" readonly value="private-password">
+<input readonly autocomplete="one-time-code" value="private-otp"><button>Save</button>"#);
+    let opened = h.json("navigate", json!({ "url": url })).await;
+    let outline = opened["page"].as_str().expect("page");
+    assert!(outline.contains("Account") && !outline.contains("private-"), "{outline}");
+    let explicit = h.ok("snapshot", json!({"frames": false})).await;
+    assert!(explicit.contains("private-code"), "{explicit}");
+    let idle = h.json("click", json!({ "selector": "button" })).await;
+    assert!(idle.get("page").is_none(), "{idle}");
+    let error = h.err("click", json!({ "selector": "#missing", "timeout": 300 })).await;
+    assert!(error.contains("The page now") && !error.contains("private-"), "{error}");
 }

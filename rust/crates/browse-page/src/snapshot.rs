@@ -70,6 +70,9 @@ pub struct Capture {
     /// The DOM epoch (`helpers.domQuiet`) the capture ran at.
     #[serde(default)]
     pub epoch: Option<u64>,
+    /// Selector to still-live ref in an automatic main-frame capture.
+    #[serde(default)]
+    pub current_refs: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -144,7 +147,8 @@ struct Settings {
     report_root_fallback: bool,
     /// Every candidate in page order instead of the first maxItems, for find to match over.
     find_all: bool,
-    /// A child frame's notes are never printed, so its capture skips the text note's walk and geometry reads.
+    unasked: bool,
+    /// A child frame needs the plain-text note only when it has no outline entries.
     discard_notes: bool,
 }
 
@@ -167,6 +171,9 @@ impl Settings {
         if self.find_all {
             value["findAll"] = json!(true);
         }
+        if self.unasked {
+            value["unasked"] = json!(true);
+        }
         if self.discard_notes {
             value["discardNotes"] = json!(true);
         }
@@ -187,6 +194,7 @@ impl Settings {
             root_name: None,
             report_root_fallback: false,
             find_all: self.find_all,
+            unasked: false,
             discard_notes: true,
         }
     }
@@ -266,6 +274,14 @@ pub fn ref_identity(entry: &RenderedEntry) -> Option<String> {
     let selector = entry.selector.as_ref()?;
     let role = entry.role.as_ref()?;
     Some(json!([selector, role, entry.identity_name, entry.frame_key]).to_string())
+}
+
+fn hide_values(entries: &mut [RenderedEntry]) {
+    for entry in entries {
+        if entry.details.as_deref().is_some_and(|s| s.contains("value=\"")) {
+            entry.details = None;
+        }
+    }
 }
 
 /// What elements share that only their place tells apart: role, name and frame.
@@ -587,7 +603,8 @@ async fn capture_frames<'a>(
                 budget.items = (budget.items - capture.entries.len() as i64).max(0);
                 let children = Box::pin(capture_frames(page, &child, &capture.entries, &child_settings, frame_deadline, budget, depth + 1)).await;
                 // A frame of plain text only has no outline lines: say its text instead of showing it as empty.
-                let note = if capture.entries.is_empty() { frame_text(page, &child, frame_deadline).await } else { None };
+                // Use the same visibility and control filters as the main page, not body.innerText.
+                let note = if capture.entries.is_empty() { capture.notes.first().cloned() } else { None };
                 frames.insert(index, FrameNode { frame: Some(child), capture, children, note, generation });
             }
             Err(error) => {
@@ -612,14 +629,6 @@ struct Scope {
     owner_generation: u64,
     /// A ref root: its id, captured from the element the ref resolves to.
     ref_root: Option<String>,
-}
-
-/// The start of a frame's own text, quoted; None when it has none.
-async fn frame_text(page: &Arc<TabPage>, frame: &str, deadline: Instant) -> Option<String> {
-    let value = with_deadline(deadline, page.call_value(frame, "probe", vec![v(json!([]))], false)).await.ok()?;
-    let text = value["text"].as_str()?.split_whitespace().collect::<Vec<_>>().join(" ");
-    let start: String = text.chars().take(200).collect();
-    (!text.is_empty()).then(|| format!("text {}{}", json!(start), if start.len() < text.len() { " (cut)" } else { "" }))
 }
 
 async fn resolve_scope(page: &Arc<TabPage>, tab_state: &PageTab, options: &Options) -> Result<Scope> {
@@ -843,6 +852,7 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         root_name,
         report_root_fallback: scope.report_fallback,
         find_all: find.is_some(),
+        unasked: options.unasked.is_some(),
         // The document asked for, a `within` frame included, keeps its notes.
         discard_notes: false,
     };
@@ -887,7 +897,11 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
     scope.frame = captured_frame.into_inner().unwrap();
     let main_frame = page.main_frame();
 
-    let main = render_capture(&capture);
+    let mut main = render_capture(&capture);
+    if settings.unasked {
+        // Explicit snapshots may include readonly values (including unmarked codes and API keys).
+        hide_values(&mut main.entries);
+    }
     // A find snapshot caps the matches it shows, not the lines it looks through: iframes get every line too.
     let line_budget = if find.is_some() { i64::MAX } else { (max_items - main.entries.len() as i64).max(0) };
     let mut budget = Budget { frames: MAX_FRAMES, items: line_budget, skipped_budget: 0, skipped_deadline: 0, skipped_items: 0 };
@@ -901,6 +915,9 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         && scope.frame == main_frame
         && matches!(tokio::time::timeout(Duration::from_secs(1), page.call_value(&main_frame, "frameInfo", vec![], false)).await, Ok(Ok(info)) if info["contentType"] == "application/pdf");
     // The registry lock never lives across an await.
+    if settings.unasked && (scope.frame != main_frame || page.frame(&main_frame).map(|f| f.generation) != Some(document)) {
+        bail!("Page navigated while snapshot was capturing; call snapshot again");
+    }
     let (rendered, lines, found, compatible_previous, use_diff, remember, merge) = {
         let mut refs_guard = tab_state.refs.lock().unwrap();
         let refs = &mut *refs_guard;
@@ -1014,6 +1031,13 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         let mut renew = std::collections::HashSet::new();
         if let (Some(unasked), Some(previous)) = (options.unasked, &latest_previous) {
             let before = count(&previous.entries);
+            for entry in &entries {
+                let Some(selector) = &entry.selector else { continue };
+                let previous_id = ref_identity(entry).and_then(|key| reusable.get(&key)?.front());
+                if previous_id != capture.current_refs.get(selector) && let Some(key) = lookalike(entry) {
+                    renew.insert(key);
+                }
+            }
             for (key, now) in count(&entries) {
                 let before = before.get(&key).copied().unwrap_or(0);
                 if before.max(now) > 1 && (before != now || unasked == Unasked::NewRefsForLookalikes) {
@@ -1123,7 +1147,10 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         };
         return Ok(if notes.is_empty() { found } else { format!("{}\n{}", notes.join("\n"), found) });
     }
-    let (previous_entries, previous_notes) = compatible_previous.map(|p| (p.entries, p.notes)).unwrap_or_default();
+    let (mut previous_entries, previous_notes) = compatible_previous.map(|p| (p.entries, p.notes)).unwrap_or_default();
+    if settings.unasked {
+        hide_values(&mut previous_entries);
+    }
     let mut lines: Vec<String> = capture.notes.clone();
     if options.unasked.is_some() && lines == previous_notes {
         lines.clear();
@@ -1513,6 +1540,7 @@ mod tests {
             root_name: None,
             report_root_fallback: false,
             find_all: true,
+            unasked: false,
             discard_notes: false,
         };
         let json = settings.to_json();
@@ -1671,7 +1699,7 @@ mod tests {
 
     async fn run_test_capture_in(page: &Arc<TabPage>, frame: &str, follows_main: bool, deadline: Instant, settle: bool) -> Result<Capture> {
         let scope = Scope { frame: frame.into(), follows_main, settings_root: None, report_fallback: false, signature: Value::Null, owner_generation: 0, ref_root: None };
-        let settings = Settings { compact: true, expand_navigation: false, depth: 10, interactive: false, max_candidates: 1000, max_items: 200, root_selector: None, root_role: None, root_name: None, report_root_fallback: false, find_all: false, discard_notes: false };
+        let settings = Settings { compact: true, expand_navigation: false, depth: 10, interactive: false, max_candidates: 1000, max_items: 200, root_selector: None, root_role: None, root_name: None, report_root_fallback: false, find_all: false, unasked: false, discard_notes: false };
         let captured_frame = std::sync::Mutex::new(frame.to_string());
         capture_main(page, &scope, &captured_frame, &settings, deadline, false, settle).await
     }

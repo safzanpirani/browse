@@ -52,7 +52,8 @@ impl Tool for PageTool {
         // timeout (each tool's own waits finish well inside this).
         let limit = overall_limit(self.name, &args);
         let (hint_ctx, tab, call_args) = (ctx.clone(), args.get("tab").cloned(), args.clone());
-        match tokio::time::timeout(limit, async {
+        let deadline = tokio::time::Instant::now() + limit;
+        match tokio::time::timeout_at(deadline, async {
             // Input tools are refused before any CDP work. `read_only` waits for a tab that is still reconnecting
             // or being restored, so its wait is inside the same timeout as the call.
             if (INPUT_TOOLS.contains(&self.name) || self.name == "scroll")
@@ -61,7 +62,7 @@ impl Tool for PageTool {
                 ctx.check_input(tab, self.name, self.name == "scroll").await?;
             }
             let args = actions::frame_arg(&ctx, self.name, args).await?;
-            (self.handler)(ctx, args).await
+            crate::outline::CALL_DEADLINE.scope(deadline, (self.handler)(ctx, args)).await
         })
         .await
         {
@@ -210,8 +211,8 @@ where
         }
     }
     let mut extra = aftermath::after(&c.ctx, &c.page, &before, options).await;
-    crate::outline::add_page(c, &mut extra).await;
     c.page.release().await;
+    crate::outline::add_page(c, &mut extra).await;
     Ok(result(base, extra))
 }
 
@@ -377,8 +378,8 @@ async fn navigate_in(c: &Ctx, args: &Value) -> Result<Map<String, Value>> {
     }
     out.extend(extra);
     out.insert("tab".into(), json!(c.page.tab()));
-    crate::outline::add_page(c, &mut out).await;
     c.page.release().await;
+    crate::outline::add_page(c, &mut out).await;
     Ok(out)
 }
 

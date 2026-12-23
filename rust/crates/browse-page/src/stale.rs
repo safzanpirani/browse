@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use browse_core::ToolContext;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::snapshot;
 use crate::target;
@@ -17,22 +17,19 @@ pub(crate) const LAB: &str = "staleSnapshot";
 /// How long the fresh snapshot may take; past that (or on any error) the stale message stands alone.
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The text added to a stale-ref error: a compact snapshot of the tab, or only what changed since the previous one
-/// when it's comparable (`delta`). None while the lab is off, for other errors, or when the page can't be read.
+/// An automatic retry outline must not replace existing refs or the explicit diff baseline.
 pub(crate) async fn fresh_snapshot(ctx: &ToolContext, args: &Value, error: &anyhow::Error) -> Option<String> {
     if !target::is_stale_ref(error) {
         return None;
     }
     let tab = browse_core::require_tab(args).ok()?;
-    if !ctx.browser.lab_enabled(tab, LAB).await {
+    if !ctx.browser.lab_enabled(tab, LAB).await || !crate::outline::permitted(ctx, tab).await {
         return None;
     }
-    let options = snapshot::Options::from_args(&json!({ "delta": true, "timeout": SNAPSHOT_TIMEOUT.as_millis() as u64 }));
+    let options = crate::outline::options(false, snapshot::Unasked::NewRefsForLookalikes);
     let text = tokio::time::timeout(SNAPSHOT_TIMEOUT + Duration::from_secs(1), async {
         let c = open(ctx, args).await.ok()?;
-        let text = snapshot::snapshot(&c.page, &c.tab_state, &options).await;
-        c.page.release().await;
-        text.ok()
+        snapshot::snapshot(&c.page, &c.tab_state, &options).await.ok()
     })
     .await
     .ok()
@@ -42,7 +39,7 @@ pub(crate) async fn fresh_snapshot(ctx: &ToolContext, args: &Value, error: &anyh
 
 fn with_snapshot(text: &str) -> String {
     let text = if text.trim().is_empty() { "(the page has nothing to show)" } else { text };
-    format!("\n\nFresh snapshot (only what changed when it can compare with the last one; use these refs, no need to call snapshot again):\n{text}")
+    format!("\n\nFresh snapshot (use these refs, no need to call snapshot again):\n{text}")
 }
 
 #[cfg(test)]
