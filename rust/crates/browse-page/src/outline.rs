@@ -21,13 +21,15 @@ tokio::task_local! {
     pub(crate) static CALL_DEADLINE: tokio::time::Instant;
 }
 
-// A lent tab, handoff or restricted tab needs an explicit request to read its content.
+// A lent, handed-off or read-only tab, and a restricted one that left its sites, needs an explicit request to read it.
 pub(crate) async fn permitted(ctx: &ToolContext, tab: TabId) -> bool {
-    ctx.browser.tabs().await.is_ok_and(|tabs| tabs.iter().any(|t| t.tab == tab && may_show(t)))
+    let Ok(tabs) = ctx.browser.tabs().await else { return false };
+    let Some(info) = tabs.iter().find(|t| t.tab == tab) else { return false };
+    may_show(info) && (info.options.allowed_origins.is_none() || ctx.browser.within_allowlist(tab).await)
 }
 
 fn may_show(tab: &browse_core::TabInfo) -> bool {
-    !tab.lent && tab.handoff.is_none() && !tab.options.read_only && tab.options.allowed_origins.is_none()
+    !tab.lent && tab.handoff.is_none() && !tab.options.read_only
 }
 
 /// `work` within `limit`, and within what the call has left to return a finished action. Err when it took longer.
@@ -144,10 +146,6 @@ mod tests {
         assert!(!may_show(&tab));
         tab.lent = false;
         tab.options.read_only = true;
-        assert!(!may_show(&tab));
-        tab.options.read_only = false;
-        tab.options.allowed_origins = Some(vec!["example.org".into()]);
-        tab.url = "https://other.test/".into();
         assert!(!may_show(&tab));
     }
 

@@ -376,6 +376,10 @@ pub trait Browser: Send + Sync {
     async fn lab_enabled(&self, _tab: TabId, _lab: &str) -> bool {
         false
     }
+    /// Whether a tab with a domain allowlist is on one of its sites now.
+    async fn within_allowlist(&self, _tab: TabId) -> bool {
+        false
+    }
     async fn read_only(&self, tab: TabId) -> bool;
     /// Whether agent input on `tab` should be refused right now (for example, while a handoff waits on the user).
     async fn check_input(&self, _tab: TabId, _action: &str) -> Result<(), String> {

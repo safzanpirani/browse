@@ -182,8 +182,27 @@
     for (let at = element; at; at = parentOf(at)) if (at === outer) return true
     return false
   }
+  // Rows share their ancestors, so what is read of an element is kept for as long as one look at the page takes
+  // (`atOnce`: no page code runs in between).
+  let look = null
+  const atOnce = (work) => {
+    if (look) return work()
+    look = new Map()
+    try {
+      return work()
+    } finally {
+      look = null
+    }
+  }
+  const once = (read) => (element) => {
+    if (!look) return read(element)
+    if (!look.has(read)) look.set(read, new Map())
+    const known = look.get(read)
+    if (!known.has(element)) known.set(element, read(element))
+    return known.get(element)
+  }
   // An element's own text, open shadow roots included and what the user types left out; cut after TEXT_MAX.
-  const itemText = (element) => {
+  const itemText = once((element) => {
     let text = ""
     const walk = (node) => {
       if (text.length > TEXT_MAX) return
@@ -195,18 +214,19 @@
     }
     walk(element)
     return text.replace(/\s+/g, " ").trim()
-  }
+  })
   // Ages, durations and percentages tick without the item changing; amounts, dates and clock times don't.
   const steady = (text) => text.replace(/\b\d+(?:\.\d+)?\s?(?:%|(?:ms|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?)\b)/g, "#")
-  const placeOf = (element) => Array.prototype.indexOf.call(element.parentNode?.children ?? [], element)
-  const marksOf = (row) => Array.from(row.querySelectorAll("[href], [src], [id]")).slice(0, 12).map((n) => n.getAttribute("href") || n.getAttribute("src") || n.id).join("\n")
-  const headingOf = (row) => {
+  const places = once((parent) => new Map(Array.from(parent.children, (child, index) => [child, index])))
+  const placeOf = (element) => (element.parentNode ? places(element.parentNode).get(element) : -1)
+  const marksOf = once((row) => Array.from(row.querySelectorAll("[href], [src], [id]")).slice(0, 12).map((n) => n.getAttribute("href") || n.getAttribute("src") || n.id).join("\n"))
+  const headingOf = once((row) => {
     for (let at = row; at; at = parentOf(at)) {
       const found = at.querySelectorAll(HEADINGS)
       if (found.length > 0) return Array.from(found).slice(0, 5).map(itemText).join("\n")
     }
     return ""
-  }
+  })
   // For each lookalike, the highest ancestor that holds it and no other: its row. Lookalikes that share their parent
   // get that parent.
   const rowsOf = (elements) => {
@@ -312,16 +332,18 @@
       const own = { ...settings, seen }
       const result = withEpoch(domEpoch(), root ? capture(root, own) : capture(own))
       const naming = createNaming()
-      const targets = targetsOf(seen, result.truncated)
+      const targets = atOnce(() => {
+        result.currentRefs = {}
+        for (const { key, element } of seen) {
+          const id = this.refIds.get(element)
+          if (id && this.refs.has(id) && this.changed(this.refs.get(id), naming) === null) result.currentRefs[key] = id
+        }
+        return targetsOf(seen, result.truncated)
+      })
       this.captureId = (this.captureId ?? 0) + 1
       this.captures.set(this.captureId, targets)
       this.captures.delete(this.captureId - 6)
       result.capture = this.captureId
-      result.currentRefs = {}
-      for (const { key: selector, element } of seen) {
-        const id = this.refIds.get(element)
-        if (id && this.refs.has(id) && this.changed(this.refs.get(id), naming) === null) result.currentRefs[selector] = id
-      }
       return result
     },
 
