@@ -1,26 +1,32 @@
-// The extension side of the browse relay's protocol (version 2). The relay (cli/src/relay.ts)
-// runs agent sessions for the browse MCP server and the browse CLI, and drives tabs through this extension.
-// Keep it in step with cli/src/protocol.ts.
+// The extension side of the browse relay's protocol (version 3). The Rust relay
+// (rust/crates/browse-relay/src/protocol.rs) runs agent sessions for the browse MCP server and CLI, and drives tabs
+// through this extension. Checked for parity with Rust by scripts/release-check.ts.
 
-type JsonPrimitive = string | number | boolean | null
-type JsonValue = JsonPrimitive | JsonValue[] | { readonly [key: string]: JsonValue }
-export type JsonObject = { readonly [key: string]: JsonValue }
+export {
+  closeCodeUserDisconnect,
+  defaultRelayPort,
+  extensionCapabilityFfextHelpers,
+  extensionCapabilityKeepOpen,
+  extensionCapabilityNetQuiet,
+  extensionCapabilityTabPages,
+  extensionCapabilityTabRelease,
+  extensionCapabilityTabWindows,
+  extensionProtocolVersion,
+  extensionRoute,
+  firefoxExtensionRoute,
+  firefoxHelperBundleVersion,
+  isJsonObject,
+  relayFallbackPorts,
+  relayPortHint,
+  relayPorts,
+  type JsonObject,
+} from "../shared/wire"
+import { isJsonObject, type JsonObject } from "../shared/wire"
 
-/** The relay's default port (cli/src/relay/helpers.ts defaultPort). */
-export const defaultRelayPort = 19988
-
-/**
- * The ports an unpinned relay falls back to when another program holds 19988, in the order it tries them. Must match
- * cli/src/relay/port.ts fallbackPorts (19989 is Browser Control's, so it is skipped there and here).
- */
-export const relayFallbackPorts = [19990, 19991, 19992, 19993, 19994, 19995, 19996, 19997] as const
-
-/** Every port a browse relay can listen on, in the order the extension dials and scans them. */
-export const relayPorts: readonly number[] = [defaultRelayPort, ...relayFallbackPorts]
-
-/** A port that can be a browse relay's: the default or a fallback. Anything else is ignored as a pairing hint. */
-export const relayPortHint = (value: unknown): number | undefined =>
-  typeof value === "number" && relayPorts.includes(value) ? value : undefined
+export const unpackedExtensionId = "afeafocngkodbmaipcngoamamfmekgfo"
+export const unpackedReloadAdvice = "Reload browse on your browser's extensions page (↻)."
+// A close reason, not an RPC. Older workers just see extension-older; newer workers verify the build locally.
+export const checkoutReloadPrefix = "Extension protocol incompatible: extension-older; reload "
 
 /**
  * Chrome's minimum alarm period. A disconnected extension's MV3 worker sleeps until this alarm fires, so the
@@ -51,6 +57,9 @@ const commandMethods = [
   "tabs.remove",
   "tabs.keepOpen",
   "tabs.windows",
+  "tabs.pages",
+  "tabs.focus",
+  "net.quiet",
   "tabs.group",
   "tabs.ungroup",
   "action.setAttached",
@@ -82,10 +91,6 @@ export function parseExtensionCommand(input: string | unknown): ExtensionCommand
   )
     throw new Error("Invalid extension command")
   return parsed as ExtensionCommand
-}
-
-export function isJsonObject(value: unknown): value is JsonObject {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
 }
 
 export function pageStatusFromJson(value: unknown): PageStatus | undefined {

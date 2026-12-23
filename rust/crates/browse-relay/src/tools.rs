@@ -48,7 +48,7 @@ struct TabsTool;
 impl Tool for TabsTool {
     fn spec(&self) -> ToolSpec {
         let mut properties = TabOptions::schema();
-        properties.insert("action".into(), json!({ "type": "string", "enum": ["list", "new", "close"], "description": "What to do. Defaults to list." }));
+        properties.insert("action".into(), json!({ "type": "string", "enum": ["list", "new", "close", "restrict"], "description": "What to do. Defaults to list." }));
         properties.insert("id".into(), json!({ "type": "string", "description": "new: an id you choose for the tab, like `work-mail` (lowercase letters, digits and dashes). Every tool takes it as `tab`. Opening with an id that already exists returns that tab without navigating it; the tab keeps the id while it stays open (a relay restart or extension reload keeps it, a browser restart loses it and the next open is a fresh tab). It closes when idle like every other agent tab unless opened with keepOpen." }));
         properties.insert("url".into(), json!({ "type": "string", "description": "new: the URL to open (else about:blank)." }));
         properties.insert("tab".into(), json!({ "type": ["integer", "string"], "description": "close: the tab to close: its numeric id, or a chosen id like `work-mail`." }));
@@ -57,13 +57,13 @@ impl Tool for TabsTool {
         properties.insert("idleMinutes".into(), json!({ "type": "number", "minimum": 0, "description": "close: only tabs no call used for this long. It narrows tab, tabs or group; it doesn't pick tabs on its own." }));
         ToolSpec {
             name: "tabs".into(),
-            description: "List, open or close tabs. Tabs are the handle every other tool takes as `tab`. `list` returns every agent tab and every tab the user lent (tab id, id when one was chosen, url, title, group, options, lent, lastUsed, busy, handoff, browser and window: the browser window it is in, to tell which tabs share one). `handoff` is there while a call in that tab waits on the user: it has the message shown to them and when it started (`startedAt`). An id or group from that list tells you which tabs you opened; use only those unless the user asks you to touch another. `new` opens a background tab (at `url`, else about:blank), waits for it to load and returns its `tab` id; `navigate` without `tab` does the same. Give it an `id` like `work-mail` to name the tab yourself: opening that id again returns the tab it already names, without navigating it, and the id lasts while the tab is open (a relay restart or extension reload keeps it; a browser restart loses it, and opening the id again is a fresh tab). Use it as `tab` in every tool. `keepOpen: true` keeps the tab until an agent or the user closes it, instead of idle cleanup. `close` needs explicit tabs: `tab`, `tabs` or a whole `group`; a lent tab is given back to the user instead of closed. Tabs open in the background and never take focus from the user; close the ones you opened when you're done.".into(),
+            description: "List, open or close tabs. Tabs are the handle every other tool takes as `tab`. `list` returns every agent tab and every tab the user lent (tab id, id when one was chosen, url, title, group, options, lent, lastUsed, busy, handoff, browser and window: the browser window it is in, to tell which tabs share one). `handoff` is there while a call in that tab waits on the user: it has the message shown to them and when it started (`startedAt`). An id or group from that list tells you which tabs you opened; use only those unless the user asks you to touch another. `new` opens a background tab (at `url`, else about:blank), waits for it to load and returns its `tab` id; `navigate` without `tab` does the same. Give it an `id` like `work-mail` to name the tab yourself: opening that id again returns the tab it already names, without navigating it, and the id lasts while the tab is open (a relay restart or extension reload keeps it; a browser restart loses it, and opening the id again is a fresh tab). Use it as `tab` in every tool. `keepOpen: true` keeps the tab until an agent or the user closes it, instead of idle cleanup. `close` needs explicit tabs: `tab`, `tabs` or a whole `group`; a lent tab is given back to the user instead of closed. Tabs open in the background and never take focus from the user; close the ones you opened when you're done.\n\n`restrict` narrows the sites an open tab may load, including a tab the user lent: pass `tab` and `allowedOrigins`. A tab without a list gets this one; a tab with a list only takes entries it already allows, never more. It is refused when the tab's current page is outside the new list, so setting it never moves the page. Afterwards every navigation in the tab is checked, the user's own included: a load outside the list is stopped, or sent to about:blank once it committed. The list lasts while the tab is open (a lent tab drops it when the user takes it back); tabs and popups it already opened keep theirs. Widening still means asking the user and opening a new tab with navigate.".into(),
             input_schema: object(Value::Object(properties), &[]),
-            output_schema: Some(browse_core::output_schema(json!({ "tabs": { "type": "array", "description": "list: your tabs and the ones the user lent" }, "tab": { "type": "integer", "description": "new: the tab id" }, "url": { "type": "string" }, "title": { "type": "string" }, "window": { "type": "integer", "description": "the browser window the tab is in" }, "existed": { "type": "boolean" }, "closed": { "type": "array" } }), &[])),
+            output_schema: Some(browse_core::output_schema(json!({ "tabs": { "type": "array", "description": "list: your tabs and the ones the user lent" }, "tab": { "type": "integer", "description": "new: the tab id" }, "browser": { "type": "string", "description": "new: the browser id" }, "url": { "type": "string" }, "title": { "type": "string" }, "window": { "type": "integer", "description": "the browser window the tab is in" }, "existed": { "type": "boolean" }, "closed": { "type": "array" } }), &[])),
         }
     }
 
-    async fn call(&self, _ctx: ToolContext, args: Value) -> anyhow::Result<ToolOutput> {
+    async fn call(&self, ctx: ToolContext, args: Value) -> anyhow::Result<ToolOutput> {
         let relay = relay()?;
         let action = string(&args, "action").unwrap_or_else(|| "list".into());
         match action.as_str() {
@@ -97,7 +97,7 @@ impl Tool for TabsTool {
                         if let Some(wanted) = options.browser.as_deref() {
                             let st = relay.st();
                             let entry = st.tabs.get(&tab);
-                            let same = entry.is_some_and(|entry| crate::browser::connected_browser(&st, wanted).is_some_and(|named| named.key() == entry.link_key));
+                            let same = entry.is_some_and(|entry| st.browser_by_name(wanted).is_some_and(|named| named.key() == entry.link_key));
                             if !same {
                                 let owner = entry.and_then(|entry| st.browser_id_of(entry)).map_or_else(|| "another browser".to_owned(), |owner| format!("browser {owner}"));
                                 bail!("Tab {id} is in {owner}, not {wanted}. Close it (`tabs close --tab {id}`) or choose another id.");
@@ -127,10 +127,20 @@ impl Tool for TabsTool {
                         bail!("{id} is being opened by another call. Try again in a moment.");
                     }
                 }
-                let opened = relay.create_tab(string(&args, "url").as_deref(), &options, None, chosen.as_deref()).await;
-                if let Some(id) = &chosen {
-                    relay.st().release_chosen(id);
+                struct ChosenGuard<'a> {
+                    relay: &'a Relay,
+                    chosen: Option<String>,
                 }
+                impl Drop for ChosenGuard<'_> {
+                    fn drop(&mut self) {
+                        if let Some(id) = self.chosen.take() {
+                            self.relay.st().release_chosen(&id);
+                        }
+                    }
+                }
+                let chosen_guard = ChosenGuard { relay: &relay, chosen: chosen.clone() };
+                let opened = relay.create_tab(string(&args, "url").as_deref(), &options, None, chosen.as_deref()).await;
+                drop(chosen_guard);
                 let tab = opened?;
                 relay.note_call_tab(tab);
                 let info = {
@@ -144,27 +154,116 @@ impl Tool for TabsTool {
                 Ok(json_output(value))
             }
             "close" => close_tabs(&relay, &args).await,
+            "restrict" => restrict_tab(&relay, &ctx, &args).await,
+            other if relay.lab_on_anywhere(RESTRICT_LAB) => bail!("Unknown action {other:?}: use list, new, close or restrict"),
             other => bail!("Unknown action {other:?}: use list, new or close"),
         }
     }
 }
 
+/// The Labs feature `tabs restrict` belongs to (`crate::settings::LAB_ACTIONS`).
+const RESTRICT_LAB: &str = "restrictTabs";
+const RESTRICT_OFF: &str = "Narrowing an open tab's allowed sites is a browse Labs feature and it's off in this browser. The user can turn on \"Narrow an open tab's sites\" under labs on the browse extension's options page.";
+
+/// `tabs restrict`: gives an open tab a narrower allowlist (or a first one), never a wider one, and only when the
+/// page it shows now stays allowed.
+async fn restrict_tab(relay: &Arc<Relay>, ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
+    let Some(raw) = args.get("tab").filter(|v| !v.is_null()) else { bail!("restrict needs the tab to narrow: pass tab") };
+    let tab = picked_tab(relay, raw)?;
+    relay.await_tab(tab).await;
+    relay.usable_tab(tab)?;
+    let (target_id, direct, attachment_epoch, nav_seq, current) = {
+        let st = relay.st();
+        let entry = st.tabs.get(&tab).context("The tab went away")?;
+        (entry.target_id.clone(), entry.is_direct(), entry.attachment_epoch, entry.nav_seq, entry.options.clone())
+    };
+    if !ctx.browser.lab_enabled(tab, RESTRICT_LAB).await {
+        bail!("{RESTRICT_OFF}");
+    }
+    let given = TabOptions::from_args(args)?.allowed_origins.unwrap_or_default();
+    let patterns = crate::domain::normalize_origin_patterns(&given).map_err(|e| anyhow!(e))?;
+    if patterns.is_empty() {
+        bail!("restrict needs allowedOrigins: the hosts or origins the tab may still load, like [\"example.com\"]");
+    }
+    let new_rules = crate::domain::parse_origin_patterns(&patterns).map_err(|e| anyhow!(e))?;
+    crate::domain::check_narrower(crate::observe::rules(&current).as_deref(), &new_rules).map_err(|e| anyhow!("browse didn't narrow tab {tab}: {e}"))?;
+    let (url, title) = fresh_tab_page(relay, tab, direct, &target_id)
+        .await
+        .with_context(|| format!("browse didn't narrow tab {tab}: could not verify the tab's current URL. Try again."))?;
+    let info = {
+        let mut st = relay.st();
+        let entry = st.tabs.get_mut(&tab).context("The tab went away")?;
+        // A reconnect can restore the very same tab, and a navigation can return to the same URL.
+        if entry.closing || entry.crashed || entry.target_id != target_id || entry.attachment_epoch != attachment_epoch || entry.nav_seq != nav_seq {
+            bail!("Tab {tab} changed while browse checked it. Try again.");
+        }
+        if entry.options.allowed_origins != current.allowed_origins {
+            bail!("Tab {tab}'s allowed origins changed while browse checked them. Try again.");
+        }
+        entry.set_url(url);
+        if let Some(title) = title {
+            entry.title = title;
+        }
+        if let crate::domain::UrlDecision::Refused(reason) = crate::domain::check_url(&entry.url, &new_rules, false) {
+            bail!("browse didn't narrow tab {tab}: its current page is outside the new list ({reason}), and narrowing never navigates a page away. Include the page's site, or ask the user.");
+        }
+        entry.options.allowed_origins = Some(patterns);
+        relay.tab_info(&st, tab).context("The tab went away")?
+    };
+    relay.note_call_tab(tab);
+    relay.schedule_persist();
+    Ok(json_output(serde_json::to_value(info)?))
+}
+
+/// Unlike `tabs list`, narrowing needs a browser answer even when the debugger is detached.
+pub(crate) async fn fresh_tab_page(relay: &Relay, tab: i64, direct: bool, target_id: &str) -> Option<(String, Option<String>)> {
+    if direct {
+        let (url, title) = crate::drivers::direct_page_info(relay, tab).await;
+        return Some((url.filter(|url| !url.is_empty())?, title));
+    }
+    if let Ok(result) = relay.debugger(tab, None, "Target.getTargetInfo", json!({}), Some(Duration::from_secs(2))).await {
+        let info = &result["targetInfo"];
+        if info["targetId"].as_str().is_some_and(|id| id != target_id) {
+            return None;
+        }
+        if let Some(url) = info["url"].as_str().filter(|url| !url.is_empty()) {
+            return Some((url.to_string(), info["title"].as_str().map(str::to_string)));
+        }
+    }
+    let (url, title) = relay.tab_pages(&[tab]).await.remove(&tab)?;
+    Some((url, Some(title)))
+}
+
 /// Brings the tabs' URLs and titles up to date from the browser, briefly.
 async fn refresh_titles(relay: &Arc<Relay>) {
     crate::drivers::refresh_direct_titles(relay).await;
-    let tabs: Vec<i64> = relay.st().tabs.values().filter(|t| !t.backend.is_direct()).map(|t| t.id).collect();
+    let tabs: Vec<i64> = relay.st().tabs.values().filter(|t| !t.is_direct()).map(|t| t.id).collect();
     let lookups = tabs.into_iter().map(|tab| async move { (tab, relay.debugger(tab, None, "Target.getTargetInfo", json!({}), Some(Duration::from_secs(2))).await) });
+    let mut unanswered = Vec::new();
     for (tab, result) in futures_util::future::join_all(lookups).await {
-        if let Ok(result) = result
-            && let Some(entry) = relay.st().tabs.get_mut(&tab)
-        {
+        let Ok(result) = result else {
+            unanswered.push(tab);
+            continue;
+        };
+        if let Some(entry) = relay.st().tabs.get_mut(&tab) {
             // A tab on another extension's page reports no url; keep the one browse last knew.
             if let Some(url) = result["targetInfo"]["url"].as_str().filter(|url| !url.is_empty()) {
-                entry.url = url.to_string();
+                entry.set_url(url.to_string());
             }
             if let Some(title) = result["targetInfo"]["title"].as_str() {
                 entry.title = title.to_string();
             }
+        }
+    }
+    // A tab whose debugger is detached (a password manager's prompt during a handoff) can't answer through CDP and
+    // sends no navigation events; the browser's tab list still knows where it is, without attaching again.
+    if unanswered.is_empty() {
+        return;
+    }
+    for (tab, (url, title)) in relay.tab_pages(&unanswered).await {
+        if let Some(entry) = relay.st().tabs.get_mut(&tab) {
+            entry.set_url(url);
+            entry.title = title;
         }
     }
 }
@@ -263,14 +362,18 @@ async fn close_tabs(relay: &Arc<Relay>, args: &Value) -> anyhow::Result<ToolOutp
     Ok(ToolOutput { is_error: error, ..json_output(output) })
 }
 
-fn handoff_timeout(args: &Value) -> anyhow::Result<Duration> {
+fn handoff_timeout_with_default(args: &Value, default: Duration) -> anyhow::Result<Duration> {
     match args.get("timeoutSeconds") {
-        None | Some(Value::Null) => Ok(crate::presentation::DEFAULT_HANDOFF_TIMEOUT),
+        None | Some(Value::Null) => Ok(default),
         Some(value) => match value.as_u64().filter(|s| *s > 0) {
             Some(seconds) => Ok(Duration::from_secs(seconds)),
-            None => bail!("timeoutSeconds must be a whole number of seconds, at least 1 (it defaults to 600); got {value}"),
+            None => bail!("timeoutSeconds must be a whole number of seconds, at least 1 (it defaults to {}); got {value}", default.as_secs()),
         },
     }
+}
+
+fn handoff_timeout(args: &Value) -> anyhow::Result<Duration> {
+    handoff_timeout_with_default(args, crate::presentation::DEFAULT_HANDOFF_TIMEOUT)
 }
 
 fn handoff_schema(message: &str) -> Value {
@@ -298,19 +401,56 @@ struct HandoffTool;
 #[async_trait]
 impl Tool for HandoffTool {
     fn spec(&self) -> ToolSpec {
+        let mut schema = handoff_schema("What the user should do, in one or two plain sentences, e.g. \"Sign in to GitHub, then click Continue.\"");
+        if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+            properties.insert(
+                "wait".into(),
+                json!({
+                    "type": "boolean",
+                    "description": "Wait until the user finishes (default true). Pass false to return immediately with handoffId and listen for the handoff.finished MCP event (default timeout 900s).",
+                }),
+            );
+        }
         ToolSpec {
             name: "handoff".into(),
-            description: "Ask the user to do something in a tab only a person can do (sign in, 2FA, a payment confirmation, or a captcha you couldn't clear) and wait until they finish. The tab shows a card with your message and a Continue button (the browse toolbar button also continues). Returns `outcome`: continued, timeout, closed (the tab went away) or cancelled. For a captcha, try solving it first before handing off. Re-read the page afterwards: it has probably changed.".into(),
-            input_schema: handoff_schema("What the user should do, in one or two plain sentences, e.g. \"Sign in to GitHub, then click Continue.\""),
-            output_schema: Some(browse_core::output_schema(json!({ "outcome": { "type": "string", "description": "continued, timeout, closed or cancelled" } }), &["outcome"])),
+            description: "Ask the user to do something in a tab only a person can do (a login or 2FA you have no credentials or codes for, a passkey, a payment confirmation, or a captcha you couldn't clear) and wait until they finish. The tab shows a card with your message and a Continue button (the browse toolbar button also continues). Returns `outcome`: continued, timeout, closed (the tab went away) or cancelled. For a captcha, try solving it first before handing off. Re-read the page afterwards: it has probably changed.".into(),
+            input_schema: schema,
+            output_schema: Some(browse_core::output_schema(
+                json!({
+                    "outcome": { "type": "string", "description": "continued, timeout, closed, cancelled, or waiting (when wait is false)" },
+                    "tab": { "type": "integer", "description": "The tab id the handoff ran in" },
+                    "handoffId": { "type": "string", "description": "Set when wait is false; pass to the handoff.finished event stream" },
+                    "cursor": { "type": "string", "description": "Set when wait is false; starting cursor for the handoff.finished event stream" },
+                }),
+                &["outcome"],
+            )),
         }
     }
 
     async fn call(&self, _ctx: ToolContext, args: Value) -> anyhow::Result<ToolOutput> {
         let relay = relay()?;
         let message = string(&args, "message").context("message is required")?;
-        let timeout = handoff_timeout(&args)?;
+        let wait = match args.get("wait") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(value)) => *value,
+            Some(other) => bail!("wait must be a boolean; got {other}"),
+        };
+        let default_timeout = if wait {
+            crate::presentation::DEFAULT_HANDOFF_TIMEOUT
+        } else {
+            crate::presentation::DEFAULT_ASYNC_HANDOFF_TIMEOUT
+        };
+        let timeout = handoff_timeout_with_default(&args, default_timeout)?;
         let tab = handoff_tab(&relay, &args).await?;
+        if !wait {
+            let started = relay.start_handoff(tab, &message, timeout, None).await?;
+            return Ok(json_output(json!({
+                "outcome": "waiting",
+                "handoffId": started.id,
+                "tab": tab,
+                "cursor": started.cursor,
+            })));
+        }
         let result = relay.run_handoff(tab, &message, timeout).await?;
         let output = json!({ "outcome": result.outcome, "tab": tab });
         Ok(if result.outcome == "continued" { json_output(output) } else { ToolOutput { is_error: true, ..json_output(output) } })
@@ -350,7 +490,7 @@ impl Tool for StatusTool {
             name: "status".into(),
             description: "Report the relay, the connected browsers (ids to pass as `browser` when opening a tab), pairing state and what to do when no browser is connected (`nextStep`), and the tabs you can use.".into(),
             input_schema: object(json!({}), &[]),
-            output_schema: Some(browse_core::output_schema(json!({ "connected": { "type": "boolean" }, "pairingState": { "type": "string" }, "nextStep": { "description": "What to do when no browser is connected, or null" }, "browsers": { "type": "array" }, "tabs": { "type": "array" } }), &["connected"])),
+            output_schema: Some(browse_core::output_schema(json!({ "connected": { "type": "boolean" }, "pairingState": { "type": "string" }, "nextStep": { "description": "What to do when no browser is connected, or null" }, "tabs": { "type": "array" } }), &["connected"])),
         }
     }
 
@@ -410,38 +550,24 @@ impl Tool for SettingsTool {
 
     async fn call(&self, _ctx: ToolContext, args: Value) -> anyhow::Result<ToolOutput> {
         let relay = relay()?;
-        let named = string(&args, "browser");
-        // Settings live on the extension's options page. A named browser resolves as opening a tab does (extension id,
-        // then name, then a direct driver); only a directly driven one, or every connected one when no extension is,
-        // has no settings page.
-        let (resolved, refusal) = {
+        let link = if let Some(name) = string(&args, "browser") {
+            // A named browser resolves as opening a tab does; one that is driven directly has no settings page.
+            relay.link_for(Some(&name)).await?
+        } else {
             let st = relay.st();
-            match &named {
-                Some(name) => match crate::browser::connected_browser(&st, name) {
-                    Some(crate::browser::BrowserRef::Extension(link)) => (Some(link), None),
-                    Some(crate::browser::BrowserRef::Direct(entry)) => (None, Some(format!("; {} is driven directly and has no settings page", entry.name))),
-                    None => (None, None),
-                },
-                None if st.default_link().is_some_and(|l| l.connected()) => (None, None),
-                None => {
-                    let direct: Vec<String> = st.drivers.iter().filter(|d| d.connected()).map(|d| d.name.clone()).collect();
-                    let refusal = (!direct.is_empty()).then(|| format!(", which isn't connected; the connected browser ({}) is driven directly and has no settings page", direct.join(", ")));
-                    (None, refusal)
-                }
+            if let Some(link) = st.default_link().filter(|l| l.connected()) {
+                link
+            } else if let Some(name) = &st.preferred_browser {
+                bail!("Can't read or change settings for preferred browser \"{name}\". It needs a connected browse Chrome extension. {}", st.connected_browsers());
+            } else if st.any_connected() {
+                bail!(
+                    "These settings belong to the browse Chrome extension, which isn't connected. {} For directly driven browsers, set the relay's environment instead: OPENCODE_BROWSER_HUMAN_INPUT (human-like input on/off), OPENCODE_BROWSER_IDLE_TAB_TTL_MS (idle tab cleanup), and the security switches ({}).",
+                    st.connected_browsers(),
+                    crate::settings::SECURITY_VARIABLES.join(", ")
+                );
+            } else {
+                bail!("The browse extension isn't connected, so its settings can't be read or changed. Ask the user to open the browser with the extension; its options page shows whether it's connected.");
             }
-        };
-        if let Some(refusal) = refusal {
-            bail!(
-                "These settings belong to the browse Chrome extension{refusal}. For it, set the relay's environment instead: OPENCODE_BROWSER_HUMAN_INPUT (human-like input on/off), OPENCODE_BROWSER_IDLE_TAB_TTL_MS (idle tab cleanup), and the security switches ({}).",
-                crate::settings::SECURITY_VARIABLES.join(", ")
-            );
-        }
-        let link = match (resolved, named) {
-            (Some(link), _) => link,
-            (None, Some(name)) => relay.link_for(Some(&name)).await?,
-            (None, None) => relay.st().default_link().filter(|l| l.connected()).ok_or_else(|| {
-                anyhow!("The browse extension isn't connected, so its settings can't be read or changed. Ask the user to open the browser with the extension; its options page shows whether it's connected.")
-            })?,
         };
         let read = |answer: Result<Value, crate::link::RpcError>| -> anyhow::Result<Vec<(String, String)>> {
             let answer = answer.map_err(|error| match error.to_string() {
@@ -460,7 +586,11 @@ impl Tool for SettingsTool {
         let after = if writable.is_empty() {
             before.clone()
         } else {
-            read(relay.ext_link(&link, "settings.set", json!({ "values": crate::settings::to_extension(&writable) })).await)?
+            let after = read(relay.ext_link(&link, "settings.set", json!({ "values": crate::settings::to_extension(&writable) })).await)?;
+            if link.idle_ttl().is_some() {
+                link.set_idle_ttl(crate::settings::idle_ttl(&after));
+            }
+            after
         };
         crate::rlog!("settings.set", changes = writable.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>().join(","));
         Ok(json_output(crate::settings::describe_changes(&before, &after, &requested)))

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
   "name": "browse",
-  "version": "0.1.5-omp.4",
+  "version": "0.5.1-omp.1",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -9,9 +9,11 @@
   "scripts": {
     "setup": "bun install && cd cli && bun install && bun run build && node dist/cli.mjs install",
     "build": "vite build && vite build -c vite.content.config.ts",
+    "build:firefox": "bun scripts/package-firefox.ts",
     "dev": "vite build -c vite.content.config.ts --mode development && (vite build -c vite.content.config.ts --watch --mode development & vite build --watch --mode development)",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "bun test ./test && cd cli && bun test",
+    "test:firefox-e2e": "bun stress/firefox-webext-e2e.ts",
     "package": "bun scripts/package.ts",
     "release": "bun scripts/release.ts",
     "release:check": "bun scripts/release-check.ts"
@@ -26,7 +28,7 @@
   },
   "dependencies": {
     "@kobalte/core": "0.13.13",
-    "@opencode/ui": "2.2.5",
+    "@opencode/ui": "2.4.3",
     "@solidjs/meta": "^0.29.8",
     "solid-js": "^1.9.18"
   }

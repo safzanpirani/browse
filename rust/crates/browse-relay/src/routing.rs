@@ -115,7 +115,7 @@ impl Tab {
     fn current(&self, st: &crate::relay::State) -> Option<()> {
         let entry = st.tabs.get(&self.id)?;
         let (link, local) = st.browser_tab(self.id)?;
-        (local == self.local && Arc::ptr_eq(&link, &self.link) && entry.attachment == self.attachment).then_some(())
+        (local == self.local && Arc::ptr_eq(&link, &self.link) && entry.attachment_epoch == self.attachment).then_some(())
     }
 
     async fn send(&self, method: &str, params: Value, timeout: Duration) -> anyhow::Result<Value> {
@@ -167,13 +167,13 @@ impl Tab {
 
 async fn slot(relay: &Relay, id: TabId) -> anyhow::Result<Arc<Mutex<Slot>>> {
     let state = relay.st().tabs.get(&id).context("The tab went away")?.state.clone();
-    Ok(state.get_or_insert("browse-relay/fetch", || Arc::new(Mutex::new(None))).await)
+    Ok(state.get_or_insert(|| Arc::new(Mutex::new(None))).await)
 }
 
 /// Hold the activation gate until the handoff record is installed. No Fetch can start in the gap.
 pub(crate) async fn before_handoff(relay: &Relay, id: TabId) -> anyhow::Result<OwnedMutexGuard<Slot>> {
     let mut guard = slot(relay, id).await?.lock_owned().await;
-    let attachment = relay.st().tabs.get(&id).context("The tab went away")?.attachment;
+    let attachment = relay.st().tabs.get(&id).context("The tab went away")?.attachment_epoch;
     retire_replaced(&mut guard, attachment);
     if let Some(active) = guard.as_ref() {
         active.close().await.context("could not confirm request interception was stopped before handoff")?;
@@ -201,14 +201,14 @@ pub(crate) async fn start_with_timeout(relay: Arc<Relay>, id: TabId, request_tim
         ensure!(!entry.options.read_only, "{}", browse_core::read_only_refusal("page.route()"));
         ensure!(entry.owner == crate::relay::Owner::Relay, "page.route() requires an agent-owned tab; it cannot intercept a lent tab");
         ensure!(st.handoff_for_tab(id).is_none(), "page.route() is not available during handoff");
-        ensure!(!entry.backend.is_direct(), "page.route() needs a Chrome-family extension tab");
+        let extension = entry.extension().context("page.route() needs a Chrome-family extension tab")?;
         let (link, local) = st.browser_tab(id).context("The tab's browser disconnected")?;
         ensure!(link.supports(crate::protocol::CAPABILITY_FETCH_LEASE), "page.route() requires an updated browse extension with Fetch lease support");
-        retire_replaced(&mut slot, entry.attachment);
+        retire_replaced(&mut slot, entry.attachment_epoch);
         ensure!(slot.as_ref().is_none_or(|active| active.end.borrow().as_ref().is_some_and(|end| end.clean)),
             "request interception is already active or stopping on this tab");
-        (Arc::new(Tab { relay: relay.clone(), id, local, link, attachment: entry.attachment,
-            lease: crate::util::random_hex(16), request_timeout }), entry.events.subscribe())
+        (Arc::new(Tab { relay: relay.clone(), id, local, link, attachment: entry.attachment_epoch,
+            lease: browse_core::rand::random_hex(16), request_timeout }), extension.events.subscribe())
     };
     let (paused, requests) = mpsc::channel(LIMIT);
     let (actions, command) = mpsc::channel(LIMIT);

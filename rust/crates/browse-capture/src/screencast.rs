@@ -64,7 +64,12 @@ impl Screencast {
                                 area: ScreenshotArea::Viewport,
                                 scale: 1.0,
                             };
-                            if let Ok(image) = driver.screenshot(shot).await {
+                            // A screenshot that never answers must not keep the task alive past stop.
+                            let image = tokio::select! {
+                                _ = &mut stopped => break,
+                                image = driver.screenshot(shot) => image,
+                            };
+                            if let Ok(image) = image {
                                 // The screenshot is at device resolution, like a screencast frame's surface.
                                 let size = jpeg_size(&image.bytes);
                                 sink.lock().unwrap().frame(ScreencastFrame {
@@ -156,13 +161,9 @@ pub(crate) async fn check_encoder(container: Container) -> anyhow::Result<()> {
     if container == Container::Mkv {
         return Ok(());
     }
-    let found = tokio::process::Command::new("ffmpeg")
-        .arg("-version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .await
-        .is_ok_and(|status| status.success());
+    let mut command = tokio::process::Command::new("ffmpeg");
+    command.arg("-version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    let found = browse_core::sys::no_window_tokio(&mut command).status().await.is_ok_and(|status| status.success());
     if !found {
         bail_user!("ffmpeg is needed for .{} output and wasn't found; record to .mkv instead", container.name());
     }
@@ -171,7 +172,15 @@ pub(crate) async fn check_encoder(container: Container) -> anyhow::Result<()> {
 
 pub(crate) struct WriterResult {
     pub frames: u64,
+    /// Where the last frame stops showing.
+    pub end_ms: u64,
     pub pixel_size: Option<(u32, u32)>,
+}
+
+/// The frames in a .webm or .mp4: ffmpeg resamples the MJPEG timeline, which ends at `end_ms`, to a constant
+/// `frame_rate`.
+pub(crate) fn transcoded_frames(end_ms: u64, frame_rate: u32) -> u64 {
+    ((end_ms * frame_rate as u64 + 500) / 1_000).max(1)
 }
 
 pub(crate) enum WriterMessage {
@@ -197,10 +206,10 @@ pub(crate) fn write_mkv(
         }
     }
     let Some(writer) = writer else { return Err(std::io::Error::other("no video frames were captured")) };
-    let frames = writer.frames();
+    let (frames, end_ms) = (writer.frames(), writer.end_ms());
     let file = writer.finish()?;
     file.into_inner().map_err(|error| error.into_error())?.sync_all()?;
-    Ok(WriterResult { frames, pixel_size })
+    Ok(WriterResult { frames, end_ms, pixel_size })
 }
 
 pub(crate) async fn finalize_output(
@@ -231,7 +240,8 @@ pub(crate) async fn finalize_output(
     };
     let partial = crate::files::partial_path(output, container.name());
     let _permit = FFMPEG.acquire().await?;
-    let result = tokio::process::Command::new("ffmpeg")
+    let mut command = tokio::process::Command::new("ffmpeg");
+    command
         .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(mkv)
         .args(["-an", "-r", &frame_rate.to_string(), "-fps_mode", "cfr", "-vf", &filter])
@@ -240,9 +250,8 @@ pub(crate) async fn finalize_output(
         .args(["-f", container.name()])
         .arg(&partial)
         .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await;
+        .kill_on_drop(true);
+    let result = browse_core::sys::no_window_tokio(&mut command).output().await;
     let _ = std::fs::remove_file(mkv);
     match result {
         Ok(out) if out.status.success() => {
@@ -265,3 +274,113 @@ pub(crate) async fn finalize_output(
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use async_trait::async_trait;
+    use browse_core::{
+        Arg, BodyKind, CallOptions, CaptureDriver, ConsoleEvent, DragOutcome, DriverError, DriverResult, Eval,
+        Frame as PageFrame, FrameId, Image, KeyEvent, Modifiers, NavigationId, NetworkEvent, NetworkOptions, PageEvent, PointerEvent,
+        PointerStep, Realm, Receiver, RemoteRef, RequestId, Viewport, World,
+    };
+    use tokio::sync::broadcast;
+
+    use super::*;
+
+    /// A tab without a native screencast whose screenshots never answer.
+    struct HungScreenshots;
+
+    #[async_trait]
+    impl CaptureDriver for HungScreenshots {
+        async fn console(&self) -> DriverResult<Subscription<ConsoleEvent>> {
+            Err(DriverError::Unsupported("console"))
+        }
+        async fn network(&self, _opts: NetworkOptions) -> DriverResult<Subscription<NetworkEvent>> {
+            Err(DriverError::Unsupported("network"))
+        }
+        async fn body(&self, _request: &RequestId, _kind: BodyKind) -> DriverResult<Option<Vec<u8>>> {
+            Ok(None)
+        }
+    }
+
+    #[async_trait]
+    impl TabDriver for HungScreenshots {
+        fn events(&self) -> broadcast::Receiver<PageEvent> {
+            broadcast::channel(1).1
+        }
+        async fn frames(&self) -> DriverResult<Vec<PageFrame>> {
+            Ok(Vec::new())
+        }
+        async fn navigate(&self, _url: &str, _referrer: Option<&str>) -> DriverResult<Option<NavigationId>> {
+            Ok(None)
+        }
+        async fn reload(&self, _bypass_cache: bool) -> DriverResult<()> {
+            Ok(())
+        }
+        async fn traverse_history(&self, _delta: i32) -> DriverResult<bool> {
+            Ok(false)
+        }
+        async fn evaluate(&self, _realm: &Realm, _expression: &str, _opts: CallOptions) -> Eval {
+            Err(DriverError::Unsupported("evaluate"))
+        }
+        async fn call(&self, _on: &Receiver, _function: &str, _args: &[Arg], _opts: CallOptions) -> Eval {
+            Err(DriverError::Unsupported("call"))
+        }
+        async fn release(&self, _refs: Vec<RemoteRef>) {}
+        async fn adopt(&self, _node: &RemoteRef, _world: World) -> DriverResult<RemoteRef> {
+            Err(DriverError::Unsupported("adopt"))
+        }
+        async fn frame_element(&self, _frame: &FrameId) -> DriverResult<RemoteRef> {
+            Err(DriverError::Unsupported("frame_element"))
+        }
+        async fn content_frame(&self, _node: &RemoteRef) -> DriverResult<Option<FrameId>> {
+            Ok(None)
+        }
+        async fn set_files(&self, _input: &RemoteRef, _paths: &[PathBuf]) -> DriverResult<()> {
+            Ok(())
+        }
+        async fn pointer(&self, _event: PointerEvent) -> DriverResult<()> {
+            Ok(())
+        }
+        async fn key(&self, _event: KeyEvent) -> DriverResult<()> {
+            Ok(())
+        }
+        async fn insert_text(&self, _text: &str) -> DriverResult<()> {
+            Ok(())
+        }
+        async fn drag(&self, _from: (f64, f64), _to: (f64, f64), _steps: &[PointerStep], _modifiers: Modifiers) -> DriverResult<DragOutcome> {
+            Ok(DragOutcome::Dropped)
+        }
+        async fn answer_dialog(&self, _accept: bool, _text: Option<&str>) -> DriverResult<()> {
+            Ok(())
+        }
+        async fn viewport(&self) -> DriverResult<Viewport> {
+            Err(DriverError::Unsupported("viewport"))
+        }
+        async fn screenshot(&self, _shot: Screenshot) -> DriverResult<Image> {
+            std::future::pending().await
+        }
+        fn capture(&self) -> &dyn CaptureDriver {
+            self
+        }
+    }
+
+    struct Frames;
+
+    impl FrameSink for Frames {
+        fn frame(&mut self, _frame: Frame) {}
+    }
+
+    #[tokio::test]
+    async fn stop_ends_the_fallback_while_a_screenshot_hangs() {
+        let driver: Arc<dyn TabDriver> = Arc::new(HungScreenshots);
+        let mut screencast = Screencast::start(driver.clone(), 10, 80, Arc::new(SyncMutex::new(Frames))).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let started = Instant::now();
+        screencast.stop().await;
+        assert!(started.elapsed() < Duration::from_secs(1), "stop waited {} ms", started.elapsed().as_millis());
+        assert_eq!(Arc::strong_count(&driver), 1, "the polling task let go of the driver");
+    }
+}

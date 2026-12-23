@@ -2,31 +2,45 @@
 //! frame with Playwright's InjectedScript, snapshot refs, actionability, human-like input, navigation, dialogs,
 //! uploads, emulation, challenge detection and WebMCP.
 //!
-//! Programs strictly against `browse_core::TabDriver` and its typed optional sub-interfaces (`FileUploadDriver`,
-//! `EmulationDriver`), with no direct protocol dependencies.
+//! Programs strictly against `browse_core::TabDriver` and `browse_core::Browser`, with no direct protocol
+//! dependencies.
 
 mod actions;
 mod aftermath;
 pub mod challenge;
+mod emulate;
 mod eval;
-mod files;
 pub mod human;
 pub mod input;
 mod navigation;
+pub mod packaged;
 pub mod page;
+mod schemas;
 mod scripts;
+mod settle;
 pub mod snapshot;
+mod stale;
 pub mod state;
 pub mod target;
 mod tools;
+mod upload;
+mod webmcp;
 
 pub use page::{Element, TabPage};
+pub use scripts::{helpers as helpers_source, install_injected as install_injected_source, parse_install_injected_frame_seq};
 pub use tools::tools;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use browse_core::{TabId, ToolContext};
+
+/// The relay inherits WAYLAND_DISPLAY when it starts in a Wayland session.
+pub fn wayland_session() -> bool {
+    cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty())
+}
+
+pub const WAYLAND_FRAME_HINT: &str = "Wayland may pause frames on inactive workspaces. Move the browser to a visible workspace or use Hyprland's render_unfocused window rule.";
 
 /// For other crates (screenshots with ref labels, element screenshots): the tab page and an element for a snapshot
 /// ref (of the tab's latest snapshot) or selector, resolved exactly as the page tools resolve it.

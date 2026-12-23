@@ -119,6 +119,16 @@ export type SnapshotCaptureSettings = {
   readonly rootName: string | undefined
   /** Set for a `within` selector, never for a ref: report an ambiguous or empty root in the snapshot output. */
   readonly reportRootFallback?: boolean
+  /**
+   * Every candidate (up to `maxCandidates`) in page order instead of the first `maxItems` by priority, for a find
+   * query the caller matches against the rendered lines, so a match late in a long page isn't cut.
+   */
+  readonly findAll?: boolean
+  /**
+   * Set for a child frame's capture, whose notes are never printed: skip the text note's walk and its geometry
+   * reads. The document a snapshot targets, a `within` frame included, keeps its notes.
+   */
+  readonly discardNotes?: boolean
 }
 
 export type SnapshotCaptureResult = {
@@ -127,7 +137,7 @@ export type SnapshotCaptureResult = {
   readonly needsSettle?: boolean
   /**
    * Plain sentences describing how the capture scoped itself, shown above the snapshot lines: how a `within` scope
-   * resolved, and what auto-scoping to `<main>` left outside it.
+   * resolved, what auto-scoping to `<main>` left outside it, and how much visible plain text no line shows.
    */
   readonly notes?: readonly string[]
 }

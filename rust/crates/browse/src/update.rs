@@ -7,6 +7,8 @@
 //!               minutes, and a version its registry doesn't have yet is simply tried again later
 //!   runner      npx, bunx, pnpm dlx and yarn dlx resolve the package themselves: the manifest only says another release
 //!               is out
+//!   pacman      an Arch/AUR package managed by pacman (/usr/bin/browse): checks for notices, never self-updates; a
+//!               relay browse started still restarts onto the binary once a package upgrade replaced it
 //!   a checkout build, anything else: no updates
 //! Every check sends `browse/<channel>/<version>/cli/<install kind>` as its User-Agent: the protocol allows segments
 //! after the tool, and the last one lets the service's analytics split installs by how they update.
@@ -18,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, bail};
 use serde_json::{Value, json};
@@ -26,7 +28,7 @@ use sha2::{Digest, Sha256};
 use ureq::tls::{RootCerts, TlsConfig};
 
 pub use crate::method::{Global, Install, Manager, dist_tag, install};
-use crate::method::{PACKAGE, Runner};
+use crate::method::{PACKAGE, Runner, plain};
 use crate::relay_api::paths;
 use crate::protocol::{self, Decision};
 use crate::{VERSION, session};
@@ -112,17 +114,7 @@ fn check_failure(state: &Value) -> Option<&str> {
 pub fn update_state(change: impl FnOnce(&mut Value)) -> anyhow::Result<()> {
     let mut state = state();
     change(&mut state);
-    write_private(&state_path(), format!("{:#}\n", state).as_bytes())
-}
-
-pub fn write_private(file: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    let dir = file.parent().context("no parent folder")?;
-    std::fs::create_dir_all(dir)?;
-    let temporary = dir.join(format!(".{}.{}.tmp", file.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
-    std::fs::write(&temporary, bytes)?;
-    set_mode_bits(&temporary, 0o600);
-    std::fs::rename(&temporary, file)?;
-    Ok(())
+    browse_core::files::write_private_json(&state_path(), &state).map_err(Into::into)
 }
 
 fn set_mode_bits(_file: &Path, _mode: u32) {
@@ -133,9 +125,7 @@ fn set_mode_bits(_file: &Path, _mode: u32) {
     }
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
-}
+use browse_core::time::{iso, now_iso, now_ms};
 
 /// This install's rollout bucket: drawn once, 0–99, kept locally and never sent.
 fn rollout_bucket() -> u64 {
@@ -144,7 +134,7 @@ fn rollout_bucket() -> u64 {
         return saved;
     }
     let bucket = session::random_u64() % 100;
-    let _ = write_private(&file, format!("{bucket}\n").as_bytes());
+    let _ = browse_core::files::write_private(&file, format!("{bucket}\n").as_bytes());
     bucket
 }
 
@@ -161,6 +151,7 @@ pub enum Kind {
     Bunx,
     PnpmDlx,
     YarnDlx,
+    Pacman,
     /// A build from a checkout: it doesn't update, but `browse update` still checks the channel for it, with no kind.
     Checkout,
     /// An install browse didn't make: its relay checks in, and never installs.
@@ -180,6 +171,7 @@ impl Kind {
             Install::Runner(Runner::Bunx) => Kind::Bunx,
             Install::Runner(Runner::PnpmDlx) => Kind::PnpmDlx,
             Install::Runner(Runner::YarnDlx) => Kind::YarnDlx,
+            Install::Pacman(_) => Kind::Pacman,
             Install::Checkout => Kind::Checkout,
             Install::Other => Kind::Other,
         }
@@ -199,6 +191,7 @@ impl Kind {
             Kind::Bunx => Some("bunx"),
             Kind::PnpmDlx => Some("pnpm-dlx"),
             Kind::YarnDlx => Some("yarn-dlx"),
+            Kind::Pacman => Some("pacman"),
             Kind::Other => Some("other"),
             Kind::Checkout => None,
         }
@@ -366,7 +359,9 @@ pub fn install_binary(release: &Release, binary: &Path) -> anyhow::Result<()> {
         }
         drop(bytes);
         let entry = format!("package/bin/{}", if cfg!(windows) { "browse.exe" } else { "browse" });
-        let output = Command::new(tar()).arg("-xzf").arg(&archive).arg("-C").arg(&work).arg(&entry).output().context("tar is needed to unpack updates")?;
+        let mut command = Command::new(tar());
+        command.arg("-xzf").arg(plain(&archive)).arg("-C").arg(plain(&work)).arg(&entry);
+        let output = browse_core::sys::no_window(&mut command).output().context("tar is needed to unpack updates")?;
         if !output.status.success() {
             bail!("couldn't unpack browse {}: {}", release.version, String::from_utf8_lossy(&output.stderr).trim());
         }
@@ -398,13 +393,16 @@ pub fn package_wanted(latest: &str, running: &str, on_disk: Option<&str>) -> boo
 /// Runs `command` with no stdin, collecting its output, and kills it after `timeout`.
 fn run(mut command: Command, timeout: Duration) -> anyhow::Result<std::process::Output> {
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // The relay has no console; don't let npm open one.
-        command.creation_flags(0x0800_0000);
-    }
-    let mut child = command.spawn()?;
+    // Don't let package managers or version probes open a console window on Windows.
+    browse_core::sys::no_window(&mut command);
+    let deadline = Instant::now() + timeout;
+    // A file still open for writing (pacman extracting it, another process's fork) can't be run yet: ETXTBSY.
+    let mut child = loop {
+        match command.spawn() {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy && Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            result => break result?,
+        }
+    };
     let pipe = |mut from: Box<dyn Read + Send>| {
         std::thread::spawn(move || {
             let mut bytes = Vec::new();
@@ -414,7 +412,6 @@ fn run(mut command: Command, timeout: Duration) -> anyhow::Result<std::process::
     };
     let stdout = pipe(Box::new(child.stdout.take().context("no stdout")?));
     let stderr = pipe(Box::new(child.stderr.take().context("no stderr")?));
-    let deadline = Instant::now() + timeout;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
@@ -435,7 +432,7 @@ fn registry_override() -> Option<String> {
 
 /// The version an executable reports (`--version`).
 fn executable_version(file: &Path) -> Option<String> {
-    let mut command = Command::new(file);
+    let mut command = Command::new(plain(file));
     command.arg("--version").env("OPENCODE_BROWSER_AUTOSTART", "0");
     let output = run(command, Duration::from_secs(30)).ok().filter(|o| o.status.success())?;
     let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
@@ -483,7 +480,7 @@ pub fn package_install(global: &Global, version: &str) -> anyhow::Result<Install
                 message.push_str(&format!(
                     " ({} can't write to {}: run `{}` yourself, or `browse install` to switch to the self-updating binary)",
                     global.manager.name(),
-                    global.manager.folder().display(),
+                    plain(global.manager.folder()).display(),
                     global.manager.words(dist_tag(VERSION)),
                 ));
             }
@@ -677,6 +674,27 @@ pub fn command(args: &[String]) -> anyhow::Result<()> {
             println!("For automatic updates run `{} install` once (the self-updating binary), or install it globally: `{}`.", runner.run(tag), runner.global_words(tag));
             return Ok(());
         }
+        Install::Pacman(pacman) => {
+            let pkg = &pacman.package;
+            println!("browse is managed by pacman ({pkg}); it doesn't update itself.");
+            match check(&install) {
+                Ok(Check::Available(release)) => {
+                    let _ = record_check(Some(&release.version));
+                    println!("browse {} is available (running {VERSION}).", release.version);
+                }
+                Ok(Check::Deferred(version)) => {
+                    let _ = record_check(None);
+                    println!("browse {version} is out, but not for everyone yet. Running {VERSION}.");
+                }
+                Ok(Check::UpToDate(_)) => {
+                    let _ = record_check(None);
+                    println!("browse {VERSION} is up to date.");
+                }
+                Err(error) => println!("! couldn't check for a release: {error:#}"),
+            }
+            println!("Update it with your AUR helper or pacman: `yay -Syu {pkg}` or `paru -Syu {pkg}`.");
+            return Ok(());
+        }
         Install::Other => {
             let exe = crate::relay::current_exe()?;
             println!("{} wasn't installed in a way browse can update.", exe.display());
@@ -735,6 +753,7 @@ pub fn pending_notice() -> Option<(String, String)> {
     let command = match install() {
         Install::Binary(_) | Install::Global(_) if mode == Mode::Notify => "browse update".to_owned(),
         Install::Runner(runner) if mode != Mode::Off => format!("{} install", runner.run(dist_tag(VERSION))),
+        Install::Pacman(pacman) if mode != Mode::Off => format!("yay -Syu {}", pacman.package),
         _ => return None,
     };
     let latest = state().get("latest")?.as_str()?.to_owned();
@@ -785,23 +804,6 @@ pub fn status_json() -> Value {
     status
 }
 
-/// Milliseconds since the epoch as ISO 8601 UTC.
-fn iso(ms: u64) -> String {
-    let (days, rest) = ((ms / 86_400_000) as i64, ms % 86_400_000);
-    // Howard Hinnant's civil_from_days.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    let (h, m, s, milli) = (rest / 3_600_000, rest / 60_000 % 60, rest / 1000 % 60, rest % 1000);
-    format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}.{milli:03}Z")
-}
-
 pub fn describe_mode(mode: Mode) -> &'static str {
     match mode {
         Mode::On => "automatic",
@@ -813,9 +815,14 @@ pub fn describe_mode(mode: Mode) -> &'static str {
 pub fn describe() -> String {
     let install = install();
     let state = state();
+    let exe = crate::relay::current_exe().unwrap_or_else(|_| "browse".into());
+    describe_for(&install, &state, effective_mode(), &exe)
+}
+
+fn describe_for(install: &Install, state: &Value, mode: Mode, exe: &Path) -> String {
     let latest = state.get("latest").and_then(Value::as_str).filter(|l| *l != VERSION);
     let tag = dist_tag(VERSION);
-    let source = match &install {
+    let source = match install {
         Install::Runner(runner) => {
             let mut line = format!("{} resolves {PACKAGE} itself, so it doesn't update", runner.name().replace('-', " "));
             if let Some(latest) = latest {
@@ -824,43 +831,65 @@ pub fn describe() -> String {
             line.push_str(&format!("; for automatic updates run `{} install` or `{}`", runner.run(tag), runner.global_words(tag)));
             return line;
         }
+        Install::Pacman(pacman) => {
+            let mut line = format!("managed by pacman ({})", pacman.package);
+            if let Some(latest) = latest {
+                line.push_str(&format!(" ({latest} is out)"));
+            }
+            line.push_str(&format!("; update with your AUR helper (`yay -Syu {}` or `paru -Syu {}`)", pacman.package, pacman.package));
+            return line;
+        }
         Install::Checkout => return "a build from a checkout; it doesn't update itself".into(),
         Install::Other => {
-            let exe = crate::relay::current_exe().unwrap_or_else(|_| "browse".into());
-            return format!("not installed in a way that updates; {}", switch_hint(&exe));
+            return format!("not installed in a way that updates; {}", switch_hint(exe));
         }
         Install::Global(global) => format!("{} {PACKAGE}@{tag}", global.manager.name()),
         Install::Binary(_) => format!("{} channel", channel()),
     };
-    let mut line = format!("{} ({source})", describe_mode(effective_mode()));
+    let mut line = format!("{} ({source})", describe_mode(mode));
     if let Some(latest) = latest {
         line.push_str(&format!(", {latest} available"));
     }
     if let Some(error) = state.get("lastError").and_then(|e| e.get("message")).and_then(Value::as_str) {
         line.push_str(&format!(", last attempt failed: {error}"));
-    } else if let Some(failed) = check_failure(&state) {
+    } else if let Some(failed) = check_failure(state) {
         line.push_str(&format!(", last check failed: {failed}"));
     }
     line
 }
 
-fn fingerprint(file: &Path) -> Option<(u64, SystemTime)> {
-    let meta = std::fs::metadata(file).ok()?;
-    Some((meta.len(), meta.modified().ok()?))
+/// A file's size, modification time and (on Unix) inode: a package manager that extracts a new file in its place
+/// changes the inode even if it keeps the size and the packaged timestamp.
+type Print = (u64, SystemTime, u64);
+
+/// `None` until it is an executable file: pacman makes the file it extracts executable last, and a probe before that
+/// would fail with the final fingerprint and never be tried again.
+fn fingerprint(file: &Path) -> Option<Print> {
+    let meta = std::fs::metadata(file).ok().filter(std::fs::Metadata::is_file)?;
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::mode(&meta) & 0o111 == 0 {
+        return None;
+    }
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let inode = 0;
+    Some((meta.len(), meta.modified().ok()?, inode))
 }
 
 /// The relay's updater: checks this install's channel at launch and hourly in its own thread, in every mode, and in
 /// "on" mode installs what it finds (a package manager's install only while nothing is using the browser, as they replace
 /// the package in steps). `replacement` says when the executable on disk is no longer the one this relay runs (this
-/// updater's install, `browse update`, or a package manager run by hand) and can take over. A package runner's relay
-/// only checks, for the notice.
+/// updater's install, `browse update`, or a package manager run by hand, pacman included) and can take over. A package
+/// runner's relay only checks, for the notice.
 pub struct Updater {
     install: Install,
-    /// Whether this relay can install and restart: a self-updating install whose executable resolved at launch.
-    updates: bool,
-    started: Option<(u64, SystemTime)>,
+    /// Whether this relay can restart onto a newer executable on disk: a self-updating install whose executable resolved
+    /// at launch, or a pacman install's binary.
+    restarts: bool,
+    started: Option<Print>,
     /// The last changed file asked its version, and whether it can replace this relay.
-    seen: Option<((u64, SystemTime), bool)>,
+    seen: Option<(Print, bool)>,
     installing: Arc<AtomicBool>,
 }
 
@@ -885,6 +914,7 @@ impl Updater {
         // An install whose executable can't be found still checks in; it just doesn't install or restart.
         let executable = install.executable();
         let updates = matches!(install, Install::Binary(_) | Install::Global(_)) && executable.is_some();
+        let restarts = install.restarts_onto_new_builds();
         let started = executable.as_deref().and_then(fingerprint);
         let interval = std::env::var("OPENCODE_BROWSER_AUTO_UPDATE_INTERVAL_MS")
             .ok()
@@ -894,12 +924,12 @@ impl Updater {
             .min(HOUR);
         let installing = Arc::new(AtomicBool::new(false));
         let worker = Worker { install: install.clone(), updates, interval, idle, installing: installing.clone(), checked: None, failed: None };
-        Some((Updater { install, updates, started, seen: None, installing }, worker))
+        Some((Updater { install, restarts, started, seen: None, installing }, worker))
     }
 
     /// The executable to restart the relay with, once a different, working build replaced this relay's on disk.
     pub fn replacement(&mut self) -> Option<PathBuf> {
-        if !self.updates || self.installing.load(Ordering::SeqCst) {
+        if !self.restarts || self.installing.load(Ordering::SeqCst) {
             return None;
         }
         let file = self.install.executable()?;
@@ -1062,7 +1092,7 @@ fn record_check(found: Option<&str>) -> anyhow::Result<()> {
 fn record_failure(version: &str, error: &anyhow::Error) {
     let state = state();
     let previous = (state.pointer("/lastError/version").and_then(Value::as_str) == Some(version)).then(|| state.pointer("/lastError/attempts").and_then(Value::as_u64)).flatten();
-    let at = iso(now_ms());
+    let at = now_iso();
     let _ = update_state(|s| s["lastError"] = json!({ "message": format!("{error:#}"), "version": version, "at": at, "attempts": previous.unwrap_or(0) + 1 }));
 }
 
@@ -1137,6 +1167,7 @@ mod tests {
             (Install::Runner(Runner::Bunx), "bunx"),
             (Install::Runner(Runner::PnpmDlx), "pnpm-dlx"),
             (Install::Runner(Runner::YarnDlx), "yarn-dlx"),
+            (Install::Pacman(crate::method::Pacman { binary: "/usr/bin/browse".into(), package: "opencode-browse-bin".into() }), "pacman"),
             (Install::Other, "other"),
             (Install::Checkout, "cli"),
         ];
@@ -1202,11 +1233,63 @@ mod tests {
         assert!(super::Updater::new(Install::Checkout, idle()).is_none());
         let (mut other, worker) = super::Updater::new(Install::Other, idle()).unwrap();
         assert!(!worker.updates && other.replacement().is_none());
+        let pacman = Install::Pacman(crate::method::Pacman { binary: "/usr/bin/browse".into(), package: "opencode-browse-bin".into() });
+        let (pacman_updater, pacman_worker) = super::Updater::new(pacman.clone(), idle()).unwrap();
+        assert!(!pacman_worker.updates, "pacman installs never self-update");
+        assert!(pacman_updater.restarts, "but a relay browse started restarts onto the binary pacman replaced");
+        let described = super::describe_for(&pacman, &serde_json::json!({ "latest": "9.9.9" }), Mode::On, std::path::Path::new("/usr/bin/browse"));
+        assert!(described.contains("managed by pacman (opencode-browse-bin)"));
+        assert!(described.contains("9.9.9 is out"));
+        assert!(described.contains("yay -Syu opencode-browse-bin"));
+        assert!(described.contains("paru -Syu opencode-browse-bin"));
         let lost = Install::Global(Global { package: "/nowhere/@opencode/browse".into(), platform: "browse-linux-x64".into(), manager: Manager::Npm { prefix: "/nowhere".into() }, launcher: crate::method::Launcher::default() });
         assert!(lost.executable().is_none());
         let (mut updater, worker) = super::Updater::new(lost, idle()).unwrap();
         assert!(!worker.updates, "no executable: check only");
         assert!(updater.replacement().is_none());
+    }
+
+    /// A pacman upgrade extracts a new /usr/bin/browse in place, keeping the packaged timestamp, and makes it executable
+    /// last. The relay restarts onto it once it is executable and reports another version, and never onto a file that
+    /// reports this one. Every file stays open, as a running relay keeps its own, so no inode is reused.
+    #[cfg(unix)]
+    #[test]
+    fn a_pacman_relay_restarts_onto_the_upgraded_binary() {
+        let dir = std::env::temp_dir().join(format!("browse-update-test-pacman-{}", crate::session::random_u64()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let binary = dir.join("browse");
+        let shell = |script: &str, args: &[&str]| {
+            // From a child process, so this process never holds a writable fd that another test's `fork()` could
+            // inherit and turn an exec of the script into ETXTBSY.
+            let status = std::process::Command::new("/bin/sh").args(["-c", script, "sh"]).args(args).status().unwrap();
+            assert!(status.success());
+        };
+        let path = binary.to_str().unwrap();
+        // The same size as this version's file, so only the inode tells them apart.
+        let other = "9".repeat(super::VERSION.len());
+        let mut held = Vec::new();
+        let mut replace = |version: &str, mode: &str| {
+            shell(r#"printf '#!/bin/sh\necho "%s"\n' "$1" > "$2.new" && chmod "$3" "$2.new" && mv "$2.new" "$2""#, &[version, path, mode]);
+            let file = std::fs::File::open(&binary).unwrap();
+            if let Some(first) = held.first() {
+                let first: &std::fs::File = first;
+                file.set_modified(first.metadata().unwrap().modified().unwrap()).unwrap();
+            }
+            held.push(file);
+        };
+        replace(super::VERSION, "755");
+        let pacman = Install::Pacman(crate::method::Pacman { binary: binary.clone(), package: "opencode-browse-bin".into() });
+        let (mut updater, worker) = super::Updater::new(pacman, std::sync::Arc::new(|| true)).unwrap();
+        assert!(!worker.updates, "pacman installs never self-update");
+        assert_eq!(updater.replacement(), None, "unchanged on disk");
+        replace(super::VERSION, "755");
+        assert_eq!(updater.replacement(), None, "replaced, but by this version");
+        replace(&other, "600");
+        assert_eq!(updater.replacement(), None, "not executable yet");
+        shell(r#"chmod 755 "$1""#, &[path]);
+        assert_eq!(updater.replacement(), Some(binary));
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

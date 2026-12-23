@@ -89,7 +89,7 @@ impl Tool for PdfTool {
                 "type": "object",
                 "properties": {
                     "tab": tab_schema(),
-                    "path": { "type": "string", "description": "Where to save it: absolute inside the file roots (in a private folder you own, not directly in a shared temp folder), or relative (saved in a private folder in the first root). Replaces an existing file." },
+                    "path": { "type": "string", "description": "Where to save it: absolute inside the file roots (in a private folder you own, not directly in a shared temp folder; no group/world-writable folders on the way, and a group/world-writable root needs the sticky bit), or relative (saved in a private folder in the first root). Replaces an existing file." },
                     "format": { "type": "string", "enum": PAPER.iter().map(|(name, _)| *name).collect::<Vec<_>>(), "description": "Paper size (default Letter)." },
                     "width": inches("Paper width, with height, instead of format."),
                     "height": inches("Paper height, with width, instead of format."),
@@ -119,12 +119,20 @@ impl Tool for PdfTool {
                     bail_user!("{LAB_OFF}");
                 }
                 let options = options(&args)?;
-                let Some(raw) = arg_str(&args, "path")? else { bail_user!("pass path: where to save the PDF") };
-                let path = files::output_path(&ctx.file_roots, raw, "pdf path")?;
+                let Some(raw) = arg_str(&args, "path")?.map(str::to_string) else { bail_user!("pass path: where to save the PDF") };
+                let roots = ctx.file_roots.clone();
+                let path = tokio::task::spawn_blocking(move || files::output_path(&roots, &raw, "pdf path"))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("pdf path check failed: {e}"))??;
                 let driver = ctx.browser.tab_driver(tab).await?;
                 let bytes = driver.print_pdf(options).await?;
-                files::write(&ctx.file_roots, &path, &bytes, "pdf path")?;
-                crate::json_output(&json!({ "path": path, "bytes": bytes.len() }))
+                let len = bytes.len();
+                let roots = ctx.file_roots.clone();
+                let write_path = path.clone();
+                tokio::task::spawn_blocking(move || files::write(&roots, &write_path, &bytes, "pdf path"))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("pdf write failed: {e}"))??;
+                crate::json_output(&json!({ "path": path, "bytes": len }))
             }
             .await,
         )

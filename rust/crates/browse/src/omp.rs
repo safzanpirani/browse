@@ -174,7 +174,7 @@ pub fn install(paths: &Paths, executable: &Path, browsers: &[(String, String)], 
     if let Some(file) = mcp_config {
         manifest["mcpConfig"] = json!(file);
     }
-    crate::update::write_private(manifest_file, format!("{manifest:#}\n").as_bytes())?;
+    browse_core::files::write_private(manifest_file, format!("{manifest:#}\n").as_bytes())?;
     Ok(lines)
 }
 

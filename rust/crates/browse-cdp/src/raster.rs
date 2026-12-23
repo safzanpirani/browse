@@ -1,4 +1,5 @@
-//! Screenshots of regions inside the viewport, taken without a `Page.captureScreenshot` clip.
+//! CDP screenshot capture: nudge-backed `Page.captureScreenshot`, tiled stitching for oversized areas, and
+//! on-screen region cropping taken without a CDP clip.
 //!
 //! Chrome applies a clip by resizing the tab's view to the clip for the length of the capture, which a tab the user is
 //! looking at shows as the page shrinking into its top-left corner. A region on screen is therefore taken from a
@@ -6,7 +7,16 @@
 //! of a PNG of the viewport, scaled and encoded here.
 
 use browse_core::image::{Rgba, decode_png, encode_png, image_size, resample};
-use browse_core::{DriverError, DriverResult, Image, ImageFormat};
+use std::time::Duration;
+
+use base64::Engine;
+use browse_core::{
+    CallOptions, DriverError, DriverResult, Evaluated, Image, ImageFormat, Realm, Returns, Screenshot, ScreenshotArea, TabDriver, Viewport, World,
+};
+use serde_json::{Value, json};
+
+use crate::CdpTabDriver;
+use crate::wire::map_cdp_error;
 
 /// A region to capture and the viewport it lies in, both in device-independent pixels relative to the viewport's
 /// top-left corner.
@@ -115,6 +125,231 @@ pub(crate) fn cut(png: Vec<u8>, shot: &OnScreen, format: ImageFormat, quality: O
             format: ImageFormat::Png,
             note: Some("returned as PNG (asked for webp)".into()),
         }),
+    }
+}
+
+const TILE_SIDE: f64 = 4_096.0;
+const MAX_TILED_PIXELS: u64 = 16 * 1024 * 1024;
+
+impl CdpTabDriver {
+    async fn capture_raw(
+        &self,
+        format: ImageFormat,
+        quality: Option<i64>,
+        clip: Option<(f64, f64, f64, f64, f64)>,
+        beyond: bool,
+    ) -> DriverResult<Vec<u8>> {
+        let mut params = json!({
+            "format": format.name(),
+            "captureBeyondViewport": beyond,
+            "fromSurface": true,
+        });
+        if let Some((x, y, width, height, scale)) = clip {
+            params["clip"] = json!({ "x": x, "y": y, "width": width, "height": height, "scale": scale });
+        }
+        if format == ImageFormat::Png {
+            // Chrome trades PNG size for encode time; only Chrome's PNG encoder reads this flag.
+            params["optimizeForSpeed"] = json!(true);
+        } else {
+            params["quality"] = json!(quality.unwrap_or(80));
+        }
+        // A background/occluded tab's screenshot can wait for a compositor frame that never comes; tiny JPEG
+        // screenshots nudge Chromium to paint one.
+        let mut nudge = params.clone();
+        nudge["format"] = json!("jpeg");
+        nudge["quality"] = json!(1);
+        if let Some(object) = nudge.as_object_mut() {
+            object.remove("optimizeForSpeed");
+            if object.contains_key("clip") {
+                object.remove("captureBeyondViewport");
+            }
+        }
+        let cdp = self.shared.cdp.clone();
+        // The nudge sends live in a JoinSet: dropping this future (as the select below does when the capture
+        // finishes first) aborts every nudge still pending, so no stray screenshots outlive the capture.
+        let mut tasks = tokio::task::JoinSet::new();
+        let nudges = async move {
+            for delay in [600u64, 1_000, 1_500, 2_000, 3_000, 5_000, 8_000] {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                let cdp = cdp.clone();
+                let nudge = nudge.clone();
+                tasks.spawn(async move {
+                    let _ = cdp.send("Page.captureScreenshot", nudge, None).await;
+                });
+                while tasks.try_join_next().is_some() {}
+            }
+            std::future::pending::<()>().await;
+        };
+        let result = tokio::select! {
+            res = self.shared.cdp.send("Page.captureScreenshot", params, None) => res.map_err(map_cdp_error)?,
+            _ = nudges => unreachable!(),
+        };
+        let data = result
+            .get("data")
+            .and_then(Value::as_str)
+            .ok_or_else(|| DriverError::Protocol("Chrome returned no image".into()))?
+            .to_string();
+        tokio::task::spawn_blocking(move || {
+            base64::engine::general_purpose::STANDARD
+                .decode(&data)
+                .map_err(|error| DriverError::Protocol(format!("invalid screenshot image data: {error}")))
+        })
+        .await
+        .map_err(|error| DriverError::Protocol(format!("screenshot decode task failed: {error}")))?
+    }
+
+    async fn capture_tiled(&self, x: f64, y: f64, width: f64, height: f64, scale: f64) -> DriverResult<Vec<u8>> {
+        let dpr = self.viewport().await?.device_pixel_ratio;
+        let per_css = scale * dpr;
+        let total_width = (width * per_css).round() as u64;
+        let total_height = (height * per_css).round() as u64;
+        if total_width * total_height > MAX_TILED_PIXELS {
+            return Err(DriverError::Refused("too large to stitch (over 16 megapixels)".into()));
+        }
+        let strip = (TILE_SIDE / per_css).floor().max(1.0);
+        let expected_width = total_width as u32;
+        let mut raw_tiles = Vec::new();
+        let mut offset = 0.0;
+        while offset < height {
+            let part = strip.min(height - offset);
+            let left = x.round();
+            let top = (y + offset).round();
+            let tw = width.round().max(1.0);
+            let th = part.round().max(1.0);
+            let png_bytes = self
+                .capture_raw(ImageFormat::Png, None, Some((left, top, tw, th, scale)), true)
+                .await?;
+            raw_tiles.push(png_bytes);
+            offset += part;
+        }
+        tokio::task::spawn_blocking(move || -> DriverResult<Vec<u8>> {
+            let mut rgba = Vec::new();
+            let mut stitched_height = 0u32;
+            for png_bytes in raw_tiles {
+                let tile = browse_core::image::decode_png(&png_bytes)?;
+                if tile.width != expected_width {
+                    return Err(DriverError::Protocol("tiles came back with different widths".into()));
+                }
+                stitched_height += tile.height;
+                rgba.extend_from_slice(&tile.data);
+            }
+            browse_core::image::encode_png(&browse_core::image::Rgba { width: expected_width, height: stitched_height, data: rgba })
+        })
+        .await
+        .map_err(|error| DriverError::Protocol(format!("tiled screenshot stitch failed: {error}")))?
+    }
+
+    /// The viewport a screenshot rasterizes: a background tab can report the emulated visual viewport while it is still
+    /// laid out, and drawn, at its layout size.
+    async fn surface(&self) -> DriverResult<Viewport> {
+        let mut viewport = self.viewport().await?;
+        if let Some(width) = viewport.layout_width.filter(|w| *w > 0.0) {
+            viewport.width = width;
+        }
+        if let Some(height) = viewport.layout_height.filter(|h| *h > 0.0) {
+            viewport.height = height;
+        }
+        Ok(viewport)
+    }
+
+    /// Takes the scroll position and size from the page itself: `Page.getLayoutMetrics` can lag behind a background
+    /// tab's. Best effort and bounded, so a blocked isolated world can't stall the shot.
+    async fn live_position(&self, viewport: &mut Viewport) {
+        const LIVE: &str = r#"(() => {
+  const de = document.documentElement;
+  const root = document.compatMode === 'BackCompat' ? document.body : de;
+  const se = document.scrollingElement || root;
+  const finite = (value) => typeof value === "number" && Number.isFinite(value);
+  const width = root?.clientWidth || window.innerWidth;
+  const height = root?.clientHeight || window.innerHeight;
+  return {
+    pageX: finite(window.scrollX) ? window.scrollX : (se ? se.scrollLeft : 0),
+    pageY: finite(window.scrollY) ? window.scrollY : (se ? se.scrollTop : 0),
+    width: width,
+    height: height,
+  };
+})()"#;
+        let read = async {
+            let frame = self.frames().await.ok()?.into_iter().next()?;
+            let options = CallOptions { returns: Returns::Json, await_promise: false, user_activation: false };
+            match self.evaluate(&Realm { frame: frame.id, world: World::Isolated }, LIVE, options).await {
+                Ok(Ok(Evaluated::Json(live))) => Some(live),
+                _ => None,
+            }
+        };
+        let Ok(Some(live)) = tokio::time::timeout(Duration::from_secs(2), read).await else { return };
+        let number = |key: &str| live.get(key).and_then(Value::as_f64).filter(|n| n.is_finite());
+        for (key, field) in [("width", &mut viewport.width), ("height", &mut viewport.height)] {
+            if let Some(value) = number(key).filter(|n| *n > 0.0) {
+                *field = value;
+            }
+        }
+        for (key, field) in [("pageX", &mut viewport.page_x), ("pageY", &mut viewport.page_y)] {
+            if let Some(value) = number(key) {
+                *field = value;
+            }
+        }
+    }
+
+    pub(crate) async fn take_screenshot(&self, shot: Screenshot) -> DriverResult<Image> {
+        let (clip, beyond) = match shot.area {
+            ScreenshotArea::Viewport => (None, false),
+            ScreenshotArea::Clip { rect, beyond_viewport } => (
+                Some((rect.x, rect.y, rect.width, rect.height, shot.scale)),
+                beyond_viewport,
+            ),
+        };
+        if let Some((x, y, width, height, scale)) = clip
+            && !beyond
+        {
+            // A clip makes Chrome resize the tab's view to it while capturing, so a region on screen is
+            // taken from a capture of the whole viewport, without a clip.
+            let mut viewport = self.surface().await?;
+            let zoom = viewport.page_zoom;
+            // A viewport-sized crop always starts at the surface origin; only a subregion needs the live scroll position.
+            let whole = width == (viewport.width * zoom).round() && height == (viewport.height * zoom).round();
+            if !whole {
+                self.live_position(&mut viewport).await;
+            }
+            let on_screen = OnScreen {
+                region: if whole { (0.0, 0.0, width, height) } else { (x - viewport.page_x * zoom, y - viewport.page_y * zoom, width, height) },
+                viewport: (viewport.width * zoom, viewport.height * zoom),
+                ratio: viewport.device_pixel_ratio,
+                scale,
+            };
+            // The whole viewport at native resolution is Chrome's own image, in the format asked for, unless
+            // scrollbars make the capture larger than the region.
+            if shot.format != ImageFormat::Png && on_screen.is_whole(on_screen.expected_whole()) {
+                let bytes = self.capture_raw(shot.format, shot.quality, None, false).await?;
+                if as_is(&bytes, &on_screen) {
+                    return Ok(Image { bytes, format: shot.format, note: None });
+                }
+            }
+            let png = self.capture_raw(ImageFormat::Png, None, None, false).await?;
+            let format = shot.format;
+            let quality = shot.quality;
+            return tokio::task::spawn_blocking(move || cut(png, &on_screen, format, quality))
+                .await
+                .map_err(|error| DriverError::Protocol(format!("screenshot crop failed: {error}")))?;
+        }
+        match self.capture_raw(shot.format, shot.quality, clip, beyond).await {
+            Ok(bytes) => Ok(Image { bytes, format: shot.format, note: None }),
+            Err(DriverError::Protocol(message))
+                if beyond
+                    && message.contains("Unable to capture screenshot")
+                    && let Some((x, y, w, h, s)) = clip =>
+            {
+                let stitched = self.capture_tiled(x, y, w, h, s).await.map_err(|error| {
+                    DriverError::Protocol(format!(
+                        "Chrome couldn't capture this screenshot ({message}; in tiles: {error}). Capture a clip or an element instead."
+                    ))
+                })?;
+                let note = (shot.format != ImageFormat::Png)
+                    .then(|| format!("taken in tiles and returned as PNG (asked for {})", shot.format.name()));
+                Ok(Image { bytes: stitched, format: ImageFormat::Png, note })
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 

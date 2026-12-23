@@ -1,16 +1,16 @@
 //! The per-tab WebDriver BiDi driver: frame tree, document ids, navigation lifecycle, dialogs, script and refs.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::BuildHasher;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use browse_core::{
     Arg, CallOptions, CaptureDriver, CloseReason, Dialog, DialogKind, DocumentId, DragOutcome, DriverError,
-    DriverResult, Emulation, Eval, FileChooser, FileChooserArm, Frame, FrameId, Image, ImageFormat, KeyEvent, LoadState, Modifiers,
-    NavigationError, NavigationErrorKind, NavigationId, PageEvent, PointerEvent, PointerStep, Realm, Receiver,
+    DriverResult, Emulation, Eval, Frame, FrameId, Image, ImageFormat, KeyEvent, LoadState, Modifiers,
+    NavigationError, NavigationErrorKind, NavigationId, NetQuiet, NetQuietDisarm, PageEvent, PointerEvent, PointerStep, Realm, Receiver,
     RemoteRef, Screenshot, ScreenshotArea, TabDriver, TargetId, Viewport, World,
 };
 use serde_json::{Value, json};
@@ -38,13 +38,14 @@ const IDLE_STALE_REQUEST: Duration = Duration::from_secs(30);
 const RELEASE_TIMEOUT: Duration = Duration::from_millis(400);
 const CACHE_RESTORE: Duration = Duration::from_secs(10);
 
-fn next_document() -> DocumentId {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    DocumentId(NEXT.fetch_add(1, Ordering::Relaxed))
-}
-
 pub(crate) fn str_of<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+/// A random value for a name page code must not be able to predict: `RandomState` seeds itself from the system's
+/// randomness, and each instance differs from the last.
+fn session_nonce() -> u64 {
+    std::collections::hash_map::RandomState::new().hash_one(0u8)
 }
 
 /// Firefox shows failed loads as `about:neterror?e=...&u=<url>`; the frame's URL is the one that failed.
@@ -80,11 +81,6 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn is_fragment_change(current: &str, next: &str) -> bool {
-    let base = |url: &str| url.split('#').next().unwrap_or("").to_string();
-    next.contains('#') && !current.is_empty() && base(current) == base(next)
-}
-
 /// A bounded set of recently seen navigation ids.
 #[derive(Default)]
 pub(crate) struct Recent(VecDeque<String>);
@@ -118,7 +114,7 @@ pub(crate) struct FrameEntry {
 impl FrameEntry {
     fn new(id: FrameId, parent: Option<FrameId>, url: String) -> Self {
         FrameEntry {
-            frame: Frame { id, parent, url, name: String::new(), document: next_document() },
+            frame: Frame { id, parent, url, name: String::new(), document: DocumentId::next() },
             realm_epoch: 0,
             pending: None,
             navigation: None,
@@ -150,6 +146,7 @@ pub(crate) struct State {
     pub frame_elements: HashMap<(FrameId, DocumentId), HashMap<FrameId, String>>,
     inflight: HashMap<String, Instant>,
     idle: Idle,
+    net: crate::quiet::NetActivity,
 }
 
 impl State {
@@ -183,6 +180,10 @@ impl State {
 pub(crate) struct Shared {
     pub transport: Arc<dyn BiDiTransport>,
     pub top: FrameId,
+    /// The per-driver property name on `globalThis` holding the watchdog's document tag. Random, so page code
+    /// can't install a setter (or a same-named own property) for it in advance, and defined with
+    /// `Object.defineProperty` so a page's prototype setter never runs even if it guessed the name.
+    document_tag: String,
     pub state: Mutex<State>,
     events: broadcast::Sender<PageEvent>,
     /// Bumped on every frame, document, realm or close change; script calls race it.
@@ -190,6 +191,8 @@ pub(crate) struct Shared {
     pub input: Mutex<crate::input::InputState>,
     pub network: tokio::sync::Mutex<crate::capture::NetworkSubscriptions>,
     subscription: Mutex<Option<String>>,
+    /// Bumped when a counted request finishes, the top document commits or the tab closes: wakes `network_quiet`.
+    net_wake: watch::Sender<u64>,
 }
 
 impl Shared {
@@ -205,9 +208,18 @@ impl Shared {
         self.changed.send_modify(|n| *n = n.wrapping_add(1));
     }
 
+    fn wake_net(&self) {
+        self.net_wake.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
     /// Whether `context` is this tab's top-level context or one of its frames.
     pub(crate) fn belongs(&self, context: &str) -> bool {
         self.top.as_str() == context || self.state.lock().unwrap().frames.contains_key(&FrameId::from(context))
+    }
+
+    /// Whether this tab currently has any child frames (iframes).
+    pub(crate) fn has_child_frames(&self) -> bool {
+        self.state.lock().unwrap().frames.len() > 1
     }
 
     pub(crate) fn closed(&self) -> Option<CloseReason> {
@@ -308,21 +320,7 @@ impl Shared {
 
     fn ordered_frames(&self) -> Vec<Frame> {
         let state = self.state.lock().unwrap();
-        let mut out = Vec::new();
-        let mut queue = vec![self.top.clone()];
-        let mut seen = HashSet::new();
-        while let Some(id) = queue.pop() {
-            if !seen.insert(id.clone()) {
-                continue;
-            }
-            if let Some(entry) = state.frames.get(&id) {
-                out.push(entry.frame.clone());
-                let mut children = state.children(&id);
-                children.reverse();
-                queue.extend(children);
-            }
-        }
-        out
+        browse_core::order_frames(&state.frames, self.top.clone(), |e| e.frame.parent.as_ref(), |e| e.frame.clone())
     }
 
     fn close(&self, reason: CloseReason) {
@@ -335,6 +333,7 @@ impl Shared {
         }
         self.emit(PageEvent::Closed(reason));
         self.bump();
+        self.wake_net();
     }
 
     fn handle(self: &Arc<Self>, event: BiDiEvent) {
@@ -430,7 +429,7 @@ impl Shared {
                     }
                     let children = state.children(&context);
                     let Some(entry) = state.frames.get_mut(&context) else { return };
-                    entry.frame.document = next_document();
+                    entry.frame.document = DocumentId::next();
                     entry.frame.url = url.clone();
                     entry.navigation = navigation.clone();
                     entry.pending = None;
@@ -438,8 +437,15 @@ impl Shared {
                     for child in &children {
                         state.remove_tree(child);
                     }
+                    if context == self.top {
+                        state.net.committed(Instant::now());
+                    }
                     (document, children)
                 };
+                if context == self.top {
+                    self.input.lock().unwrap().clear_viewport();
+                    self.wake_net();
+                }
                 tokio::spawn(self.clone().mark(context.clone(), document));
                 for child in children {
                     self.emit(PageEvent::FrameDetached(child));
@@ -511,7 +517,9 @@ impl Shared {
             "browsingContext.userPromptClosed" => {
                 {
                     let mut state = self.state.lock().unwrap();
-                    if !state.frames.contains_key(&context) || state.dialog.take().is_none() {
+                    // Firefox reports the close after contextDestroyed when the prompt's frame was removed.
+                    let ours = state.frames.contains_key(&context) || state.dialog.as_ref() == Some(&context);
+                    if !ours || state.dialog.take().is_none() {
                         return;
                     }
                 }
@@ -540,25 +548,39 @@ impl Shared {
                 let id = str_of(&params["request"], "request").to_string();
                 let mut state = self.state.lock().unwrap();
                 if state.frames.contains_key(&context) && !id.is_empty() {
+                    state.net.started(&id, str_of(&params["request"], "destination"), Instant::now());
                     state.inflight.insert(id, Instant::now());
                 }
             }
             "network.responseCompleted" | "network.fetchError" => {
                 let id = str_of(&params["request"], "request");
-                self.state.lock().unwrap().inflight.remove(id);
+                let counted = {
+                    let mut state = self.state.lock().unwrap();
+                    state.inflight.remove(id);
+                    state.net.finished(id, Instant::now())
+                };
+                if counted {
+                    self.wake_net();
+                }
             }
             _ => {}
         }
     }
 
-    /// Tags a committed document in browse's sandbox, so the watchdog can tell it from its successor.
+    /// Tags a committed document in browse's sandbox, so the watchdog can tell it from its successor. The tag lives
+    /// under a random own property, defined (not assigned) so a page's `window` setter for the old fixed name never
+    /// runs and the property is invisible to `for (k in window)`.
     async fn mark(self: Arc<Self>, frame: FrameId, document: DocumentId) {
         let _ = tokio::time::timeout(
             Duration::from_secs(2),
             self.transport.send(
                 "script.evaluate",
                 json!({
-                    "expression": format!("globalThis.__browseDocument = {}; 0", document.0),
+                    "expression": format!(
+                        "Object.defineProperty(globalThis, \"{tag}\", {{ value: {document}, enumerable: false, writable: true, configurable: true }}); 0",
+                        tag = self.document_tag,
+                        document = document.0,
+                    ),
                     "target": value::target(&frame, World::Isolated),
                     "awaitPromise": false,
                     "resultOwnership": "none",
@@ -588,7 +610,10 @@ impl Shared {
             let probe = self.transport.send(
                 "script.evaluate",
                 json!({
-                    "expression": "[location.href, document.readyState, globalThis.__browseDocument ?? null]",
+                    "expression": format!(
+                        "[location.href, document.readyState, Object.getOwnPropertyDescriptor(globalThis, \"{tag}\")?.value ?? null]",
+                        tag = self.document_tag,
+                    ),
                     "target": value::target(&frame, World::Isolated),
                     "awaitPromise": false,
                     "resultOwnership": "none",
@@ -617,7 +642,7 @@ impl Shared {
             if entry.pending.as_ref().map(|(pending, _)| pending) != Some(&navigation) {
                 return;
             }
-            entry.frame.document = next_document();
+            entry.frame.document = DocumentId::next();
             entry.frame.url = href.clone();
             entry.navigation = Some(navigation.clone());
             entry.pending = None;
@@ -745,12 +770,14 @@ impl BiDiTabDriver {
         let shared = Arc::new(Shared {
             transport,
             top,
+            document_tag: format!("__browseDocument_{:016x}", session_nonce()),
             state: Mutex::new(state),
             events,
             changed,
             input: Mutex::new(crate::input::InputState::default()),
             network: tokio::sync::Mutex::new(crate::capture::NetworkSubscriptions::default()),
             subscription: Mutex::new(subscription),
+            net_wake: watch::channel(0).0,
         });
         let initial: Vec<(FrameId, DocumentId)> =
             shared.state.lock().unwrap().frames.values().map(|e| (e.frame.id.clone(), e.frame.document)).collect();
@@ -872,7 +899,7 @@ impl TabDriver for BiDiTabDriver {
         if url.trim_start().get(..11).is_some_and(|scheme| scheme.eq_ignore_ascii_case("javascript:")) {
             return Err(DriverError::Refused("browse blocked navigate to a javascript: URL: run script with the evaluate tool instead".into()));
         }
-        let fragment = is_fragment_change(&self.shared.top_url(), url);
+        let fragment = browse_core::is_fragment_change(&self.shared.top_url(), url);
         let mut events = self.shared.transport.events();
         let result = self
             .shared
@@ -1129,12 +1156,20 @@ impl TabDriver for BiDiTabDriver {
 
     async fn content_frame(&self, node: &RemoteRef) -> DriverResult<Option<FrameId>> {
         let (document, epoch) = self.shared.document_of(&node.frame)?;
-        let this = value::checked_token(node, &node.frame, document)?.reference();
+        let token = value::checked_token(node, &node.frame, document)?;
+        // A node's sharedId names it in every realm of its document, so read the frame through browse's sandbox
+        // rather than running the call in the page's own world (where page code could see or hook it). Any other
+        // ref's handle only exists in the realm that returned it, so it keeps the ref's world.
+        let world = match &token {
+            Token::Node { .. } => World::Isolated,
+            Token::Object { .. } => node.world,
+        };
+        let this = token.reference();
         let params = json!({
             "functionDeclaration": "function () { return this.contentWindow; }",
             "this": this,
             "arguments": [],
-            "target": value::target(&node.frame, node.world),
+            "target": value::target(&node.frame, world),
             "awaitPromise": false,
             "resultOwnership": "none",
             "serializationOptions": { "maxObjectDepth": 0, "maxDomDepth": 0 },
@@ -1145,20 +1180,6 @@ impl TabDriver for BiDiTabDriver {
             return Ok(None);
         }
         Ok(window.pointer("/value/context").and_then(Value::as_str).map(FrameId::from))
-    }
-
-    fn prepare_file_chooser_interception(&self) -> FileChooserArm {
-        FileChooserArm(0)
-    }
-
-    async fn arm_file_chooser_interception(&self, _arm: FileChooserArm) -> DriverResult<()> {
-        Err(DriverError::Unsupported("file chooser interception"))
-    }
-
-    async fn disarm_file_chooser_interception(&self, _arm: FileChooserArm) {}
-
-    async fn take_file_chooser(&self, _timeout: Duration) -> DriverResult<Option<FileChooser>> {
-        Err(DriverError::Unsupported("file chooser interception"))
     }
 
     async fn set_files(&self, input: &RemoteRef, paths: &[PathBuf]) -> DriverResult<()> {
@@ -1216,7 +1237,7 @@ impl TabDriver for BiDiTabDriver {
             }
             Err(error) if error.code() == Some("no such alert") => {
                 self.shared.state.lock().unwrap().dialog = None;
-                Err(DriverError::Protocol("no dialog is open".into()))
+                Err(DriverError::NoDialog)
             }
             Err(error) => Err(self.shared.frame_error(error, &context)),
         }
@@ -1274,12 +1295,17 @@ impl TabDriver for BiDiTabDriver {
             Emulation::Viewport(viewport) => {
                 let size = viewport.map(|v| json!({ "width": v.width, "height": v.height }));
                 let ratio = viewport.map(|v| v.device_scale_factor).filter(|ratio| *ratio > 0.0);
-                self.emulation(
-                    "browsingContext.setViewport",
-                    json!({ "context": top, "viewport": size, "devicePixelRatio": ratio }),
-                    "viewport emulation",
-                )
-                .await
+                let result = self
+                    .emulation(
+                        "browsingContext.setViewport",
+                        json!({ "context": top, "viewport": size, "devicePixelRatio": ratio }),
+                        "viewport emulation",
+                    )
+                    .await;
+                if result.is_ok() {
+                    self.shared.input.lock().unwrap().clear_viewport();
+                }
+                result
             }
             Emulation::UserAgent(agent) => {
                 let agent = agent.filter(|agent| !agent.is_empty());
@@ -1326,6 +1352,28 @@ impl TabDriver for BiDiTabDriver {
         }
     }
 
+    async fn network_quiet(&self, quiet: Duration, max: Duration, _disarm: NetQuietDisarm) -> DriverResult<NetQuiet> {
+        let deadline = Instant::now() + max;
+        let mut wake = self.shared.net_wake.subscribe();
+        loop {
+            wake.mark_unchanged();
+            let (answer, next) = {
+                let mut state = self.shared.state.lock().unwrap();
+                if let Some(reason) = state.closed.clone() {
+                    return Err(DriverError::Closed(reason));
+                }
+                state.net.status(Instant::now(), quiet)
+            };
+            if answer.quiet || Instant::now() >= deadline {
+                return Ok(answer);
+            }
+            tokio::select! {
+                _ = tokio::time::sleep_until(next.min(deadline).into()) => {}
+                _ = wake.changed() => {}
+            }
+        }
+    }
+
     fn capture(&self) -> &dyn CaptureDriver {
         self
     }
@@ -1361,9 +1409,9 @@ mod tests {
 
     #[test]
     fn fragment_changes() {
-        assert!(is_fragment_change("http://a/x", "http://a/x#top"));
-        assert!(!is_fragment_change("http://a/x", "http://a/y#top"));
-        assert!(!is_fragment_change("", "http://a/x#top"));
+        assert!(browse_core::is_fragment_change("http://a/x", "http://a/x#top"));
+        assert!(!browse_core::is_fragment_change("http://a/x", "http://a/y#top"));
+        assert!(!browse_core::is_fragment_change("", "http://a/x#top"));
     }
 
     #[test]

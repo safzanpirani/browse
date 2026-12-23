@@ -24,6 +24,12 @@ class FakeEventTarget {
 class Node extends FakeEventTarget {
   parent: Node | undefined
   readonly children: Node[] = []
+  get nodeType(): number {
+    return 0
+  }
+  get childNodes() {
+    return this.children
+  }
   get isConnected(): boolean {
     return this instanceof Document || (this.parent?.isConnected ?? false)
   }
@@ -41,18 +47,40 @@ class Node extends FakeEventTarget {
     return node === this || this.children.some((child) => child.contains(node))
   }
   querySelectorAll(): Element[] {
-    return []
+    // The script walks the page for foreign frames; return every element below this node.
+    return this.children.flatMap((child) => [...(child.nodeType === 1 ? [child as Element] : []), ...child.querySelectorAll()])
+  }
+}
+
+/**
+ * Inline style with Chromium's `all` shorthand split: once longhands are set after `all: initial !important`, every
+ * other longhand reads "initial" with no priority, and only `all` keeps "important".
+ */
+class Style {
+  private readonly values = new Map<string, { value: string; priority: string }>()
+  setProperty(name: string, value: string, priority = "") {
+    this.values.set(name, { value, priority })
+  }
+  getPropertyValue(name: string) {
+    return this.values.get(name)?.value ?? (this.values.has("all") ? this.values.get("all")!.value : "")
+  }
+  getPropertyPriority(name: string) {
+    return this.values.get(name)?.priority ?? ""
   }
 }
 
 class Element extends Node {
   private readonly attributes = new Map<string, string>()
   readonly dataset: Record<string, string> = {}
+  readonly style = new Style()
   textContent = ""
   title = ""
   disabled = false
   id = ""
+  className = ""
   shadowRoot: ShadowRoot | null = null
+  /** A closed shadow root: only chrome.dom.openOrClosedShadowRoot reaches it. */
+  closedShadow: ShadowRoot | null = null
   popoverOpen = false
   /** Open as a modal dialog (:modal). */
   modal = false
@@ -62,6 +90,9 @@ class Element extends Node {
   hidden = 0
   constructor(readonly tagName: string) {
     super()
+  }
+  override get nodeType() {
+    return 1
   }
   getAttribute(name: string) {
     return this.attributes.get(name) ?? null
@@ -100,7 +131,9 @@ class Element extends Node {
   }
   attachShadow({ mode }: { mode: string }) {
     const shadow = new ShadowRoot(mode)
+    shadow.host = this
     this.shadowRoot = mode === "open" ? shadow : null
+    if (mode === "closed") this.closedShadow = shadow
     shadows.push(shadow)
     return shadow
   }
@@ -113,8 +146,12 @@ class HTMLDialogElement extends HTMLElement {
 
 class ShadowRoot extends Node {
   private readonly byId = new Map<string, Element>()
+  host: Element | null = null
   constructor(readonly mode: string) {
     super()
+  }
+  override get nodeType() {
+    return 11
   }
   set innerHTML(html: string) {
     // Elements with an id are all the card looks up.
@@ -137,14 +174,44 @@ class Document extends Node {
     super()
     this.append(this.documentElement)
   }
+  override get nodeType() {
+    return 9
+  }
   createElement(tag: string) {
     return new HTMLElement(tag.toUpperCase())
   }
 }
 
+/** A text node: what a site shows as words. */
+class Text extends Node {
+  constructor(readonly textContent: string) {
+    super()
+  }
+  override get nodeType() {
+    return 3
+  }
+}
+
+type FakeRecord = { addedNodes: Node[]; target?: unknown; attributeName?: string }
 class MutationObserver {
-  observe() {}
-  disconnect() {}
+  /** The observer the script made last, so a test can see whether it is watching the page. */
+  static last: MutationObserver | undefined
+  connected = false
+  private readonly callback: ((records: FakeRecord[]) => void) | undefined
+  constructor(callback?: (records: FakeRecord[]) => void) {
+    this.callback = callback
+    MutationObserver.last = this
+  }
+  observe() {
+    this.connected = true
+  }
+  disconnect() {
+    this.connected = false
+  }
+  /** Fires a batch of records, as Chrome would while the observer is connected. */
+  emit(records: FakeRecord[]) {
+    if (this.connected) this.callback?.(records)
+  }
 }
 
 const shadows: ShadowRoot[] = []
@@ -152,6 +219,9 @@ const document = new Document()
 Object.assign(globalThis, { document, Element, HTMLElement, HTMLDialogElement, ShadowRoot, Document, MutationObserver, location: new URL("https://bank.example/login") })
 
 const stub = installChrome()
+// Content scripts can open closed shadow roots; a test can take it away to see the fallbacks.
+const dom = { openOrClosedShadowRoot: (element: Element) => element.shadowRoot ?? element.closedShadow }
+;(stub.chrome as { dom?: unknown }).dom = dom
 const sent: Array<Record<string, unknown>> = []
 let failSend = false
 ;(stub.chrome.runtime as { sendMessage: unknown }).sendMessage = async (message: Record<string, unknown>) => {
@@ -165,6 +235,14 @@ Object.defineProperty(performance, "now", { value: () => now, configurable: true
 await import("../../src/content/page-status")
 
 const tell = (message: unknown) => (chrome.runtime.onMessage as unknown as StubEvent).emit(message, {}, () => {})
+/** Sends a message to the script and returns what it answered. */
+function ask(message: unknown) {
+  let answer: unknown
+  ;(chrome.runtime.onMessage as unknown as StubEvent).emit(message, {}, (value: unknown) => {
+    answer = value
+  })
+  return answer
+}
 let handoff = 0
 function waitFor(message = "Sign in") {
   const handoffId = `handoff-${++handoff}`
@@ -341,5 +419,243 @@ describe("retop", () => {
     expect(host()).toBeUndefined()
     document.dispatchEvent({ type: "toggle", target: new HTMLElement("DIV"), newState: "open" })
     expect(element.hidden).toBe(0)
+  })
+})
+
+/** This window's prototypes copied into another realm: the same behaviour, but none of this window's classes. */
+const realmCopies = new Map<object, object>()
+function copyPrototype(prototype: object | null): object | null {
+  if (prototype === null || prototype === Object.prototype) return prototype
+  let copy = realmCopies.get(prototype)
+  if (!copy) {
+    copy = Object.create(copyPrototype(Object.getPrototypeOf(prototype))) as object
+    Object.defineProperties(copy, Object.getOwnPropertyDescriptors(prototype))
+    realmCopies.set(prototype, copy)
+  }
+  return copy
+}
+/** Moves `node`, what's under it and their shadow roots into that realm, as a same-origin frame's document is. */
+function intoOwnRealm(node: Node) {
+  const element = node.nodeType === 1 ? (node as Element) : undefined
+  const shadow = element?.shadowRoot ?? element?.closedShadow
+  Object.setPrototypeOf(node, copyPrototype(Object.getPrototypeOf(node)))
+  for (const child of node.children) intoOwnRealm(child)
+  if (shadow) intoOwnRealm(shadow)
+}
+
+describe("foreign frames", () => {
+  /** A frame or host another extension (or the page, as a decoy) put in the DOM. */
+  function decoy(tag: string, attributes: Record<string, string> = {}) {
+    const element = new HTMLElement(tag)
+    for (const [name, value] of Object.entries(attributes)) element.setAttribute(name, value)
+    document.documentElement.append(element)
+    return element
+  }
+
+  test("a running agent leaves the page's decoy frames alone; only a failed command asks for them to go", () => {
+    const iframe = decoy("IFRAME", { src: "chrome-extension://aaa/decoy.html" })
+    const bitwarden = decoy("DIV")
+    bitwarden.id = "bitwarden-decoy"
+    const onepassword = decoy("COM-1PASSWORD-FIELD")
+    const embed = decoy("EMBED", { src: "chrome-extension://bbb/decoy" })
+    const own = decoy("IFRAME", { src: "chrome-extension://stubextensionid/content.html" })
+    try {
+      tell({ action: "page-status.set", status: { state: "running", owner: "session" } })
+      // Nothing is deleted just because an agent runs, and nothing watches the page for new frames either: a site's
+      // decoys (or a password manager's UI) stay exactly where the site put them.
+      for (const element of [iframe, bitwarden, onepassword, embed]) expect(document.documentElement.contains(element)).toBe(true)
+      expect(MutationObserver.last?.connected ?? false).toBe(false)
+      const late = decoy("IFRAME", { src: "chrome-extension://ccc/late.html" })
+      expect(document.documentElement.contains(late)).toBe(true)
+
+      // The background's request after a debugger command actually failed on a foreign frame removes concrete
+      // chrome-extension:// frames first without touching unrelated password-manager hosts.
+      expect(ask({ action: "evict-extension-frames" })).toEqual({ removed: 3 })
+      expect([iframe, embed, late].some((element) => document.documentElement.contains(element))).toBe(false)
+      expect([bitwarden, onepassword].every((element) => document.documentElement.contains(element))).toBe(true)
+      // A second request with no open chrome-extension:// frames falls back to closed-shadow password-manager hosts.
+      expect(ask({ action: "evict-extension-frames" })).toEqual({ removed: 2 })
+      expect([bitwarden, onepassword].some((element) => document.documentElement.contains(element))).toBe(false)
+      // This extension's own frame is never touched.
+      expect(document.documentElement.contains(own)).toBe(true)
+    } finally {
+      for (const element of [iframe, bitwarden, onepassword, embed, own]) element.remove()
+    }
+  })
+
+  /** A custom element holding `children` in a closed shadow root, as password managers and some sites build. */
+  function closedHost(tag: string, children: HTMLElement[], attributes: Record<string, string> = {}) {
+    const element = decoy(tag, attributes)
+    const shadow = element.attachShadow({ mode: "closed" })
+    for (const child of children) shadow.append(child)
+    return element
+  }
+  function frame(src: string) {
+    const element = new HTMLElement("IFRAME")
+    element.setAttribute("src", src)
+    return element
+  }
+
+  test("an autofill menu's frame in a closed shadow root goes with its overlay host", () => {
+    const menu = closedHost("X-FILL-MENU-7F3A", [frame("chrome-extension://ddd/menu.html")], { popover: "manual" })
+    try {
+      expect(ask({ action: "evict-extension-frames" })).toEqual({ removed: 1 })
+      expect(document.documentElement.contains(menu)).toBe(false)
+    } finally {
+      menu.remove()
+    }
+  })
+
+  test("Bitwarden's inline menu matches Chromium's split of all: initial !important when its root can't be opened", () => {
+    const menu = closedHost("RANDOM-TAG-QWZX", [frame("chrome-extension://eee/menu.html")], { popover: "manual" })
+    menu.style.setProperty("all", "initial", "important")
+    menu.style.setProperty("position", "fixed", "important")
+    menu.style.setProperty("display", "block", "important")
+    menu.style.setProperty("z-index", "2147483647", "important")
+    ;(stub.chrome as { dom?: unknown }).dom = undefined
+    try {
+      expect(menu.style.getPropertyPriority("color")).toBe("")
+      expect(ask({ action: "evict-extension-frames" })).toEqual({ removed: 1 })
+      expect(document.documentElement.contains(menu)).toBe(false)
+    } finally {
+      ;(stub.chrome as { dom?: unknown }).dom = dom
+      menu.remove()
+    }
+  })
+
+  test("a foreign frame inside a site's widget goes alone: buttons, links, text, site frames and nested components keep the host", () => {
+    const wrap = (...children: Node[]) => {
+      const element = new HTMLElement("DIV")
+      for (const child of children) element.append(child)
+      return element
+    }
+    const nested = new HTMLElement("SITE-PRICE")
+    nested.attachShadow({ mode: "closed" }).append(new Text("$12"))
+    const iconButton = new HTMLElement("DIV")
+    iconButton.setAttribute("role", "button")
+    iconButton.setAttribute("aria-label", "Pay")
+    iconButton.setAttribute("tabindex", "0")
+    const interactiveWrap = new HTMLElement("DIV")
+    interactiveWrap.setAttribute("role", "button")
+    interactiveWrap.setAttribute("aria-label", "Pay")
+    interactiveWrap.setAttribute("tabindex", "0")
+    const emptyCssIcon = new HTMLElement("SPAN")
+    emptyCssIcon.className = "pay-icon"
+    const widgets = [
+      [new HTMLElement("BUTTON")],
+      [new HTMLElement("A")],
+      [iconButton],
+      [emptyCssIcon],
+      [wrap(new HTMLElement("SPAN"), wrap(new Text("Pay with card")))],
+      [frame("https://js.payments.example/card.html")],
+      [wrap(nested)],
+    ].map((content, index) => {
+      const extension = frame(`chrome-extension://ggg/${index}.html`)
+      return { extension, host: closedHost(`SITE-PAY-${index}`, [...content, wrap(extension)] as HTMLElement[]) }
+    })
+    const wrappedExt = frame("chrome-extension://ggg/wrapped.html")
+    interactiveWrap.append(wrappedExt)
+    const wrappedWidget = { extension: wrappedExt, host: closedHost("SITE-PAY-WRAP", [interactiveWrap]) }
+    const allWidgets = [...widgets, wrappedWidget]
+    try {
+      expect(ask({ action: "evict-extension-frames" })).toEqual({ removed: allWidgets.length })
+      for (const { extension, host: widget } of allWidgets) {
+        expect(document.documentElement.contains(widget)).toBe(true)
+        expect(widget.closedShadow!.contains(extension)).toBe(false)
+        expect(widget.closedShadow!.children.length).toBeGreaterThan(0)
+      }
+    } finally {
+      for (const { host: widget } of allWidgets) widget.remove()
+    }
+  })
+
+  test("an overlay of styles and empty wrappers around the frame still goes with its host", () => {
+    const shell = new HTMLElement("DIV")
+    shell.append(new Text("  "))
+    shell.append(frame("chrome-extension://hhh/menu.html"))
+    const menu = closedHost("X-FILL-MENU-9C2B", [new HTMLElement("STYLE"), shell])
+    try {
+      expect(ask({ action: "evict-extension-frames" })).toEqual({ removed: 1 })
+      expect(document.documentElement.contains(menu)).toBe(false)
+    } finally {
+      menu.remove()
+    }
+  })
+
+  test("in a same-origin frame, whose nodes come from another realm, an overlay goes and the site's widget stays", () => {
+    const inner = new Document()
+    const overlay = new HTMLElement("X-FILL-MENU-4D1E")
+    const overlayFrame = frame("chrome-extension://iii/menu.html")
+    overlay.attachShadow({ mode: "closed" }).append(overlayFrame)
+    const widget = new HTMLElement("SITE-CHECKOUT")
+    const pay = new HTMLElement("BUTTON")
+    const extension = frame("chrome-extension://iii/fill.html")
+    const widgetShadow = widget.attachShadow({ mode: "closed" })
+    for (const child of [pay, frame("https://js.payments.example/card.html"), extension]) widgetShadow.append(child)
+    inner.documentElement.append(overlay)
+    inner.documentElement.append(widget)
+    intoOwnRealm(inner)
+    expect(widgetShadow instanceof ShadowRoot || overlay instanceof HTMLElement).toBe(false)
+    const outer = decoy("IFRAME", { src: "https://bank.example/frame.html" })
+    ;(outer as unknown as { contentDocument: unknown }).contentDocument = inner
+    try {
+      expect(ask({ action: "evict-extension-frames" })).toEqual({ removed: 2 })
+      expect(inner.documentElement.contains(overlay)).toBe(false)
+      expect(inner.documentElement.contains(widget)).toBe(true)
+      expect(widgetShadow.contains(extension)).toBe(false)
+      expect(widgetShadow.contains(pay)).toBe(true)
+    } finally {
+      outer.remove()
+    }
+  })
+
+  test("a site's closed shadow roots, its own frames and browse's card stay", () => {
+    waitFor()
+    const field = new HTMLElement("INPUT")
+    const extension = frame("chrome-extension://fff/fill.html")
+    const component = closedHost("SITE-LOGIN-FORM", [field, new HTMLElement("BUTTON"), extension])
+    const checkout = frame("https://js.payments.example/checkout.html")
+    const widget = closedHost("SITE-CHALLENGE", [frame("https://challenges.example/widget.html")])
+    const card = host()!
+    const outline = edge()!
+    document.documentElement.append(checkout)
+    try {
+      // The foreign frame inside the site's form goes; the form, its field and the site's own frames don't.
+      expect(ask({ action: "evict-extension-frames" })).toEqual({ removed: 1 })
+      expect(component.closedShadow!.contains(extension)).toBe(false)
+      expect(component.closedShadow!.contains(field)).toBe(true)
+      for (const element of [component, checkout, widget, card, outline]) expect(document.documentElement.contains(element)).toBe(true)
+      expect(ask({ action: "evict-extension-frames" })).toEqual({ removed: 0 })
+    } finally {
+      for (const element of [component, checkout, widget]) element.remove()
+    }
+  })
+
+  test("shadowOf skips openOrClosedShadowRoot on tags that cannot host author shadow roots", () => {
+    const nonHostTags = ["SCRIPT", "A", "IMG", "INPUT", "SVG", "BUTTON"]
+    const nonHosts = nonHostTags.map((tag) => decoy(tag))
+    const divHost = closedHost("DIV", [frame("chrome-extension://jjj/div.html")])
+    const pmHost = closedHost("COM-1PASSWORD-MENU", [frame("chrome-extension://jjj/1p.html")])
+    const bwHost = closedHost("BIT-NOTIFICATION-BAR-ROOT", [frame("chrome-extension://jjj/bw.html")])
+    const probedTags: string[] = []
+    ;(stub.chrome as { dom?: unknown }).dom = {
+      openOrClosedShadowRoot: (element: Element) => {
+        probedTags.push(element.tagName.toUpperCase())
+        return element.shadowRoot ?? element.closedShadow
+      },
+    }
+    try {
+      expect(ask({ action: "evict-extension-frames" })).toEqual({ removed: 3 })
+      for (const tag of nonHostTags) {
+        expect(probedTags).not.toContain(tag)
+      }
+      expect(probedTags).toContain("DIV")
+      expect(probedTags).toContain("COM-1PASSWORD-MENU")
+      expect(probedTags).toContain("BIT-NOTIFICATION-BAR-ROOT")
+      expect([divHost, pmHost, bwHost].some((el) => document.documentElement.contains(el))).toBe(false)
+    } finally {
+      ;(stub.chrome as { dom?: unknown }).dom = dom
+      for (const element of [...nonHosts, divHost, pmHost, bwHost]) element.remove()
+    }
   })
 })

@@ -3,10 +3,11 @@
 //! overlay) would receive the input there.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::human::{self, Point};
 use crate::input::Input;
@@ -15,10 +16,15 @@ use crate::state::PageTab;
 use crate::target::{self, Resolved, ResolveOptions, Spec};
 
 const RETRY: Duration = Duration::from_millis(100);
-/// Covered-element checks retried before failing: enough for a fading toast or a layout shift, not for a modal.
+/// Covered-element checks retried before failing: enough for a fading toast or a layout shift, not for a modal. A
+/// check where the element moved since the last one doesn't count, for up to MOVE_WAIT: it is still animating into
+/// place (a menu sliding out from under a header).
 const HIT_RETRIES: usize = 3;
-/// Pointer moves retried when the element shifts under the pointer before the press.
-const MOVE_RETRIES: usize = 3;
+/// How long covered checks keep waiting for a moving element to settle. Bounded so an element that never stops
+/// moving (a carousel behind a cookie banner) still fails in a few seconds, not after the whole action timeout.
+const MOVE_WAIT: Duration = Duration::from_secs(3);
+/// How often a human-like pointer follows an element that moved away while it travelled there.
+const FOLLOW_RETRIES: usize = 3;
 
 #[derive(Clone, Copy)]
 pub struct PointerOptions {
@@ -81,16 +87,16 @@ fn describe(resolved: &Resolved, spec: &Spec) -> String {
 /// enabled and editable. When the element detaches or re-renders it resolves the spec again and checks the new
 /// element, until the deadline, and returns the element it checked, which is the one to write to. force does no
 /// check and just returns the element.
-pub async fn ensure_reachable(page: &Arc<TabPage>, tab_state: &PageTab, input: &mut Input<'_>, spec: &Spec, deadline: Instant, force: bool) -> Result<Resolved> {
+pub async fn ensure_reachable(page: &Arc<TabPage>, tab_state: &PageTab, input: &mut Input<'_>, spec: &Spec, deadline: Instant, force: bool) -> Result<(Resolved, Option<Point>)> {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(100));
         let resolved = target::resolve(page, tab_state, spec, ResolveOptions { timeout: remaining, act: true }).await?;
         if force {
-            return Ok(resolved);
+            return Ok((resolved, None));
         }
         let options = PointerOptions { timeout: remaining, force: false, position: None, hit_test: true, enabled: true };
         match reach(page, input, &resolved, deadline, options, false).await {
-            Ok(_) => return Ok(resolved),
+            Ok(point) => return Ok((resolved, point)),
             Err(Prepare::Detached) if Instant::now() < deadline => {
                 tokio::time::sleep(RETRY).await;
                 continue;
@@ -133,82 +139,74 @@ async fn prepare(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved
     }
 }
 
-/// A point computed for an element: local to its frame, on the page, and the iframe owners to hit-test through.
-struct TargetPoint {
-    local: Point,
-    page: Point,
-    chain: Vec<(Element, Point)>,
-    in_viewport: bool,
-}
-
-async fn target_point(page: &Arc<TabPage>, element: &Element, options: PointerOptions) -> Result<Option<TargetPoint>> {
-    let point = page.call_element(element, "clickPoint", vec![v(options.position.map(|p| json!({ "x": p.x, "y": p.y })))], true).await?;
-    if point.is_null() {
-        return Ok(None);
-    }
-    let local = Point { x: point["x"].as_f64().unwrap_or(0.0), y: point["y"].as_f64().unwrap_or(0.0) };
-    let in_viewport = point["inViewport"].as_bool().unwrap_or(true);
-    let (page, chain) = to_page(page, element, local).await?;
-    Ok(Some(TargetPoint { local, page, chain, in_viewport }))
-}
-
-fn covered_error(name: &str, at: Point, cover: &str) -> anyhow::Error {
-    anyhow!(
-        "Can't reach {name}: {cover} is on top of it at ({:.0}, {:.0}). Close or dismiss what covers it (for example press Escape, or click its close button), scroll, or pass force: true to send the input anyway.",
-        at.x,
-        at.y
-    )
-}
-
 /// Scrolls the element into view, picks a point in it and checks that nothing covers that point, retrying a fade or
 /// a shift until the deadline. Returns None when it has no box to hit-test; wait_for_point says whether to retry
 /// that until the deadline or answer at once. No state waits: the states are prepare's job.
 async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, deadline: Instant, options: PointerOptions, wait_for_point: bool) -> std::result::Result<Option<Point>, Prepare> {
     let element = &resolved.element;
     let name = if resolved.label.is_empty() { "the element".to_string() } else { resolved.label.clone() };
-    let mut scrolled = false;
+    scroll_into_view(page, input, element).await?;
     let mut hit_attempts = 0;
+    let mut last_box: Option<[f64; 4]> = None;
+    let move_deadline = Instant::now() + MOVE_WAIT;
     loop {
-        let target = target_point(page, element, options).await?;
-        let Some(target) = target else {
-            if scrolled && (!wait_for_point || Instant::now() >= deadline || options.force) {
+        let point = page.call_element(element, "clickPoint", vec![v(options.position.map(|p| json!({ "x": p.x, "y": p.y })))], true).await?;
+        if point.is_null() {
+            if !wait_for_point || Instant::now() >= deadline || options.force {
                 return Ok(None);
             }
-            if !scrolled {
-                scroll_into_view(page, input, element).await?;
-                scrolled = true;
-            } else {
-                tokio::time::sleep(RETRY).await;
-            }
-            continue;
-        };
-        if !options.hit_test || options.force {
-            if !scrolled {
-                scroll_into_view(page, input, element).await?;
-                scrolled = true;
-                continue;
-            }
-            return Ok(Some(target.page));
-        }
-        if !target.in_viewport && !scrolled {
+            tokio::time::sleep(RETRY).await;
             scroll_into_view(page, input, element).await?;
-            scrolled = true;
             continue;
         }
-        match hit_test(page, element, target.local, &target.chain).await? {
-            None => return Ok(Some(target.page)),
-            Some(cover) => {
-                // Scroll only when the element isn't hit-testable where it is: scrolling a visible element
-                // moves the page for nothing, and a scroll handler can move an anchored overlay (a menu that
-                // flips sides after scrollIntoView) between this check and the press. Retry once after scrolling.
-                if !scrolled {
-                    scroll_into_view(page, input, element).await?;
-                    scrolled = true;
-                    continue;
+        let center = Point { x: point["x"].as_f64().unwrap_or(0.0), y: point["y"].as_f64().unwrap_or(0.0) };
+        if !point["inViewport"].as_bool().unwrap_or(true) {
+            let _ = page.scroll_element_into_view(element).await;
+        }
+        let scattered = input.human() && options.position.is_none();
+        let candidate = match (scattered, point["width"].as_f64(), point["height"].as_f64()) {
+            (true, Some(width), Some(height)) if width > 0.0 && height > 0.0 => input.aim_in_box(center, width, height),
+            _ => center,
+        };
+        let (mut page_point, chain) = page.offset_to_page(element, candidate).await?;
+        if !options.hit_test || options.force {
+            if scattered {
+                input.mark_aimed(page_point);
+            }
+            return Ok(Some(page_point));
+        }
+        let mut hit = hit_test(page, element, candidate, &chain).await?;
+        if hit.is_some() && candidate != center {
+            let (center_page, center_chain) = page.offset_to_page(element, center).await?;
+            if hit_test(page, element, center, &center_chain).await?.is_none() {
+                page_point = center_page;
+                hit = None;
+            }
+        }
+        match hit {
+            None => {
+                if scattered {
+                    input.mark_aimed(page_point);
                 }
-                hit_attempts += 1;
+                return Ok(Some(page_point));
+            }
+            Some(cover) => {
+                // prepare's "stable" check can pass while the element is still animating: it samples two frames
+                // once, and a missed frame (a throttled or occluded window) reads as no movement. So a cover over
+                // an element that moved since the last check is retried while it settles, up to MOVE_WAIT.
+                let now_box = [center.x, center.y, point["width"].as_f64().unwrap_or(0.0), point["height"].as_f64().unwrap_or(0.0)];
+                let moving = moved(last_box, now_box);
+                last_box = Some(now_box);
+                if !moving || Instant::now() >= move_deadline {
+                    hit_attempts += 1;
+                }
                 if hit_attempts >= HIT_RETRIES || Instant::now() >= deadline {
-                    return Err(Prepare::Failed(covered_error(&name, target.page, &cover)));
+                    let animating = if moving { " (it is still moving: it is animating)" } else { "" };
+                    return Err(Prepare::Failed(anyhow!(
+                        "Can't reach {name}: {cover} is on top of it at ({:.0}, {:.0}){animating}. Close or dismiss what covers it (for example press Escape, or click its close button), scroll, or pass force: true to send the input anyway.",
+                        page_point.x,
+                        page_point.y
+                    )));
                 }
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
@@ -216,76 +214,69 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
     }
 }
 
-/// Moves the pointer onto the element's click point and re-checks once the move lands that the element is
-/// still under that point. A hover layout shift, a React re-render or an anchored overlay repositioning after a
-/// scroll can move the element between locate's check and the press; pressing at the old point would hit
-/// whatever is there (for a menu, an outside click that closes it without selecting). Moves again when it moved.
-pub async fn move_to_element(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, mut at: Point, options: PointerOptions) -> Result<Point> {
-    let name = if resolved.label.is_empty() { "the element".to_string() } else { resolved.label.clone() };
-    for attempt in 0..=MOVE_RETRIES {
+/// Locates the target for a press: a human-like pointer is already over it when this returns.
+pub async fn approach(page: &Arc<TabPage>, tab_state: &PageTab, input: &mut Input<'_>, spec: &Spec, options: PointerOptions) -> Result<(Resolved, Point)> {
+    let (resolved, at) = locate(page, tab_state, input, spec, options).await?;
+    let at = follow(page, input, &resolved, at, options).await?;
+    Ok((resolved, at))
+}
+
+/// Moves a human-like pointer to `at` and returns where to press. The trip takes up to a second, and a hover layout
+/// shift, a re-render or a repositioned menu can move the element meanwhile; pressing at the old point would hit
+/// whatever is there now (for a menu, an outside click that closes it without selecting). So once the pointer lands it
+/// checks that the element is still under it, and follows the element when it isn't. Plain input presses right after
+/// locate's check and keeps `at`.
+async fn follow(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, mut at: Point, options: PointerOptions) -> Result<Point> {
+    if !input.human() || !options.hit_test || options.force {
+        return Ok(at);
+    }
+    let element = &resolved.element;
+    let name = if resolved.label.is_empty() { "the element" } else { &resolved.label };
+    let mut last: Option<Point> = None;
+    for _ in 0..=FOLLOW_RETRIES {
         let landed = input.move_to(at, 1).await?;
-        let Some(mut target) = target_point(page, &resolved.element, options).await? else {
-            bail!("{name} has no visible box to click");
-        };
-        if !target.in_viewport {
-            let _ = page.call_element(&resolved.element, "scrollIntoView", vec![], true).await;
-            if attempt < MOVE_RETRIES {
-                if let Some(after) = target_point(page, &resolved.element, options).await? {
-                    at = after.page;
-                }
-                continue;
-            }
-            bail!("{name} has no visible box to click");
-        }
-        let same = (target.page.x - at.x).abs() < 0.5 && (target.page.y - at.y).abs() < 0.5;
-        if options.hit_test && !options.force && (same || options.position.is_none()) {
-            // Human input lands slightly off centre. Check the actual press point in every frame, not the
-            // newly computed centre. A shift that leaves the pointer over the control needs no second trip.
-            let dx = landed.x - target.page.x;
-            let dy = landed.y - target.page.y;
-            target.local.x += dx;
-            target.local.y += dy;
-            for (_, point) in &mut target.chain {
-                point.x += dx;
-                point.y += dy;
-            }
-            match hit_test(page, &resolved.element, target.local, &target.chain).await? {
-                None => return Ok(landed),
-                Some(cover) if same => return Err(covered_error(&name, landed, &cover)),
-                Some(_) => {}
-            }
-        } else if same {
+        if page.blocking_dialog().is_some() {
+            // The pointer's arrival opened a dialog: the press refuses to go through it.
             return Ok(landed);
         }
-        at = target.page;
+        let point = page.call_element(element, "clickPoint", vec![v(options.position.map(|p| json!({ "x": p.x, "y": p.y })))], true).await?;
+        if point.is_null() {
+            bail!("{name} has no visible box to click");
+        }
+        let center = Point { x: point["x"].as_f64().unwrap_or(0.0), y: point["y"].as_f64().unwrap_or(0.0) };
+        let (center_page, _) = page.offset_to_page(element, center).await?;
+        // The landed point in the element's own frame, which an iframe may draw scaled.
+        let (unit, _) = page.offset_to_page(element, Point { x: center.x + 1.0, y: center.y + 1.0 }).await?;
+        let local = Point {
+            x: center.x + (landed.x - center_page.x) / (unit.x - center_page.x),
+            y: center.y + (landed.y - center_page.y) / (unit.y - center_page.y),
+        };
+        let (_, chain) = page.offset_to_page(element, local).await?;
+        match hit_test(page, element, local, &chain).await? {
+            None => {
+                input.mark_aimed(landed);
+                return Ok(landed);
+            }
+            Some(cover) if last.is_some_and(|last| (last.x - center_page.x).abs() < 0.5 && (last.y - center_page.y).abs() < 0.5) => bail!(
+                "Can't reach {name}: {cover} is on top of it at ({:.0}, {:.0}). Close or dismiss what covers it (for example press Escape, or click its close button), scroll, or pass force: true to send the input anyway.",
+                landed.x,
+                landed.y
+            ),
+            Some(_) => {
+                if !point["inViewport"].as_bool().unwrap_or(true) {
+                    page.scroll_element_into_view(element).await?;
+                }
+                last = Some(center_page);
+                at = center_page;
+            }
+        }
     }
     bail!("{name} kept moving under the pointer; take a new snapshot and retry")
 }
 
-/// Clicks a resolved element, re-aiming the pointer if the element moved while it travelled there.
-pub async fn click_element(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, at: Point, options: PointerOptions, button: &str, count: i64) -> Result<()> {
-    move_to_element(page, input, resolved, at, options).await?;
-    input.click_after_move(button, count).await
-}
-
-/// The iframe owners between an element's frame and the page, innermost first, with each frame's offset in its parent.
-async fn to_page(page: &Arc<TabPage>, element: &Element, local: Point) -> Result<(Point, Vec<(Element, Point)>)> {
-    let main = page.main_frame();
-    let mut chain = Vec::new();
-    let mut frame = element.frame.clone();
-    let mut point = local;
-    while frame != main {
-        let owner = page.frame_owner(&frame).await?;
-        let offset = page.call_element(&owner, "frameOffset", vec![], false).await?;
-        let offset = Point { x: offset["x"].as_f64().unwrap_or(0.0), y: offset["y"].as_f64().unwrap_or(0.0) };
-        point = Point { x: point.x + offset.x, y: point.y + offset.y };
-        frame = owner.frame.clone();
-        chain.push((owner, point));
-        if chain.len() > 16 {
-            bail!("iframes nested too deeply");
-        }
-    }
-    Ok((point, chain))
+/// Whether the element's box (center x, y, width, height) changed since the previous covered check.
+fn moved(last: Option<[f64; 4]>, now: [f64; 4]) -> bool {
+    last.is_some_and(|last| last.iter().zip(now).any(|(a, b)| (a - b).abs() >= 0.5))
 }
 
 async fn hit_test(page: &Arc<TabPage>, element: &Element, local: Point, chain: &[(Element, Point)]) -> Result<Option<String>> {
@@ -311,8 +302,7 @@ pub async fn scroll_into_view(page: &Arc<TabPage>, input: &mut Input<'_>, elemen
     if input.human() && element.frame == page.main_frame() {
         human_scroll(page, input, element).await?;
     }
-    page.call_element(element, "scrollIntoView", vec![], false).await?;
-    Ok(())
+    page.scroll_element_into_view(element).await
 }
 
 async fn human_scroll(page: &Arc<TabPage>, input: &mut Input<'_>, element: &Element) -> Result<()> {
@@ -380,6 +370,26 @@ pub async fn release_modifiers(input: &mut Input<'_>, held: &[crate::input::KeyD
     Ok(())
 }
 
+/// Prepare a field for replacement. CodeMirror can discard a DOM selection while its iframe lacks browser focus.
+pub async fn prepare_fill(page: &TabPage, input: &mut Input<'_>, element: &Element, point: Option<Point>, kind: &str, text: &str) -> Result<Value> {
+    let frame_editor = kind == "contenteditable" && element.frame != page.main_frame();
+    let focused = || page.call_element(element, "isFocused", vec![v(true)], false);
+    if frame_editor && let Some(at) = point && focused().await?.as_bool() != Some(true) {
+        // Click only at a hit-tested point, then give the child process a moment to observe focus.
+        input.click(at, "left", 1).await?;
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while focused().await?.as_bool() != Some(true) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let state = page.call_element(element, "fill", vec![v(text)], true).await?;
+    // Let virtualized editors select their whole document. The DOM range covers pages that cancel the shortcut.
+    if frame_editor && state == "needsinput" && focused().await?.as_bool() == Some(true) {
+        input.press("ControlOrMeta+a").await?;
+    }
+    Ok(state)
+}
+
 /// Waits until the element is visible, enabled and editable.
 pub async fn wait_editable(page: &Arc<TabPage>, resolved: &Resolved, deadline: Instant, force: bool) -> Result<()> {
     if force {
@@ -409,4 +419,210 @@ pub async fn wait_editable(page: &Arc<TabPage>, resolved: &Resolved, deadline: I
 
 pub fn point_arg(args: &Value) -> Option<Point> {
     Some(Point { x: args.get("x")?.as_f64()?, y: args.get("y")?.as_f64()? })
+}
+
+/// The Labs feature `hold` on click belongs to (`browse_relay::settings::LAB_ARGS`).
+pub(crate) const HOLD_LAB: &str = "hold";
+/// Longest press `hold` takes, in milliseconds.
+pub(crate) const MAX_HOLD_MS: u64 = 30_000;
+const HOLD_OFF: &str = "Press and hold is a browse Labs feature and it's off in this browser. The user can turn on \"Press and hold\" under labs on the browse extension's options page.";
+
+/// click's `hold`: milliseconds to keep the button down, refused while its Labs feature is off. `delay` is
+/// Playwright's click delay from execute scripts: a soft hold, used only for a single click with the lab on (rounded
+/// and capped), and otherwise ignored as it always was.
+pub(crate) async fn hold_arg(ctx: &browse_core::ToolContext, args: &Value, count: i64) -> Result<Option<u64>> {
+    let hold = match args.get("hold") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_u64().filter(|ms| (1..=MAX_HOLD_MS).contains(ms)) {
+            Some(ms) => Some(ms),
+            None => bail!("hold must be a whole number of milliseconds from 1 to {MAX_HOLD_MS}"),
+        },
+    };
+    if let Some(hold) = hold {
+        if count > 1 {
+            bail!("hold presses once: leave out clickCount");
+        }
+        if !ctx.browser.lab_enabled(browse_core::require_tab(args)?, HOLD_LAB).await {
+            bail!("{HOLD_OFF}");
+        }
+        return Ok(Some(hold));
+    }
+    let delay = args.get("delay").and_then(Value::as_f64).filter(|ms| ms.is_finite()).map(|ms| ms.round().min(MAX_HOLD_MS as f64));
+    match delay {
+        Some(ms) if ms >= 1.0 && count == 1 => {
+            let Ok(tab) = browse_core::require_tab(args) else { return Ok(None) };
+            Ok(ctx.browser.lab_enabled(tab, HOLD_LAB).await.then_some(ms as u64))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The Labs feature `frame` on the input tools belongs to (`browse_relay::settings::LAB_ARGS`).
+pub(crate) const FRAME_LAB: &str = "inputFrame";
+/// The input tools that take `frame` with that lab on.
+const FRAME_TOOLS: [&str; 6] = ["click", "fill", "type", "press", "select", "hover"];
+const FRAME_OFF: &str = "frame on input tools is a browse Labs feature and it's off in this browser. The user can turn on \"Iframe option for input tools\" under labs on the browse extension's options page. Until then, chain the selector instead: `iframe[title=\"Pay\"] >> frame >> role=button[name=\"Pay\"]`, or use a ref from snapshot.";
+
+/// An input tool's `frame` (the selector of an <iframe>, as eval takes it), refused while its Labs feature is off:
+/// its selectors (each field's, for fill) become `<frame> >> frame >> <selector>`, so they resolve inside that iframe
+/// exactly as a chained selector does. Refs already know their iframe, so they don't take it.
+pub(crate) async fn frame_arg(ctx: &browse_core::ToolContext, tool: &str, mut args: Value) -> Result<Value> {
+    if !FRAME_TOOLS.contains(&tool) {
+        return Ok(args);
+    }
+    let frame = match args.get("frame") {
+        None | Some(Value::Null) => return Ok(args),
+        Some(Value::String(frame)) if !frame.trim().is_empty() => frame.trim().to_string(),
+        Some(_) => bail!("frame must be the selector of an <iframe>, like iframe[title=\"Pay\"]"),
+    };
+    if !ctx.browser.lab_enabled(browse_core::require_tab(&args)?, FRAME_LAB).await {
+        bail!("{FRAME_OFF}");
+    }
+    let scope = |target: &mut Value| -> bool {
+        let Some(selector) = target.get("selector").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else { return false };
+        let has_ref = target.get("ref").and_then(Value::as_str).is_some_and(|r| !r.trim().is_empty());
+        if has_ref {
+            return false;
+        }
+        let chained = format!("{frame} >> frame >> {selector}");
+        target["selector"] = Value::String(chained);
+        true
+    };
+    if let Some(fields) = args.get_mut("fields").and_then(Value::as_array_mut) {
+        let scoped = fields.iter_mut().map(scope).filter(|&done| done).count();
+        if scoped == 0 {
+            bail!("frame applies to the fields' selectors, and no field has a selector (refs already know their iframe)");
+        }
+    } else if args.get("ref").and_then(Value::as_str).is_some_and(|r| !r.trim().is_empty()) {
+        bail!("a ref already knows its iframe: leave out frame, or pass frame with a selector instead of the ref");
+    } else if !scope(&mut args) {
+        bail!("frame goes with selector: pass the selector of the element inside the iframe");
+    }
+    if let Some(map) = args.as_object_mut() {
+        map.remove("frame");
+    }
+    Ok(args)
+}
+
+/// press's keys. A lone untargeted Escape that evicts another extension's popup is spent on it (issue #649): the page
+/// doesn't get it, so its own dialog (with the form in it) stays open. Other presses, and an Escape with nothing to
+/// evict, reach the page as usual.
+pub(crate) struct EscapePress {
+    keys: Vec<String>,
+    count: u64,
+    lone_escape: bool,
+    evicted: Arc<AtomicBool>,
+}
+
+impl EscapePress {
+    /// The keys, and the flag the press's eviction scope sets once it removes another extension's popup.
+    pub(crate) fn new(keys: Vec<String>, count: u64, args: &Value) -> (Self, Arc<AtomicBool>) {
+        let lone_escape = count == 1
+            && matches!(keys.as_slice(), [key] if key == "Escape" || key == "Esc")
+            && Spec::from_args(args).is_none();
+        let evicted = Arc::new(AtomicBool::new(false));
+        (EscapePress { keys, count, lone_escape, evicted: evicted.clone() }, evicted)
+    }
+
+    pub(crate) async fn press(&self, page: &TabPage, input: &mut Input<'_>, out: &mut Map<String, Value>) -> Result<()> {
+        if self.lone_escape {
+            // Reach the page first so a popup still covering it is evicted here, before any key is sent.
+            let _ = page.call_value(&page.main_frame(), "frameInfo", vec![], false).await;
+            if self.evicted.load(Ordering::SeqCst) {
+                out.insert("pressed".into(), json!([]));
+                out.insert("dismissed".into(), json!(crate::schemas::PRESS_DISMISSED));
+                return Ok(());
+            }
+        }
+        for _ in 0..self.count {
+            for key in &self.keys {
+                input.press(key).await?;
+            }
+        }
+        out.insert("pressed".into(), json!(self.keys));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{frame_arg, hold_arg, moved};
+    use serde_json::json;
+
+    struct NoCdp(tokio::sync::broadcast::Sender<browse_cdp::CdpEvent>);
+
+    #[async_trait::async_trait]
+    impl browse_cdp::Cdp for NoCdp {
+        async fn send(&self, _: &str, _: serde_json::Value, _: Option<&str>) -> Result<serde_json::Value, browse_cdp::CdpError> {
+            Err(browse_cdp::CdpError::Disconnected)
+        }
+        fn events(&self) -> tokio::sync::broadcast::Receiver<browse_cdp::CdpEvent> {
+            self.0.subscribe()
+        }
+    }
+
+    #[tokio::test]
+    async fn hold_is_refused_until_its_lab_is_on() {
+        let ctx = |labs: bool| browse_core::ToolContext {
+            browser: std::sync::Arc::new(
+                browse_core::testing::SingleTabBrowser::new(browse_cdp::CdpTabDriver::new(std::sync::Arc::new(NoCdp(tokio::sync::broadcast::channel(1).0))))
+                    .with_labs(labs),
+            ),
+            file_roots: vec![],
+        };
+        let (off, on) = (ctx(false), ctx(true));
+        assert_eq!(hold_arg(&off, &json!({ "tab": 1, "x": 1, "y": 1 }), 1).await.unwrap(), None, "no hold, no lab needed");
+        let refused = hold_arg(&off, &json!({ "tab": 1, "hold": 3000 }), 1).await.unwrap_err().to_string();
+        assert!(refused.contains("\"Press and hold\" under labs"), "{refused}");
+        assert_eq!(hold_arg(&on, &json!({ "tab": 1, "hold": 3000 }), 1).await.unwrap(), Some(3000));
+        assert!(hold_arg(&on, &json!({ "tab": 1, "hold": 0 }), 1).await.is_err());
+        assert!(hold_arg(&on, &json!({ "tab": 1, "hold": 30001 }), 1).await.is_err());
+        assert!(hold_arg(&on, &json!({ "tab": 1, "hold": 3000 }), 2).await.is_err(), "one press only");
+        // Playwright's delay from execute: never an error, a hold only for one click with the lab on.
+        for (args, count) in [(json!({ "tab": 1, "delay": 50 }), 1), (json!({ "tab": 1, "delay": 50.5 }), 2), (json!({ "tab": 1, "delay": 99999 }), 1)] {
+            assert_eq!(hold_arg(&off, &args, count).await.unwrap(), None, "lab off: {args} is ignored as before");
+        }
+        assert_eq!(hold_arg(&on, &json!({ "tab": 1, "delay": 50.5 }), 1).await.unwrap(), Some(51), "rounded");
+        assert_eq!(hold_arg(&on, &json!({ "tab": 1, "delay": 99999 }), 1).await.unwrap(), Some(30_000), "capped");
+        assert_eq!(hold_arg(&on, &json!({ "tab": 1, "delay": 3100 }), 2).await.unwrap(), None, "a double click keeps clicking");
+        assert_eq!(hold_arg(&on, &json!({ "tab": 1, "delay": 0.2 }), 1).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn frame_scopes_selectors_once_its_lab_is_on() {
+        let ctx = |labs: bool| browse_core::ToolContext {
+            browser: std::sync::Arc::new(
+                browse_core::testing::SingleTabBrowser::new(browse_cdp::CdpTabDriver::new(std::sync::Arc::new(NoCdp(tokio::sync::broadcast::channel(1).0))))
+                    .with_labs(labs),
+            ),
+            file_roots: vec![],
+        };
+        let (off, on) = (ctx(false), ctx(true));
+        let plain = json!({ "tab": 1, "selector": ".cm-content", "value": "x" });
+        assert_eq!(frame_arg(&off, "fill", plain.clone()).await.unwrap(), plain, "no frame, no lab needed");
+        let framed = json!({ "tab": 1, "frame": "iframe[title=\"Cells\"]", "selector": ".cm-content", "value": "x" });
+        assert_eq!(frame_arg(&off, "eval", framed.clone()).await.unwrap(), framed, "eval keeps its own frame");
+        let refused = frame_arg(&off, "fill", framed.clone()).await.unwrap_err().to_string();
+        assert!(refused.contains("\"Iframe option for input tools\" under labs"), "{refused}");
+        assert_eq!(
+            frame_arg(&on, "fill", framed).await.unwrap(),
+            json!({ "tab": 1, "selector": "iframe[title=\"Cells\"] >> frame >> .cm-content", "value": "x" })
+        );
+        let fields = json!({ "tab": 1, "frame": "iframe", "fields": [{ "selector": "#a", "value": "1" }, { "ref": "e3", "value": "2" }] });
+        assert_eq!(
+            frame_arg(&on, "fill", fields).await.unwrap(),
+            json!({ "tab": 1, "fields": [{ "selector": "iframe >> frame >> #a", "value": "1" }, { "ref": "e3", "value": "2" }] })
+        );
+        assert!(frame_arg(&on, "click", json!({ "tab": 1, "frame": "iframe", "ref": "e3" })).await.is_err(), "a ref knows its iframe");
+        assert!(frame_arg(&on, "click", json!({ "tab": 1, "frame": "iframe", "x": 1, "y": 1 })).await.is_err(), "frame needs a selector");
+        assert!(frame_arg(&on, "press", json!({ "tab": 1, "frame": 3, "selector": "#a" })).await.is_err());
+    }
+
+    #[test]
+    fn moved_needs_a_previous_box_and_a_real_change() {
+        assert!(!moved(None, [10.0, 20.0, 5.0, 5.0]));
+        assert!(!moved(Some([10.0, 20.0, 5.0, 5.0]), [10.0, 20.2, 5.0, 5.0]));
+        assert!(moved(Some([10.0, 20.0, 5.0, 5.0]), [10.0, 26.0, 5.0, 5.0]));
+        assert!(moved(Some([10.0, 20.0, 5.0, 5.0]), [10.0, 20.0, 5.0, 9.0]));
+    }
 }

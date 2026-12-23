@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.5-omp.4"
+version = "0.5.1-omp.1"
 edition = "2024"
 license = "MIT"
 
@@ -15,10 +15,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
-tracing = "0.1"
 browse-core = { path = "crates/browse-core" }
 browse-cdp = { path = "crates/browse-cdp" }
 browse-bidi = { path = "crates/browse-bidi" }
+browse-ffext = { path = "crates/browse-ffext" }
 browse-relay = { path = "crates/browse-relay" }
 browse-page = { path = "crates/browse-page" }
 browse-capture = { path = "crates/browse-capture" }
@@ -30,3 +30,29 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# Workspace crates stay small at "z"; these hot dependencies (PNG encode/decode, deflate, checksums, JSON, base64)
+# run at full speed. Measured: labels screenshot 29.4 → 16.8 ms relay CPU for +8% binary size.
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.fdeflate]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.simd-adler32]
+opt-level = 3
+
+[profile.release.package.crc32fast]
+opt-level = 3
+
+[profile.release.package.serde_json]
+opt-level = 3
+
+[profile.release.package.base64]
+opt-level = 3

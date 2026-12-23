@@ -72,7 +72,7 @@ impl Env {
     }
 
     pub fn context(&self) -> ToolContext {
-        ToolContext { browser: self.browser.clone(), file_roots: vec![self.files.path().to_path_buf()], in_script: false }
+        ToolContext { browser: self.browser.clone(), file_roots: vec![self.files.path().to_path_buf()] }
     }
 
     /// Runs the scenarios in order, each in fresh tabs; returns every step recorded.
@@ -137,6 +137,19 @@ fn parse(text: &str) -> Value {
 }
 
 /// The ref on the first snapshot line containing `needle`.
+/// A result that breaks its tool's output schema becomes an error: clients that validate structured content reject it.
+fn schema_checked(output: ToolOutput, schema: Option<Value>) -> ToolOutput {
+    if output.is_error {
+        return output;
+    }
+    let Some(schema) = schema else { return output };
+    let Some(value @ Value::Object(_)) = output.structured_content.clone().or_else(|| serde_json::from_str(&text_of(&output)).ok()) else { return output };
+    match browse_core::schema_mismatch(&schema, &value) {
+        Some(problem) => ToolOutput::error(format!("the result doesn't match the output schema: {problem}\n{value}")),
+        None => output,
+    }
+}
+
 pub fn ref_of(snapshot: &str, needle: &str) -> anyhow::Result<String> {
     let line = snapshot
         .lines()
@@ -174,8 +187,9 @@ impl Run<'_> {
     /// Calls a tool without recording it (for the sweep's own bookkeeping).
     pub async fn quiet(&self, tool: &str, args: Value) -> anyhow::Result<ToolOutput> {
         let tool = self.env.tools.get(tool).ok_or_else(|| anyhow!("no tool {tool}"))?.clone();
+        let schema = tool.spec().output_schema;
         match tokio::time::timeout(STEP_TIMEOUT, tool.call(self.env.context(), args)).await {
-            Ok(Ok(output)) => Ok(output),
+            Ok(Ok(output)) => Ok(schema_checked(output, schema)),
             Ok(Err(error)) => Ok(ToolOutput::error(format!("{error:#}"))),
             Err(_) => bail!("the call did not finish within {} s", STEP_TIMEOUT.as_secs()),
         }
@@ -410,9 +424,8 @@ async fn spa(r: &mut Run<'_>) -> anyhow::Result<()> {
     r.eval("not-found-timing", tab, "(() => { const e = performance.getEntriesByType('navigation')[0]; return [e.responseStatus, e.name, document.title] })()").await?;
     r.ok("server-error", "navigate", json!({ "tab": tab, "url": r.url("/status/500") })).await?;
     r.ok("spa-again", "navigate", json!({ "tab": tab, "url": r.url("/spa") })).await?;
-    let home_downloads = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(|h| PathBuf::from(h).join("Downloads").join("conformance.bin"));
+    let home_downloads = browse_core::files::home_dir()
+        .map(|h| h.join("Downloads").join("conformance.bin"));
     let existed = home_downloads.as_ref().is_some_and(|p| p.exists());
     r.ok("download-link", "click", json!({ "tab": tab, "selector": "text=Download file" })).await?;
     let target = r.downloads().join("conformance.bin");
@@ -682,7 +695,9 @@ async fn emulation(r: &mut Run<'_>) -> anyhow::Result<()> {
 async fn policy(r: &mut Run<'_>) -> anyhow::Result<()> {
     let opened = r.ok("open-read-only", "navigate", json!({ "url": r.url("/policy"), "readOnly": true })).await?;
     let tab = opened["tab"].as_i64().unwrap_or(1);
-    r.viewport("viewport", tab).await?;
+    let (width, height) = VIEWPORT;
+    r.err("viewport-refused", "emulate", json!({ "tab": tab, "viewport": { "width": width, "height": height, "deviceScaleFactor": 1 } })).await?;
+    r.ok("media-allowed", "emulate", json!({ "tab": tab, "colorScheme": "dark" })).await?;
     r.err("click-refused", "click", json!({ "tab": tab, "selector": "#b" })).await?;
     r.err("navigate-refused", "navigate", json!({ "tab": tab, "url": r.url("/app") })).await?;
     r.text("snapshot-allowed", "snapshot", json!({ "tab": tab })).await?;

@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, test } from "bun:test"
 import { installChrome, settle } from "./chrome-stub"
 
 // The relay's debugger attachments across a service worker restart (debugger-hub.ts): the stored list survives the
-// worker, and the new worker replaces each attachment it inherited with a fresh one.
+// worker, and the new worker adopts each attachment it inherited that still answers, replacing only a stale one.
 
 const stub = installChrome()
 const calls: string[] = []
@@ -10,19 +10,27 @@ const calls: string[] = []
 const attached = new Set<number>()
 /** Tabs DevTools or another extension holds: chrome refuses ours and our commands fail on them. */
 const foreign = new Set<number>()
+/** Tabs whose browser target answers Target.getTargetInfo, but whose renderer is wedged (Page.getLayoutMetrics hangs). */
+const wedged = new Set<number>()
 let slowGet = false
+/** Tabs whose attach Chrome never answers (another extension's UI took the tab over). */
+const hung = new Set<number>()
 Object.assign((stub.chrome as unknown as { debugger: object }).debugger, {
   async attach({ tabId }: { tabId: number }) {
     calls.push(`attach ${tabId}`)
+    if (hung.has(tabId)) return await new Promise(() => {})
     if (attached.has(tabId) || foreign.has(tabId)) throw new Error("Another debugger is already attached to the tab")
     attached.add(tabId)
+    wedged.delete(tabId)
   },
   async detach({ tabId }: { tabId: number }) {
     calls.push(`detach ${tabId}`)
     attached.delete(tabId)
+    wedged.delete(tabId)
   },
-  async sendCommand({ tabId }: { tabId: number }) {
+  async sendCommand({ tabId }: { tabId: number }, method?: string) {
     if (!attached.has(tabId)) throw new Error("Debugger is not attached to the tab")
+    if (wedged.has(tabId) && method === "Page.getLayoutMetrics") return await new Promise(() => {})
     return {}
   },
 })
@@ -50,6 +58,8 @@ beforeEach(async () => {
   calls.length = 0
   attached.clear()
   foreign.clear()
+  wedged.clear()
+  hung.clear()
   slowGet = false
   await stub.chrome.storage.local.remove("agentRelayAttached")
   window = (await stub.chrome.windows.create({ url: "https://user.example/", focused: true })).id
@@ -78,12 +88,38 @@ describe("relay attachments across a worker restart", () => {
     expect(DebuggerHub.attachedTabs()).not.toContain(tab.id)
   })
 
-  test("a new worker replaces an inherited attachment with a fresh one, whatever page the tab shows now", async () => {
+  test("an attach Chrome never answers fails in time, and the next attach tries again", async () => {
+    const tab = await stub.chrome.tabs.create({ windowId: window, url: "https://example.com/hung", active: false })
+    hung.add(tab.id)
+    await expect(DebuggerHub.attach(tab.id, 20)).rejects.toThrow("Could not attach to this tab: attaching timed out")
+    expect(DebuggerHub.attachedTabs()).not.toContain(tab.id)
+    hung.delete(tab.id)
+    await DebuggerHub.attach(tab.id, 20)
+    expect(DebuggerHub.attachedTabs()).toContain(tab.id)
+    await DebuggerHub.detach(tab.id)
+  })
+
+  test("a new worker adopts an inherited attachment that answers, whatever page the tab shows now", async () => {
     const tab = await stub.chrome.tabs.create({ windowId: window, url: "https://example.com/a", active: false })
     // What the old worker stored; Chrome kept its attachment, and the page navigated while no worker ran.
     await stub.chrome.storage.local.set({ agentRelayAttached: [{ tabId: tab.id, url: "https://example.com/before" }] })
     attached.add(tab.id)
     await DebuggerHub.restore()
+    // No detach and re-attach: that would flash the debugging infobar and resize the page again for nothing.
+    expect(calls).toEqual([])
+    expect(DebuggerHub.attachedTabs()).toContain(tab.id)
+    await settled()
+    expect((await stored()).find((item) => item.tabId === tab.id)?.url).toBe("https://example.com/a")
+    await DebuggerHub.detach(tab.id)
+  })
+
+  test("an inherited attachment whose renderer is wedged is detached and attached again", async () => {
+    const tab = await stub.chrome.tabs.create({ windowId: window, url: "https://example.com/wedged", active: false })
+    await stub.chrome.storage.local.set({ agentRelayAttached: [{ tabId: tab.id, url: "https://example.com/wedged" }] })
+    attached.add(tab.id)
+    wedged.add(tab.id)
+    await DebuggerHub.restore(20)
+    // Target.getTargetInfo succeeds, but Page.getLayoutMetrics times out: detach and re-attach clears the wedged state.
     expect(calls).toEqual([`detach ${tab.id}`, `attach ${tab.id}`])
     expect(DebuggerHub.attachedTabs()).toContain(tab.id)
     await detach(tab.id)
@@ -105,5 +141,32 @@ describe("relay attachments across a worker restart", () => {
     expect(DebuggerHub.attachedTabs()).toContain(tab.id)
     DebuggerHub.markDetached(tab.id)
     expect(DebuggerHub.attachedTabs()).not.toContain(tab.id)
+  })
+})
+
+describe("an attachment the extension's memory still lists", () => {
+  test("is attached again once Chrome no longer holds it, instead of reporting success", async () => {
+    const tab = await stub.chrome.tabs.create({ windowId: window, url: "https://example.com/stale", active: false })
+    await DebuggerHub.attach(tab.id)
+    // Chrome dropped the attachment without onDetach reaching the extension.
+    attached.delete(tab.id)
+    calls.length = 0
+    await DebuggerHub.attach(tab.id)
+    expect(calls).toEqual([`attach ${tab.id}`])
+    expect(attached.has(tab.id)).toBe(true)
+    await DebuggerHub.detach(tab.id)
+  })
+
+  test("a detach during an attach in flight leaves the tab detached, in memory and in Chrome", async () => {
+    const tab = await stub.chrome.tabs.create({ windowId: window, url: "https://example.com/racing", active: false })
+    const attaching = DebuggerHub.attach(tab.id)
+    await DebuggerHub.detach(tab.id)
+    await attaching
+    expect(DebuggerHub.attachedTabs()).not.toContain(tab.id)
+    expect(attached.has(tab.id)).toBe(false)
+    // The next attach really attaches.
+    await DebuggerHub.attach(tab.id)
+    expect(attached.has(tab.id)).toBe(true)
+    await DebuggerHub.detach(tab.id)
   })
 })

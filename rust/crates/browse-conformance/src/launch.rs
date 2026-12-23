@@ -132,7 +132,7 @@ impl Launched {
 }
 
 fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from)
+    browse_core::files::home_dir()
 }
 
 /// Where Playwright keeps its browsers on this OS.
@@ -171,25 +171,7 @@ fn playwright_builds(prefix: &str, inner: &[&str]) -> Vec<PathBuf> {
     found.into_iter().map(|(_, path)| path).collect()
 }
 
-fn on_path(names: &[&str]) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        for name in names {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-            #[cfg(windows)]
-            {
-                let exe = dir.join(format!("{name}.exe"));
-                if exe.is_file() {
-                    return Some(exe);
-                }
-            }
-        }
-    }
-    None
-}
+use browse_core::sys::first_on_path as on_path;
 
 /// The Chromium to test and whether it is the headless shell.
 pub fn chromium_binary() -> Option<(PathBuf, bool)> {

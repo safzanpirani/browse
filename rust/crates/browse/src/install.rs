@@ -5,6 +5,7 @@
 //!   install script   ~/.local/bin/browse is this executable already, and updates itself from the release service
 //!   npm/bun/pnpm/yarn/volta global   the package manager's own `browse` shim, which that manager updates; nothing
 //!                    is copied (a copy would be a second browse that forks the updates)
+//!   pacman / AUR     /usr/bin/browse, managed by pacman; nothing is copied (updates come from pacman / an AUR helper)
 //!   npx/bunx/dlx, or a binary run from anywhere else   copied to ~/.local/bin, which then updates itself
 //!   checkout build   used where it is; it doesn't update
 
@@ -181,7 +182,9 @@ fn needs_node(file: &Path) -> bool {
 
 /// Whether `file` is a browse executable: it answers `--version` with a version.
 fn is_browse(file: &Path) -> bool {
-    let output = std::process::Command::new(file).arg("--version").env("OPENCODE_BROWSER_AUTOSTART", "0").stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output();
+    let mut command = std::process::Command::new(file);
+    command.arg("--version").env("OPENCODE_BROWSER_AUTOSTART", "0").stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    let output = browse_core::sys::no_window(&mut command).output();
     output.is_ok_and(|o| {
         let text = String::from_utf8_lossy(&o.stdout);
         let text = text.trim();
@@ -191,6 +194,13 @@ fn is_browse(file: &Path) -> bool {
 
 /// How to remove another browse found at `file`, as its path suggests it was installed.
 fn removal(file: &Path) -> String {
+    removal_with_root(file, Path::new("/"))
+}
+
+fn removal_with_root(file: &Path, root: &Path) -> String {
+    if let Some(pacman) = method::pacman_install(file, root) {
+        return format!("`sudo pacman -R {}`", pacman.package);
+    }
     let target = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf()).to_string_lossy().replace('\\', "/");
     let text = format!("{}|{target}", file.to_string_lossy().replace('\\', "/"));
     if text.contains("/.bun/") {
@@ -225,7 +235,8 @@ fn other_browses(entry: &Path) -> Vec<(PathBuf, bool)> {
             }
             if canonical(&file) == mine || file == entry {
                 seen_mine = true;
-            } else if !found.iter().any(|(f, _)| canonical(f) == canonical(&file)) {
+            } else if !found.iter().any(|(f, _)| canonical(f) == canonical(&file)) && is_browse(&file) {
+                // Only real browse executables: Debian's xdg-utils ships /usr/bin/browse as an alias of xdg-open.
                 found.push((file, !seen_mine));
             }
         }
@@ -276,7 +287,12 @@ fn self_updating(binary: &Path, flags: &Flags) {
 /// Puts browse where it stays up to date (see the module comment) and returns the command agents run.
 fn place(flags: &Flags) -> anyhow::Result<PathBuf> {
     let exe = relay::current_exe()?;
-    match method::install() {
+    let copy = bin_root().join(method::EXECUTABLE);
+    place_install(method::install(), exe, &copy, flags)
+}
+
+fn place_install(install: Install, exe: PathBuf, copy: &Path, flags: &Flags) -> anyhow::Result<PathBuf> {
+    match install {
         Install::Binary(binary) => {
             self_updating(&binary, flags);
             Ok(binary)
@@ -290,12 +306,30 @@ fn place(flags: &Flags) -> anyhow::Result<PathBuf> {
                 None => global.binary().unwrap_or(exe),
             };
             println!("✓ browse {VERSION} is installed with {manager} ({}). {manager} keeps it up to date; nothing else is installed.", tilde(&entry));
-            let copy = bin_root().join(method::EXECUTABLE);
-            let separate = copy.is_file() && std::fs::canonicalize(&copy).ok() != std::fs::canonicalize(&entry).ok();
-            if separate && is_browse(&copy) {
-                match std::fs::remove_file(&copy) {
-                    Ok(()) => println!("✓ Removed the separate browse at {}, so only the {manager} install runs and updates", tilde(&copy)),
-                    Err(error) => println!("! Couldn't remove the separate browse at {} ({error}); delete it so only the {manager} install runs.", tilde(&copy)),
+            let separate = copy.is_file() && std::fs::canonicalize(copy).ok() != std::fs::canonicalize(&entry).ok();
+            if separate && is_browse(copy) {
+                match std::fs::remove_file(copy) {
+                    Ok(()) => println!("✓ Removed the separate browse at {}, so only the {manager} install runs and updates", tilde(copy)),
+                    Err(error) => println!("! Couldn't remove the separate browse at {} ({error}); delete it so only the {manager} install runs.", tilde(copy)),
+                }
+            }
+            warn_other_browses(&entry);
+            Ok(entry)
+        }
+        Install::Pacman(pacman) => {
+            let entry = pacman.binary;
+            println!(
+                "✓ browse {VERSION} is installed with pacman ({} at {}). Update it with your AUR helper (`yay -Syu {}` or `paru -Syu {}`); nothing else is installed.",
+                pacman.package,
+                tilde(&entry),
+                pacman.package,
+                pacman.package,
+            );
+            let separate = copy.is_file() && std::fs::canonicalize(copy).ok() != std::fs::canonicalize(&entry).ok();
+            if separate && is_browse(copy) {
+                match std::fs::remove_file(copy) {
+                    Ok(()) => println!("✓ Removed the separate browse at {}, so only the pacman install runs", tilde(copy)),
+                    Err(error) => println!("! Couldn't remove the separate browse at {} ({error}); delete it so only the pacman install runs.", tilde(copy)),
                 }
             }
             warn_other_browses(&entry);
@@ -468,7 +502,7 @@ pub fn install(args: &[String]) -> anyhow::Result<i32> {
     if let Some(opencode) = opencode {
         saved["opencode"] = json!(opencode);
     }
-    update::write_private(&setup::settings_path(), format!("{saved:#}\n").as_bytes())?;
+    browse_core::files::write_private_json(&setup::settings_path(), &saved)?;
 
     let agent = !std::io::stdout().is_terminal();
     if agent && !flags.none && let Some(caller) = caller {
@@ -617,6 +651,8 @@ pub fn uninstall(args: &[String]) -> anyhow::Result<i32> {
             Manager::Volta { .. } => "volta uninstall @opencode/browse",
         };
         println!("browse itself is still installed with {}: run `{words}` to remove it.", global.manager.name());
+    } else if let Install::Pacman(pacman) = &install {
+        println!("browse itself is still installed with pacman: run `sudo pacman -R {}` to remove it.", pacman.package);
     }
     if paired {
         println!("Remove the browse extension from your browser to finish (chrome://extensions).");
@@ -682,5 +718,46 @@ mod tests {
         let nothing = [location("opencode", false), location("claude", false)];
         assert_eq!(plan(&nothing, &none, true, None, None), (true, vec!["opencode"]));
         assert_eq!(plan(&nothing, &none, false, None, None), (false, vec![]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_browse_versions_count() {
+        let dir = std::env::temp_dir().join(format!("browse-is-browse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = |name: &str, output: &str| {
+            let file = dir.join(name);
+            // Write from a child process so this process never holds a writable fd that another test's `fork()`
+            // could inherit and turn the immediate exec into ETXTBSY on Linux.
+            let status = std::process::Command::new("/bin/sh")
+                .args(["-c", r#"printf '#!/bin/sh\necho "%s"\n' "$1" > "$2" && chmod 755 "$2""#, "sh", output])
+                .arg(&file)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            file
+        };
+        // xdg-utils on Debian/Ubuntu installs /usr/bin/browse as a link to xdg-open.
+        assert!(!is_browse(&script("xdg", "xdg-open 1.1.3")));
+        assert!(is_browse(&script("real", "0.4.0")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pacman_install_does_not_copy_second_binary() {
+        let dir = std::env::temp_dir().join(format!("browse-pacman-place-{}", crate::session::random_u64()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(dir).unwrap();
+        let usr_bin = dir.join("usr").join("bin").join(method::EXECUTABLE);
+        std::fs::create_dir_all(usr_bin.parent().unwrap()).unwrap();
+        std::fs::write(&usr_bin, "").unwrap();
+        std::fs::create_dir_all(dir.join("var/lib/pacman/local/opencode-browse-bin-0.4.0-1")).unwrap();
+        let copy = dir.join("home/.local/bin").join(method::EXECUTABLE);
+        let install = Install::Pacman(method::Pacman { binary: usr_bin.clone(), package: "opencode-browse-bin".into() });
+        let entry = place_install(install, usr_bin.clone(), &copy, &Flags::default()).unwrap();
+        assert_eq!(entry, usr_bin);
+        assert!(!copy.exists(), "pacman install must not create a second copy in ~/.local/bin");
+        assert_eq!(removal_with_root(&usr_bin, &dir), "`sudo pacman -R opencode-browse-bin`");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -11,147 +11,104 @@
 //! - On-screen screenshot regions cut out of a clip-less viewport capture, so the user's view never resizes
 
 mod console;
+mod eval;
+mod file_chooser;
 mod input;
 mod network;
 mod pdf;
 mod raster;
 mod screencast;
+mod ua;
 pub mod wire;
 
-pub use wire::{Cdp, CdpError, CdpEvent};
+pub use wire::{Cdp, CdpError, CdpEvent, DEBUGGER_REATTACHED};
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine;
 use browse_core::{
     Arg, BodyKind, CallOptions, CaptureDriver, CloseReason, ConsoleEvent, Dialog, DialogKind, DocumentId, DragOutcome,
-    DriverError, DriverResult, Emulation, Eval, Evaluated, FileChooser, FileChooserArm, Frame, FrameId, Image,
-    ImageFormat, JsError, KeyEvent, LoadState, Modifiers, MouseButton, NavigationError, NavigationErrorKind,
-    NavigationId, NetworkEvent, NetworkOptions, PageEvent, PdfOptions, PointerEvent, PointerStep, Realm, Receiver, RemoteRef, RequestId,
-    Returns, Screencast,
-    ScreencastFrame, ScreencastOptions, Screenshot, ScreenshotArea, Subscription, TabDriver, Viewport, World,
+    DriverError, DriverResult, Emulation, Eval, FileChooser, FileChooserArm, Frame, FrameId, Image, KeyEvent,
+    LoadState, Modifiers, NavigationError, NavigationErrorKind, NavigationId, NetQuiet, NetQuietDisarm, NetworkEvent, NetworkOptions, PageEvent, PdfOptions,
+    PointerEvent, PointerStep, Realm, Receiver, RemoteRef, RequestId, Screencast, ScreencastFrame, ScreencastOptions,
+    Screenshot, Subscription, TabDriver, Viewport, World,
 };
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, watch};
 
 use crate::network::{NetworkBodyMap, NetworkDomain};
+use crate::file_chooser::{PendingFileChooser, file_chooser_frame, file_chooser_session_gone};
 use crate::wire::map_cdp_error;
 
-const TILE_SIDE: f64 = 4_096.0;
-const MAX_TILED_PIXELS: u64 = 16 * 1024 * 1024;
-
-fn next_document_id() -> DocumentId {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    DocumentId(NEXT.fetch_add(1, Ordering::Relaxed))
-}
-
-fn world_name() -> String {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("__b{:x}", (nanos as u64) ^ (std::process::id() as u64).rotate_left(17))
-}
-
-fn str_of(value: &Value, key: &str) -> String {
+pub(crate) fn str_of(value: &Value, key: &str) -> String {
     value.get(key).and_then(Value::as_str).unwrap_or_default().to_string()
 }
 
-fn is_fragment_change(current: &str, next: &str) -> bool {
-    let cur_base = current.split('#').next().unwrap_or("");
-    let next_base = next.split('#').next().unwrap_or("");
-    next.contains('#') && !current.is_empty() && cur_base == next_base
-}
-
-/// The frame a chooser event belongs to, but only when the event came from that frame's own session.
-fn file_chooser_frame(st: &DriverState, named: &str, session: &Option<String>) -> Option<(FrameId, DocumentId)> {
-    let named = FrameId::from(named);
-    let frame = if !named.as_str().is_empty() {
-        Some(named)
-    } else if let Some(session) = session.as_ref() {
-        st.sessions.get(session).cloned()
-    } else {
-        st.main_frame.clone()
-    }?;
-    let entry = st.frames.get(&frame)?;
-    (entry.session.as_deref() == session.as_deref()).then(|| (frame.clone(), entry.frame.document))
-}
-
-/// Errors that just mean the child session went away while it was being armed.
-fn file_chooser_session_gone(error: &CdpError) -> bool {
-    match error {
-        CdpError::TargetClosed | CdpError::Disconnected => true,
-        CdpError::Protocol(message) => [
-            "No session with given id",
-            "Session closed",
-            "Target closed",
-            "No target with given id",
-            "Detached while handling command",
-        ]
-        .iter()
-        .any(|needle| message.contains(needle)),
-        CdpError::Timeout(_) => false,
-    }
-}
-
-struct PendingFileChooser {
-    frame: FrameId,
-    /// The frame's document when the chooser opened; a later document makes the node stale.
-    document: DocumentId,
-    backend_node_id: Option<i64>,
-}
-
 #[derive(Clone)]
-struct FrameEntry {
-    frame: Frame,
-    loader_id: String,
-    session: Option<String>,
+pub(crate) struct FrameEntry {
+    pub(crate) frame: Frame,
+    pub(crate) loader_id: String,
+    pub(crate) session: Option<String>,
 }
 
 #[derive(Default)]
-struct DriverState {
-    main_frame: Option<FrameId>,
-    frames: HashMap<FrameId, FrameEntry>,
+pub(crate) struct DriverState {
+    pub(crate) main_frame: Option<FrameId>,
+    pub(crate) frames: HashMap<FrameId, FrameEntry>,
     /// Active child target sessions (`session_id` -> `target_id`).
-    sessions: HashMap<String, FrameId>,
+    pub(crate) sessions: HashMap<String, FrameId>,
     /// Child sessions whose `Page.enable` finished, so chooser interception can be armed on them.
-    ready_sessions: HashSet<String>,
+    pub(crate) ready_sessions: HashSet<String>,
     /// Cached isolated world CDP `executionContextId` per `(frame_id, document_id)`.
-    isolated_worlds: HashMap<(FrameId, DocumentId), i64>,
+    pub(crate) isolated_worlds: HashMap<(FrameId, DocumentId), i64>,
     /// Active CDP session scope that opened the current JS dialog.
-    dialog_scope: Option<String>,
+    pub(crate) dialog_scope: Option<String>,
+    /// Whether a JS dialog is currently open (distinct from `dialog_scope`, which is `None` for root-tab dialogs).
+    pub(crate) dialog_open: bool,
+    /// Incremented whenever a JS dialog opens, debugger reattaches, or a button release commits so late `Down` acks
+    /// never restore cleared buttons.
+    pub(crate) button_generation: u64,
     /// Pressed mouse buttons bitmask for CDP `Input.dispatchMouseEvent`.
-    buttons: i64,
+    pub(crate) buttons: i64,
     /// Captured HTML5 drag payload from `Input.dragIntercepted`.
-    drag_data: Option<Value>,
+    pub(crate) drag_data: Option<Value>,
     /// The latest native file chooser seen while interception was armed.
-    file_chooser: Option<PendingFileChooser>,
+    pub(crate) file_chooser: Option<PendingFileChooser>,
     /// Whether file chooser interception is enabled on the tab and every attached child session.
-    intercept_file_chooser: bool,
+    pub(crate) intercept_file_chooser: bool,
     /// Generation of the current arm; a disarm only acts while its generation is current.
-    file_chooser_generation: u64,
+    pub(crate) file_chooser_generation: u64,
     /// Whether `Closed` terminal event has already been emitted.
-    closed: bool,
+    pub(crate) closed: bool,
+    /// Counts the relay attaching the debugger to the page again: each needs the frame tree and lifecycle events set up
+    /// anew.
+    pub(crate) reattach_generation: u64,
+    /// The newest reattach the driver finished catching up with.
+    pub(crate) recovered_generation: u64,
+    /// The loader and document of each frame a reattach dropped until auto-attach brings it back (cross-origin
+    /// iframes): one that comes back with the same loader is the same document, so its snapshot refs still hold.
+    pub(crate) reattached_documents: HashMap<FrameId, (String, DocumentId)>,
 }
 
-struct Shared {
-    cdp: Arc<dyn Cdp>,
-    world_name: String,
-    state: Mutex<DriverState>,
-    events: Mutex<Option<broadcast::Sender<PageEvent>>>,
-    drag_watch: watch::Sender<u64>,
-    file_chooser_watch: watch::Sender<u64>,
+pub(crate) struct Shared {
+    pub(crate) cdp: Arc<dyn Cdp>,
+    pub(crate) world_name: String,
+    pub(crate) state: Mutex<DriverState>,
+    pub(crate) events: Mutex<Option<broadcast::Sender<PageEvent>>>,
+    pub(crate) drag_watch: watch::Sender<u64>,
+    pub(crate) file_chooser_watch: watch::Sender<u64>,
     /// Serializes file chooser interception transitions across the tab and its child sessions.
-    file_chooser_lock: tokio::sync::Mutex<()>,
-    page_init: tokio::sync::OnceCell<()>,
-    world_lock: tokio::sync::Mutex<()>,
-    network_domain: Arc<Mutex<NetworkDomain>>,
-    network_bodies: Arc<Mutex<NetworkBodyMap>>,
+    pub(crate) file_chooser_lock: tokio::sync::Mutex<()>,
+    pub(crate) page_init: tokio::sync::OnceCell<()>,
+    /// Serializes catching up after a reattach.
+    pub(crate) reattach_lock: tokio::sync::Mutex<()>,
+    pub(crate) world_lock: tokio::sync::Mutex<()>,
+    pub(crate) network_domain: Arc<Mutex<NetworkDomain>>,
+    pub(crate) network_bodies: Arc<Mutex<NetworkBodyMap>>,
 }
 
 impl Shared {
@@ -176,7 +133,7 @@ impl Shared {
         }
     }
 
-    fn session_for(&self, frame: &FrameId) -> Option<String> {
+    pub(crate) fn session_for(&self, frame: &FrameId) -> Option<String> {
         self.state
             .lock()
             .unwrap()
@@ -185,7 +142,7 @@ impl Shared {
             .and_then(|entry| entry.session.clone())
     }
 
-    fn document_for(&self, frame: &FrameId) -> DocumentId {
+    pub(crate) fn document_for(&self, frame: &FrameId) -> DocumentId {
         self.state
             .lock()
             .unwrap()
@@ -195,36 +152,129 @@ impl Shared {
             .unwrap_or_default()
     }
 
-    async fn ensure_page_enabled(&self) -> DriverResult<()> {
+    pub(crate) async fn ensure_page_enabled(&self) -> DriverResult<()> {
         self.page_init
             .get_or_try_init(|| async {
-                self.cdp.send("Page.enable", json!({}), None).await.map_err(map_cdp_error)?;
-                let _ = self
-                    .cdp
-                    .send("Page.setLifecycleEventsEnabled", json!({ "enabled": true }), None)
-                    .await;
-                let tree = self
-                    .cdp
-                    .send("Page.getFrameTree", json!({}), None)
-                    .await
-                    .map_err(map_cdp_error)?;
-                self.merge_frame_tree(&tree["frameTree"], None, true, None);
-                let _ = self
-                    .cdp
-                    .send(
-                        "Target.setAutoAttach",
-                        json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }),
-                        None,
-                    )
-                    .await;
-                let _ = self
-                    .cdp
-                    .send("Emulation.setFocusEmulationEnabled", json!({ "enabled": true }), None)
-                    .await;
-                Ok(())
+                // Sent together: the session runs them in order, so setup costs two round trips instead of four.
+                // Auto-attach still waits for the frame tree, so the tree never overwrites an attached child's session.
+                // Focus emulation is intentionally not enabled here: forcing it on a hidden/background tab leaves
+                // `document.hidden && document.hasFocus()` true (the relay enables it only on active tabs).
+                let enable = self.cdp.send("Page.enable", json!({}), None);
+                let lifecycle = self.cdp.send("Page.setLifecycleEventsEnabled", json!({ "enabled": true }), None);
+                let frames = async {
+                    let tree = self
+                        .cdp
+                        .send("Page.getFrameTree", json!({}), None)
+                        .await
+                        .map_err(map_cdp_error)?;
+                    self.merge_frame_tree(&tree["frameTree"], None, true, None);
+                    let wait_for_debugger = self.network_domain.lock().unwrap().capture;
+                    let _ = self
+                        .cdp
+                        .send(
+                            "Target.setAutoAttach",
+                            json!({ "autoAttach": true, "waitForDebuggerOnStart": wait_for_debugger, "flatten": true }),
+                            None,
+                        )
+                        .await;
+                    Ok::<_, DriverError>(())
+                };
+                let (enabled, _, frames) = tokio::join!(enable, lifecycle, frames);
+                enabled.map_err(map_cdp_error)?;
+                frames
             })
             .await
-            .copied()
+            .copied()?;
+        // A reattach counts as handled only once every step of catching up succeeded: a caller canceled partway (a
+        // snapshot's deadline) or failed leaves it for the next, and other callers wait on the lock instead of going
+        // ahead of an unfinished catch-up.
+        if self.pending_reattach().is_some() {
+            let _guard = self.reattach_lock.lock().await;
+            if let Some(generation) = self.pending_reattach() {
+                self.catch_up_after_reattach().await?;
+                // A reattach that came while catching up stays pending.
+                let mut st = self.state.lock().unwrap();
+                st.recovered_generation = st.recovered_generation.max(generation);
+            }
+        }
+        Ok(())
+    }
+
+    /// The newest reattach the driver hasn't caught up with, if any.
+    fn pending_reattach(&self) -> Option<u64> {
+        let st = self.state.lock().unwrap();
+        (st.reattach_generation > st.recovered_generation).then_some(st.reattach_generation)
+    }
+
+    /// Sets up what the driver needs on a new attachment: it has Page enabled again (by the relay), but nothing else.
+    async fn catch_up_after_reattach(&self) -> DriverResult<()> {
+        self.cdp
+            .send("Page.setLifecycleEventsEnabled", json!({ "enabled": true }), None)
+            .await
+            .map_err(map_cdp_error)?;
+        self.reconcile_frame_tree().await?;
+        let wait_for_debugger = self.network_domain.lock().unwrap().capture;
+        self.cdp
+            .send(
+                "Target.setAutoAttach",
+                json!({ "autoAttach": true, "waitForDebuggerOnStart": wait_for_debugger, "flatten": true }),
+                None,
+            )
+            .await
+            .map_err(map_cdp_error)?;
+        Ok(())
+    }
+
+    /// Reads the page's frame tree again and reports what changed since the driver last knew it: frames gone, frames
+    /// new, and documents replaced (the page navigated while the debugger was away).
+    pub(crate) async fn reconcile_frame_tree(&self) -> DriverResult<()> {
+        let tree = self
+            .cdp
+            .send("Page.getFrameTree", json!({}), None)
+            .await
+            .map_err(map_cdp_error)?;
+        let mut present = HashSet::new();
+        Self::tree_ids(&tree["frameTree"], &mut present);
+        let (gone, before) = {
+            let mut st = self.state.lock().unwrap();
+            let gone: Vec<FrameId> = st
+                .frames
+                .values()
+                .filter(|e| e.session.is_none() && !present.contains(e.frame.id.as_str()))
+                .map(|e| e.frame.id.clone())
+                .collect();
+            for id in &gone {
+                Self::remove_frame_tree(&mut st, id);
+            }
+            let before: HashMap<FrameId, DocumentId> = st.frames.iter().map(|(id, e)| (id.clone(), e.frame.document)).collect();
+            (gone, before)
+        };
+        for id in gone {
+            self.emit(PageEvent::FrameDetached(id));
+        }
+        let frames = self.merge_frame_tree(&tree["frameTree"], None, true, None);
+        let main = self.state.lock().unwrap().main_frame.clone();
+        for frame in frames {
+            let known = before.get(&frame.id).copied();
+            if known.is_none() {
+                self.emit(PageEvent::FrameAttached(frame.clone()));
+            }
+            let replaced = known.is_some_and(|document| document != frame.document);
+            if replaced || (known.is_none() && main.as_ref() == Some(&frame.id)) {
+                self.emit(PageEvent::Committed { frame: frame.id, document: frame.document, navigation: None, url: frame.url, name: frame.name });
+            }
+        }
+        Ok(())
+    }
+
+    fn tree_ids(node: &Value, out: &mut HashSet<String>) {
+        let id = str_of(&node["frame"], "id");
+        if !id.is_empty() {
+            out.insert(id);
+        }
+        for child in node["childFrames"].as_array().into_iter().flatten() {
+            Self::tree_ids(child, out);
+        }
     }
 
     fn merge_frame_tree(
@@ -272,6 +322,7 @@ impl Shared {
         let url = format!("{}{}", str_of(frame_obj, "url"), str_of(frame_obj, "urlFragment"));
         let name = str_of(frame_obj, "name");
         let loader = str_of(frame_obj, "loaderId");
+        let (known_loader, known_document) = st.reattached_documents.remove(&id).unwrap_or_default();
 
         let entry = st.frames.entry(id.clone()).or_insert_with(|| FrameEntry {
             frame: Frame {
@@ -279,9 +330,9 @@ impl Shared {
                 parent: parent.clone(),
                 url: String::new(),
                 name: String::new(),
-                document: next_document_id(),
+                document: if known_loader.is_empty() { DocumentId::next() } else { known_document },
             },
-            loader_id: String::new(),
+            loader_id: known_loader,
             session: session.map(str::to_string),
         });
         entry.session = session.map(str::to_string);
@@ -290,7 +341,7 @@ impl Shared {
         }
         if entry.loader_id != loader {
             entry.loader_id = loader;
-            entry.frame.document = next_document_id();
+            entry.frame.document = DocumentId::next();
         }
         entry.frame.url = url;
         entry.frame.name = name;
@@ -308,27 +359,7 @@ impl Shared {
         let Some(main) = st.main_frame.clone() else {
             return st.frames.values().map(|e| e.frame.clone()).collect();
         };
-        let mut out = Vec::new();
-        let mut queue = vec![main];
-        let mut seen = HashSet::new();
-        while let Some(id) = queue.pop() {
-            if !seen.insert(id.clone()) {
-                continue;
-            }
-            if let Some(entry) = st.frames.get(&id) {
-                out.push(entry.frame.clone());
-                let mut children: Vec<FrameId> = st
-                    .frames
-                    .values()
-                    .filter(|e| e.frame.parent.as_ref() == Some(&id))
-                    .map(|e| e.frame.id.clone())
-                    .collect();
-                children.sort();
-                children.reverse();
-                queue.extend(children);
-            }
-        }
-        out
+        browse_core::order_frames(&st.frames, main, |e| e.frame.parent.as_ref(), |e| e.frame.clone())
     }
 
     fn remove_frame_tree(st: &mut DriverState, id: &FrameId) {
@@ -343,130 +374,6 @@ impl Shared {
         }
         st.frames.remove(id);
         st.isolated_worlds.retain(|(f, _), _| f != id);
-    }
-
-    async fn isolated_context(&self, frame: &FrameId) -> DriverResult<(i64, DocumentId, Option<String>)> {
-        {
-            let st = self.state.lock().unwrap();
-            let entry = st.frames.get(frame).ok_or(DriverError::Stale)?;
-            let doc = entry.frame.document;
-            if let Some(&ctx) = st.isolated_worlds.get(&(frame.clone(), doc)) {
-                return Ok((ctx, doc, entry.session.clone()));
-            }
-        }
-        let _guard = self.world_lock.lock().await;
-        let (doc, session) = {
-            let st = self.state.lock().unwrap();
-            let entry = st.frames.get(frame).ok_or(DriverError::Stale)?;
-            let doc = entry.frame.document;
-            if let Some(&ctx) = st.isolated_worlds.get(&(frame.clone(), doc)) {
-                return Ok((ctx, doc, entry.session.clone()));
-            }
-            (doc, entry.session.clone())
-        };
-        let created = self
-            .cdp
-            .send(
-                "Page.createIsolatedWorld",
-                json!({
-                    "frameId": frame.as_str(),
-                    "worldName": self.world_name,
-                    "grantUniveralAccess": true,
-                }),
-                session.as_deref(),
-            )
-            .await
-            .map_err(map_cdp_error)?;
-        let context_id = created["executionContextId"]
-            .as_i64()
-            .ok_or_else(|| DriverError::Protocol("Chrome did not create an isolated world for the frame".into()))?;
-        let mut st = self.state.lock().unwrap();
-        let current_doc = st.frames.get(frame).map(|e| e.frame.document);
-        if current_doc != Some(doc) {
-            return Err(DriverError::Stale);
-        }
-        st.isolated_worlds.insert((frame.clone(), doc), context_id);
-        Ok((context_id, doc, session))
-    }
-
-    fn invalidate_isolated(&self, frame: &FrameId) {
-        self.state
-            .lock()
-            .unwrap()
-            .isolated_worlds
-            .retain(|(f, _), _| f != frame);
-    }
-
-    async fn main_world_document_object(&self, frame: &FrameId) -> DriverResult<(String, DocumentId, Option<String>)> {
-        let (ctx, doc, session) = self.isolated_context(frame).await?;
-        let doc_res = self
-            .cdp
-            .send(
-                "Runtime.evaluate",
-                json!({ "expression": "document", "contextId": ctx }),
-                session.as_deref(),
-            )
-            .await
-            .map_err(map_cdp_error)?;
-        let iso_id = str_of(&doc_res["result"], "objectId");
-        if iso_id.is_empty() {
-            return Err(DriverError::Stale);
-        }
-        let described = self
-            .cdp
-            .send("DOM.describeNode", json!({ "objectId": iso_id }), session.as_deref())
-            .await
-            .map_err(map_cdp_error);
-        let _ = self
-            .cdp
-            .send("Runtime.releaseObject", json!({ "objectId": iso_id }), session.as_deref())
-            .await;
-        let described = described?;
-        let backend = described["node"]["backendNodeId"]
-            .as_i64()
-            .ok_or_else(|| DriverError::Protocol("Chrome did not describe the frame document".into()))?;
-        let resolved = self
-            .cdp
-            .send("DOM.resolveNode", json!({ "backendNodeId": backend }), session.as_deref())
-            .await
-            .map_err(map_cdp_error)?;
-        let object_id = str_of(&resolved["object"], "objectId");
-        if object_id.is_empty() {
-            return Err(DriverError::Protocol("Chrome could not resolve the frame document in main world".into()));
-        }
-        Ok((object_id, doc, session))
-    }
-
-    /// The element behind a file chooser, as a handle in its frame's isolated world.
-    async fn resolve_backend_node(&self, chooser: &PendingFileChooser, backend_node_id: i64) -> DriverResult<RemoteRef> {
-        let current = self
-            .state
-            .lock()
-            .unwrap()
-            .frames
-            .get(&chooser.frame)
-            .map(|entry| entry.frame.document);
-        if current != Some(chooser.document) {
-            return Err(DriverError::Stale);
-        }
-        let (context, document, session) = self.isolated_context(&chooser.frame).await?;
-        if document != chooser.document {
-            return Err(DriverError::Stale);
-        }
-        let resolved = self
-            .cdp
-            .send(
-                "DOM.resolveNode",
-                json!({ "backendNodeId": backend_node_id, "executionContextId": context }),
-                session.as_deref(),
-            )
-            .await
-            .map_err(map_cdp_error)?;
-        let object_id = str_of(&resolved["object"], "objectId");
-        if object_id.is_empty() {
-            return Err(DriverError::Protocol("Chrome could not resolve the file input behind the file chooser".into()));
-        }
-        Ok(RemoteRef::new(chooser.frame.clone(), World::Isolated, document, object_id))
     }
 
     fn handle_cdp_event(self: &Arc<Self>, event: CdpEvent) {
@@ -487,7 +394,7 @@ impl Shared {
                             parent: parent.clone(),
                             url: String::new(),
                             name: String::new(),
-                            document: next_document_id(),
+                            document: DocumentId::next(),
                         },
                         loader_id: String::new(),
                         session: session.clone(),
@@ -525,7 +432,7 @@ impl Shared {
                             parent: parent.clone(),
                             url: String::new(),
                             name: String::new(),
-                            document: next_document_id(),
+                            document: DocumentId::next(),
                         },
                         loader_id: String::new(),
                         session: session.clone(),
@@ -538,7 +445,7 @@ impl Shared {
                     }
                     if entry.loader_id != loader {
                         entry.loader_id = loader.clone();
-                        entry.frame.document = next_document_id();
+                        entry.frame.document = DocumentId::next();
                     }
                     let document = entry.frame.document;
                     st.isolated_worlds.retain(|(f, _), _| f != &id);
@@ -585,7 +492,7 @@ impl Shared {
                     let current = st.frames.get(&id).map(|e| e.frame.url.clone()).unwrap_or_default();
                     let same_doc = kind == "sameDocument"
                         || kind == "historySameDocument"
-                        || (kind.is_empty() && is_fragment_change(&current, &url));
+                        || (kind.is_empty() && browse_core::is_fragment_change(&current, &url));
                     main_matches && !same_doc
                 };
                 if is_main {
@@ -622,7 +529,7 @@ impl Shared {
                         let changed = name == "init" && !loader.is_empty() && entry.loader_id != loader;
                         if changed {
                             entry.loader_id = loader;
-                            entry.frame.document = next_document_id();
+                            entry.frame.document = DocumentId::next();
                         }
                         (entry.frame.document, changed)
                     };
@@ -664,11 +571,21 @@ impl Shared {
                     default_prompt: str_of(params, "defaultPrompt"),
                     url: str_of(params, "url"),
                 };
-                self.state.lock().unwrap().dialog_scope = session;
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.dialog_scope = session;
+                    st.dialog_open = true;
+                    st.button_generation = st.button_generation.wrapping_add(1);
+                    // A modal JS dialog interrupts pointer press state in Chromium.
+                    st.buttons = 0;
+                }
                 self.emit(PageEvent::DialogOpened(dialog));
             }
             "Page.javascriptDialogClosed" => {
-                self.state.lock().unwrap().dialog_scope = None;
+                let mut st = self.state.lock().unwrap();
+                st.dialog_scope = None;
+                st.dialog_open = false;
+                drop(st);
                 let accepted = params["result"].as_bool().unwrap_or(false);
                 self.emit(PageEvent::DialogClosed { accepted });
             }
@@ -726,6 +643,36 @@ impl Shared {
                             .send("Runtime.runIfWaitingForDebugger", json!({}), Some(&child))
                             .await;
                     });
+                }
+            }
+            crate::wire::DEBUGGER_REATTACHED if session.is_none() => {
+                // The old attachment's worlds and child sessions died with it; their frames come back with auto-attach.
+                let removed = {
+                    let mut st = self.state.lock().unwrap();
+                    st.isolated_worlds.clear();
+                    st.sessions.clear();
+                    st.ready_sessions.clear();
+                    st.dialog_scope = None;
+                    st.dialog_open = false;
+                    st.button_generation = st.button_generation.wrapping_add(1);
+                    st.buttons = 0;
+                    st.file_chooser = None;
+                    st.drag_data = None;
+                    let ids: Vec<FrameId> = st.frames.values().filter(|e| e.session.is_some()).map(|e| e.frame.id.clone()).collect();
+                    st.reattached_documents = st
+                        .frames
+                        .values()
+                        .filter(|e| e.session.is_some() && !e.loader_id.is_empty())
+                        .map(|e| (e.frame.id.clone(), (e.loader_id.clone(), e.frame.document)))
+                        .collect();
+                    for id in &ids {
+                        Self::remove_frame_tree(&mut st, id);
+                    }
+                    st.reattach_generation += 1;
+                    ids
+                };
+                for id in removed {
+                    self.emit(PageEvent::FrameDetached(id));
                 }
             }
             "Target.detachedFromTarget" => {
@@ -862,7 +809,7 @@ impl Shared {
 
 /// CDP implementation of `TabDriver`, `CaptureDriver`, and `Screencast`.
 pub struct CdpTabDriver {
-    shared: Arc<Shared>,
+    pub(crate) shared: Arc<Shared>,
     pump: tokio::task::JoinHandle<()>,
 }
 
@@ -874,13 +821,14 @@ impl CdpTabDriver {
         let (file_chooser_watch, _) = watch::channel(0u64);
         let shared = Arc::new(Shared {
             cdp,
-            world_name: world_name(),
+            world_name: eval::world_name(),
             state: Mutex::new(DriverState::default()),
             events: Mutex::new(Some(events)),
             drag_watch,
             file_chooser_watch,
             file_chooser_lock: tokio::sync::Mutex::new(()),
             page_init: tokio::sync::OnceCell::new(),
+            reattach_lock: tokio::sync::Mutex::new(()),
             world_lock: tokio::sync::Mutex::new(()),
             network_domain: Arc::new(Mutex::new(NetworkDomain::default())),
             network_bodies: Arc::new(Mutex::new(NetworkBodyMap::default())),
@@ -902,139 +850,6 @@ impl CdpTabDriver {
 
     pub fn cdp(&self) -> &Arc<dyn Cdp> {
         &self.shared.cdp
-    }
-
-    async fn send_mouse(&self, params: Value) -> DriverResult<()> {
-        self.shared
-            .cdp
-            .send("Input.dispatchMouseEvent", params, None)
-            .await
-            .map_err(map_cdp_error)?;
-        Ok(())
-    }
-
-    async fn set_chooser_dialog(&self, enabled: bool, session: Option<&str>) -> Result<(), CdpError> {
-        self.shared
-            .cdp
-            .send("Page.setInterceptFileChooserDialog", json!({ "enabled": enabled }), session)
-            .await
-            .map(|_| ())
-    }
-
-    fn reset_file_chooser_arm(&self, arm: FileChooserArm) {
-        let mut st = self.shared.state.lock().unwrap();
-        if st.file_chooser_generation == arm.0 {
-            st.intercept_file_chooser = false;
-            st.file_chooser = None;
-        }
-    }
-
-    async fn disable_chooser_root(&self) {
-        if let Err(error) = self.set_chooser_dialog(false, None).await {
-            eprintln!("browse: turning off file chooser interception failed ({error}); retrying once");
-            if let Err(error) = self.set_chooser_dialog(false, None).await {
-                eprintln!("browse: turning off file chooser interception failed again ({error})");
-            }
-        }
-    }
-
-    async fn disable_chooser_child(&self, session: &str) {
-        let Err(error) = self.set_chooser_dialog(false, Some(session)).await else { return };
-        if file_chooser_session_gone(&error) {
-            return;
-        }
-        eprintln!("browse: turning off file chooser interception in a child frame failed ({error}); retrying once");
-        if let Err(error) = self.set_chooser_dialog(false, Some(session)).await
-            && !file_chooser_session_gone(&error)
-        {
-            eprintln!("browse: turning off file chooser interception in a child frame failed again ({error})");
-        }
-    }
-
-    async fn capture_raw(
-        &self,
-        format: ImageFormat,
-        quality: Option<i64>,
-        clip: Option<(f64, f64, f64, f64, f64)>,
-        beyond: bool,
-    ) -> DriverResult<Vec<u8>> {
-        let mut params = json!({
-            "format": format.name(),
-            "captureBeyondViewport": beyond,
-            "fromSurface": true,
-        });
-        if let Some((x, y, width, height, scale)) = clip {
-            params["clip"] = json!({ "x": x, "y": y, "width": width, "height": height, "scale": scale });
-        }
-        if format != ImageFormat::Png {
-            params["quality"] = json!(quality.unwrap_or(80));
-        }
-        // A background/occluded tab's screenshot can wait for a compositor frame that never comes; tiny JPEG
-        // screenshots nudge Chromium to paint one (same mechanism as browse-relay's TabCdp::screenshot).
-        let mut nudge = params.clone();
-        nudge["format"] = json!("jpeg");
-        nudge["quality"] = json!(1);
-        if nudge.get("clip").is_some()
-            && let Some(object) = nudge.as_object_mut()
-        {
-            object.remove("captureBeyondViewport");
-        }
-        let cdp = self.shared.cdp.clone();
-        let nudges = async move {
-            for delay in [600u64, 1_000, 1_500, 2_000, 3_000, 5_000, 8_000] {
-                tokio::time::sleep(Duration::from_millis(delay)).await;
-                let cdp = cdp.clone();
-                let nudge = nudge.clone();
-                tokio::spawn(async move {
-                    let _ = cdp.send("Page.captureScreenshot", nudge, None).await;
-                });
-            }
-            std::future::pending::<()>().await;
-        };
-        let result = tokio::select! {
-            res = self.shared.cdp.send("Page.captureScreenshot", params, None) => res.map_err(map_cdp_error)?,
-            _ = nudges => unreachable!(),
-        };
-        let data = result
-            .get("data")
-            .and_then(Value::as_str)
-            .ok_or_else(|| DriverError::Protocol("Chrome returned no image".into()))?;
-        base64::engine::general_purpose::STANDARD
-            .decode(data)
-            .map_err(|error| DriverError::Protocol(format!("invalid screenshot image data: {error}")))
-    }
-
-    async fn capture_tiled(&self, x: f64, y: f64, width: f64, height: f64, scale: f64) -> DriverResult<Vec<u8>> {
-        let dpr = self.viewport().await?.device_pixel_ratio;
-        let per_css = scale * dpr;
-        let total_width = (width * per_css).round() as u64;
-        let total_height = (height * per_css).round() as u64;
-        if total_width * total_height > MAX_TILED_PIXELS {
-            return Err(DriverError::Refused("too large to stitch (over 16 megapixels)".into()));
-        }
-        let strip = (TILE_SIDE / per_css).floor().max(1.0);
-        let mut rgba = Vec::new();
-        let mut stitched_height = 0u32;
-        let expected_width = total_width as u32;
-        let mut offset = 0.0;
-        while offset < height {
-            let part = strip.min(height - offset);
-            let left = x.round();
-            let top = (y + offset).round();
-            let tw = width.round().max(1.0);
-            let th = part.round().max(1.0);
-            let png_bytes = self
-                .capture_raw(ImageFormat::Png, None, Some((left, top, tw, th, scale)), true)
-                .await?;
-            let tile = browse_core::image::decode_png(&png_bytes)?;
-            if tile.width != expected_width {
-                return Err(DriverError::Protocol("tiles came back with different widths".into()));
-            }
-            stitched_height += tile.height;
-            rgba.extend_from_slice(&tile.data);
-            offset += part;
-        }
-        browse_core::image::encode_png(&browse_core::image::Rgba { width: expected_width, height: stitched_height, data: rgba })
     }
 }
 
@@ -1135,248 +950,38 @@ impl TabDriver for CdpTabDriver {
     }
 
     async fn evaluate(&self, realm: &Realm, expression: &str, opts: CallOptions) -> Eval {
-        self.shared.ensure_page_enabled().await?;
-        let return_by_value = opts.returns == Returns::Json;
-        match realm.world {
-            World::Isolated => {
-                let (ctx, doc, session) = self.shared.isolated_context(&realm.frame).await?;
-                let mut params = json!({
-                    "expression": expression,
-                    "contextId": ctx,
-                    "returnByValue": return_by_value,
-                    "awaitPromise": opts.await_promise,
-                });
-                if opts.user_activation {
-                    params["userGesture"] = json!(true);
-                }
-                let result = self
-                    .shared
-                    .cdp
-                    .send("Runtime.evaluate", params, session.as_deref())
-                    .await
-                    .map_err(|e| {
-                        let mapped = map_cdp_error(e);
-                        if matches!(mapped, DriverError::Stale) {
-                            self.shared.invalidate_isolated(&realm.frame);
-                        }
-                        mapped
-                    })?;
-                Ok(parse_eval_result(&result, &realm.frame, World::Isolated, doc, return_by_value))
-            }
-            World::Main => {
-                let (doc_obj, doc, session) = self.shared.main_world_document_object(&realm.frame).await?;
-                let declaration = format!("function () {{ return ({expression}); }}");
-                let mut params = json!({
-                    "functionDeclaration": declaration,
-                    "objectId": doc_obj,
-                    "returnByValue": return_by_value,
-                    "awaitPromise": opts.await_promise,
-                    "generatePreview": true,
-                });
-                if opts.user_activation {
-                    params["userGesture"] = json!(true);
-                }
-                let result = self
-                    .shared
-                    .cdp
-                    .send("Runtime.callFunctionOn", params, session.as_deref())
-                    .await
-                    .map_err(map_cdp_error);
-                let _ = self
-                    .shared
-                    .cdp
-                    .send("Runtime.releaseObject", json!({ "objectId": doc_obj }), session.as_deref())
-                    .await;
-                let result = result?;
-                Ok(parse_eval_result(&result, &realm.frame, World::Main, doc, return_by_value))
-            }
-        }
+        self.eval_expression(realm, expression, opts).await
     }
 
     async fn call(&self, on: &Receiver, function: &str, args: &[Arg], opts: CallOptions) -> Eval {
-        self.shared.ensure_page_enabled().await?;
-        let return_by_value = opts.returns == Returns::Json;
-        let encoded_args: Vec<Value> = args
-            .iter()
-            .map(|arg| match arg {
-                Arg::Json(v) => json!({ "value": v }),
-                Arg::Ref(r) => json!({ "objectId": r.token() }),
-                Arg::Undefined => json!({}),
-            })
-            .collect();
-        let mut params = json!({
-            "functionDeclaration": function,
-            "arguments": encoded_args,
-            "returnByValue": return_by_value,
-            "awaitPromise": opts.await_promise,
-            "generatePreview": true,
-        });
-        if opts.user_activation {
-            params["userGesture"] = json!(true);
-        }
-
-        let (frame, world, doc, session, temp_doc_obj) = match on {
-            Receiver::Ref(handle) => {
-                params["objectId"] = json!(handle.token());
-                let session = self.shared.session_for(&handle.frame);
-                (handle.frame.clone(), handle.world, handle.document, session, None)
-            }
-            Receiver::Global(realm) => match realm.world {
-                World::Isolated => {
-                    let (ctx, doc, session) = self.shared.isolated_context(&realm.frame).await?;
-                    params["executionContextId"] = json!(ctx);
-                    (realm.frame.clone(), World::Isolated, doc, session, None)
-                }
-                World::Main => {
-                    let (doc_obj, doc, session) = self.shared.main_world_document_object(&realm.frame).await?;
-                    params["objectId"] = json!(doc_obj);
-                    (realm.frame.clone(), World::Main, doc, session, Some(doc_obj))
-                }
-            },
-        };
-
-        let result = self
-            .shared
-            .cdp
-            .send("Runtime.callFunctionOn", params, session.as_deref())
-            .await
-            .map_err(|e| {
-                let mapped = map_cdp_error(e);
-                if matches!(mapped, DriverError::Stale) && world == World::Isolated {
-                    self.shared.invalidate_isolated(&frame);
-                }
-                mapped
-            });
-        if let Some(doc_obj) = temp_doc_obj {
-            let _ = self
-                .shared
-                .cdp
-                .send("Runtime.releaseObject", json!({ "objectId": doc_obj }), session.as_deref())
-                .await;
-        }
-        let result = result?;
-        Ok(parse_eval_result(&result, &frame, world, doc, return_by_value))
+        self.call_function(on, function, args, opts).await
     }
 
     async fn release(&self, refs: Vec<RemoteRef>) {
-        if refs.is_empty() {
-            return;
-        }
-        let mut set = tokio::task::JoinSet::new();
-        for handle in refs {
-            let cdp = self.shared.cdp.clone();
-            let session = self.shared.session_for(&handle.frame);
-            let id = handle.token().to_string();
-            set.spawn(async move {
-                let _ = cdp
-                    .send("Runtime.releaseObject", json!({ "objectId": id }), session.as_deref())
-                    .await;
-            });
-        }
-        let _ = tokio::time::timeout(Duration::from_millis(400), async {
-            while set.join_next().await.is_some() {}
-        })
-        .await;
-        set.detach_all();
+        self.release_refs(refs).await;
     }
 
     async fn adopt(&self, node: &RemoteRef, world: World) -> DriverResult<RemoteRef> {
-        if node.world == world {
-            return Ok(node.clone());
-        }
-        let session = self.shared.session_for(&node.frame);
-        let described = self
-            .shared
-            .cdp
-            .send("DOM.describeNode", json!({ "objectId": node.token() }), session.as_deref())
-            .await
-            .map_err(map_cdp_error)?;
-        let backend = described["node"]["backendNodeId"]
-            .as_i64()
-            .ok_or_else(|| DriverError::Protocol("Chrome did not describe the node".into()))?;
-        let mut params = json!({ "backendNodeId": backend });
-        let doc = match world {
-            World::Main => self.shared.document_for(&node.frame),
-            World::Isolated => {
-                let (ctx, doc, _) = self.shared.isolated_context(&node.frame).await?;
-                params["executionContextId"] = json!(ctx);
-                doc
-            }
-        };
-        let resolved = self
-            .shared
-            .cdp
-            .send("DOM.resolveNode", params, session.as_deref())
-            .await
-            .map_err(map_cdp_error)?;
-        let object_id = str_of(&resolved["object"], "objectId");
-        if object_id.is_empty() {
-            return Err(DriverError::Protocol("Chrome could not resolve the node in the target world".into()));
-        }
-        Ok(RemoteRef::new(node.frame.clone(), world, doc, object_id))
+        self.adopt_node(node, world).await
     }
 
     async fn frame_element(&self, frame: &FrameId) -> DriverResult<RemoteRef> {
-        let (parent, parent_session) = {
-            let st = self.shared.state.lock().unwrap();
-            let entry = st.frames.get(frame).ok_or(DriverError::Stale)?;
-            let parent = entry.frame.parent.clone().ok_or_else(|| {
-                DriverError::Protocol("The main frame has no owner element.".into())
-            })?;
-            let parent_entry = st.frames.get(&parent).ok_or(DriverError::Stale)?;
-            (parent, parent_entry.session.clone())
-        };
-        let owner = self
-            .shared
-            .cdp
-            .send(
-                "DOM.getFrameOwner",
-                json!({ "frameId": frame.as_str() }),
-                parent_session.as_deref(),
-            )
-            .await
-            .map_err(map_cdp_error)?;
-        let backend = owner["backendNodeId"]
-            .as_i64()
-            .ok_or_else(|| DriverError::Protocol("Chrome did not report the iframe element".into()))?;
-        let (ctx, doc, _) = self.shared.isolated_context(&parent).await?;
-        let resolved = self
-            .shared
-            .cdp
-            .send(
-                "DOM.resolveNode",
-                json!({ "backendNodeId": backend, "executionContextId": ctx }),
-                parent_session.as_deref(),
-            )
-            .await
-            .map_err(map_cdp_error)?;
-        let object_id = str_of(&resolved["object"], "objectId");
-        if object_id.is_empty() {
-            return Err(DriverError::Protocol("Chrome could not resolve the iframe element".into()));
-        }
-        Ok(RemoteRef::new(parent, World::Isolated, doc, object_id))
+        self.frame_element_ref(frame).await
     }
 
     async fn content_frame(&self, node: &RemoteRef) -> DriverResult<Option<FrameId>> {
-        let session = self.shared.session_for(&node.frame);
-        let described = self
-            .shared
-            .cdp
-            .send("DOM.describeNode", json!({ "objectId": node.token() }), session.as_deref())
-            .await
-            .map_err(map_cdp_error)?;
-        let frame_id = str_of(&described["node"], "frameId");
-        Ok((!frame_id.is_empty()).then(|| FrameId::from(frame_id)))
+        self.content_frame_id(node).await
     }
 
     async fn set_files(&self, input: &RemoteRef, paths: &[PathBuf]) -> DriverResult<()> {
+        let object_id = self.shared.object_id(input)?;
         let session = self.shared.session_for(&input.frame);
         let strings: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
         self.shared
             .cdp
             .send(
                 "DOM.setFileInputFiles",
-                json!({ "objectId": input.token(), "files": strings }),
+                json!({ "objectId": object_id, "files": strings }),
                 session.as_deref(),
             )
             .await
@@ -1385,153 +990,29 @@ impl TabDriver for CdpTabDriver {
     }
 
     fn prepare_file_chooser_interception(&self) -> FileChooserArm {
-        let mut st = self.shared.state.lock().unwrap();
-        let generation = st.file_chooser_generation.wrapping_add(1).max(1);
-        st.file_chooser_generation = generation;
-        st.file_chooser = None;
-        FileChooserArm(generation)
+        self.prepare_file_chooser()
     }
 
     async fn arm_file_chooser_interception(&self, arm: FileChooserArm) -> DriverResult<()> {
-        self.shared.ensure_page_enabled().await?;
-        let _transition = self.shared.file_chooser_lock.lock().await;
-        {
-            let mut st = self.shared.state.lock().unwrap();
-            if st.file_chooser_generation != arm.0 {
-                return Err(DriverError::Refused("a newer file chooser interception replaced this arm".into()));
-            }
-            st.intercept_file_chooser = true;
-            st.file_chooser = None;
-        }
-        if let Err(error) = self.set_chooser_dialog(true, None).await {
-            self.reset_file_chooser_arm(arm);
-            return Err(map_cdp_error(error));
-        }
-        let children: Vec<String> = {
-            let st = self.shared.state.lock().unwrap();
-            st.sessions.keys().filter(|session| st.ready_sessions.contains(*session)).cloned().collect()
-        };
-        let mut armed = Vec::new();
-        for child in children {
-            match self.set_chooser_dialog(true, Some(&child)).await {
-                Ok(()) => armed.push(child),
-                // The session went away between listing and sending; it can no longer open a chooser.
-                Err(error) if file_chooser_session_gone(&error) => {}
-                Err(error) => {
-                    self.disable_chooser_root().await;
-                    for child in &armed {
-                        self.disable_chooser_child(child).await;
-                    }
-                    self.reset_file_chooser_arm(arm);
-                    return Err(map_cdp_error(error));
-                }
-            }
-        }
-        Ok(())
+        self.arm_file_chooser(arm).await
     }
 
     async fn disarm_file_chooser_interception(&self, arm: FileChooserArm) {
-        let _transition = self.shared.file_chooser_lock.lock().await;
-        let children: Vec<String> = {
-            let mut st = self.shared.state.lock().unwrap();
-            if st.file_chooser_generation != arm.0 {
-                // A newer arm owns interception now; this delayed disable must leave it alone.
-                return;
-            }
-            st.intercept_file_chooser = false;
-            st.file_chooser = None;
-            st.sessions.keys().cloned().collect()
-        };
-        self.disable_chooser_root().await;
-        for child in children {
-            self.disable_chooser_child(&child).await;
-        }
-        // Bump only after the disables went out, so a dropped disarm can be retried with the same arm; a newer
-        // prepare during the sends keeps its own generation.
-        let mut st = self.shared.state.lock().unwrap();
-        if st.file_chooser_generation == arm.0 {
-            st.file_chooser_generation = st.file_chooser_generation.wrapping_add(1).max(1);
-        }
+        self.disarm_file_chooser(arm).await;
     }
 
     async fn take_file_chooser(&self, timeout: Duration) -> DriverResult<Option<FileChooser>> {
-        let deadline = Instant::now() + timeout;
-        let mut changed = self.shared.file_chooser_watch.subscribe();
-        loop {
-            let pending = self.shared.state.lock().unwrap().file_chooser.take();
-            if let Some(pending) = pending {
-                let input = match pending.backend_node_id {
-                    Some(backend_node_id) => Some(self.shared.resolve_backend_node(&pending, backend_node_id).await?),
-                    None => None,
-                };
-                return Ok(Some(FileChooser { frame: pending.frame, input }));
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Ok(None);
-            }
-            match tokio::time::timeout(remaining, changed.changed()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) | Err(_) => return Ok(None),
-            }
-        }
+        self.take_file_chooser_inner(timeout).await
+    }
+
+    fn flushes_move_on_down(&self) -> bool { true }
+
+    fn attachment(&self) -> u64 {
+        self.shared.attachment()
     }
 
     async fn pointer(&self, event: PointerEvent) -> DriverResult<()> {
-        let params = match event {
-            PointerEvent::Move { x, y, modifiers } => {
-                let buttons = self.shared.state.lock().unwrap().buttons;
-                json!({
-                    "type": "mouseMoved",
-                    "x": x,
-                    "y": y,
-                    "button": input::pressed_button(buttons),
-                    "buttons": buttons,
-                    "modifiers": modifiers.bits() as i64,
-                })
-            }
-            PointerEvent::Down { x, y, button, click_count, modifiers } => {
-                let buttons = {
-                    let mut st = self.shared.state.lock().unwrap();
-                    st.buttons |= input::button_bit(button);
-                    st.buttons
-                };
-                json!({
-                    "type": "mousePressed",
-                    "x": x,
-                    "y": y,
-                    "button": button.as_str(),
-                    "buttons": buttons,
-                    "clickCount": click_count as i64,
-                    "modifiers": modifiers.bits() as i64,
-                })
-            }
-            PointerEvent::Up { x, y, button, click_count, modifiers } => {
-                let buttons = {
-                    let mut st = self.shared.state.lock().unwrap();
-                    st.buttons &= !input::button_bit(button);
-                    st.buttons
-                };
-                json!({
-                    "type": "mouseReleased",
-                    "x": x,
-                    "y": y,
-                    "button": button.as_str(),
-                    "buttons": buttons,
-                    "clickCount": click_count as i64,
-                    "modifiers": modifiers.bits() as i64,
-                })
-            }
-            PointerEvent::Wheel { x, y, delta_x, delta_y, modifiers } => json!({
-                "type": "mouseWheel",
-                "x": x,
-                "y": y,
-                "deltaX": delta_x,
-                "deltaY": delta_y,
-                "modifiers": modifiers.bits() as i64,
-            }),
-        };
-        self.send_mouse(params).await
+        self.dispatch_pointer(event).await
     }
 
     async fn key(&self, event: KeyEvent) -> DriverResult<()> {
@@ -1552,86 +1033,8 @@ impl TabDriver for CdpTabDriver {
         Ok(())
     }
 
-    async fn drag(
-        &self,
-        from: (f64, f64),
-        to: (f64, f64),
-        steps: &[PointerStep],
-        modifiers: Modifiers,
-    ) -> DriverResult<DragOutcome> {
-        self.shared.state.lock().unwrap().drag_data = None;
-        let _ = self
-            .shared
-            .cdp
-            .send("Input.setInterceptDrags", json!({ "enabled": true }), None)
-            .await;
-        self.pointer(PointerEvent::Move { x: from.0, y: from.1, modifiers }).await?;
-        self.pointer(PointerEvent::Down {
-            x: from.0,
-            y: from.1,
-            button: MouseButton::Left,
-            click_count: 1,
-            modifiers,
-        })
-        .await?;
-        let nudge = (
-            from.0 + (to.0 - from.0).signum() * 5.0,
-            from.1 + (to.1 - from.1).signum() * 5.0,
-        );
-        self.pointer(PointerEvent::Move { x: nudge.0, y: nudge.1, modifiers }).await?;
-
-        let mut rx = self.shared.drag_watch.subscribe();
-        let _ = tokio::time::timeout(
-            Duration::from_millis(150),
-            rx.wait_for(|_| self.shared.state.lock().unwrap().drag_data.is_some()),
-        )
-        .await;
-        let _ = self
-            .shared
-            .cdp
-            .send("Input.setInterceptDrags", json!({ "enabled": false }), None)
-            .await;
-
-        let data = self.shared.state.lock().unwrap().drag_data.take();
-        for step in steps {
-            if step.delay_ms > 0.0 {
-                tokio::time::sleep(Duration::from_micros((step.delay_ms * 1000.0) as u64)).await;
-            }
-            self.pointer(PointerEvent::Move { x: step.x, y: step.y, modifiers }).await?;
-        }
-        self.pointer(PointerEvent::Move { x: to.0, y: to.1, modifiers }).await?;
-
-        let outcome = if let Some(data) = data {
-            for kind in ["dragEnter", "dragOver", "drop"] {
-                self.shared
-                    .cdp
-                    .send(
-                        "Input.dispatchDragEvent",
-                        json!({
-                            "type": kind,
-                            "x": to.0,
-                            "y": to.1,
-                            "data": data,
-                            "modifiers": modifiers.bits() as i64,
-                        }),
-                        None,
-                    )
-                    .await
-                    .map_err(map_cdp_error)?;
-            }
-            DragOutcome::Dropped
-        } else {
-            DragOutcome::NotDraggable
-        };
-        self.pointer(PointerEvent::Up {
-            x: to.0,
-            y: to.1,
-            button: MouseButton::Left,
-            click_count: 1,
-            modifiers,
-        })
-        .await?;
-        Ok(outcome)
+    async fn drag(&self, from: (f64, f64), to: (f64, f64), steps: &[PointerStep], modifiers: Modifiers) -> DriverResult<DragOutcome> {
+        self.dispatch_drag(from, to, steps, modifiers).await
     }
 
     async fn answer_dialog(&self, accept: bool, text: Option<&str>) -> DriverResult<()> {
@@ -1640,12 +1043,17 @@ impl TabDriver for CdpTabDriver {
         if let Some(text) = text {
             params["promptText"] = json!(text);
         }
-        self.shared
-            .cdp
-            .send("Page.handleJavaScriptDialog", params, scope.as_deref())
-            .await
-            .map_err(map_cdp_error)?;
-        self.shared.state.lock().unwrap().dialog_scope = None;
+        let answered = self.shared.cdp.send("Page.handleJavaScriptDialog", params, scope.as_deref()).await;
+        let no_dialog = matches!(&answered, Err(CdpError::Protocol(message)) if message.contains("No dialog is showing"));
+        if answered.is_ok() || no_dialog {
+            let mut st = self.shared.state.lock().unwrap();
+            st.dialog_scope = None;
+            st.dialog_open = false;
+        }
+        if no_dialog {
+            return Err(DriverError::NoDialog);
+        }
+        answered.map_err(map_cdp_error)?;
         Ok(())
     }
 
@@ -1685,102 +1093,7 @@ impl TabDriver for CdpTabDriver {
     }
 
     async fn screenshot(&self, shot: Screenshot) -> DriverResult<Image> {
-        let (clip, beyond) = match shot.area {
-            ScreenshotArea::Viewport => (None, false),
-            ScreenshotArea::Clip { rect, beyond_viewport } => (
-                Some((rect.x, rect.y, rect.width, rect.height, shot.scale)),
-                beyond_viewport,
-            ),
-        };
-        if let Some((x, y, width, height, scale)) = clip
-            && !beyond
-        {
-            // A clip makes Chrome resize the tab's view to it while capturing (see raster), so a region on screen is
-            // taken from a capture of the whole viewport, without a clip.
-            let mut viewport = self.viewport().await?;
-            if let Some(width) = viewport.layout_width.filter(|w| *w > 0.0) {
-                viewport.width = width;
-            }
-            if let Some(height) = viewport.layout_height.filter(|h| *h > 0.0) {
-                viewport.height = height;
-            }
-            let zoom = viewport.page_zoom;
-            let whole = width == (viewport.width * zoom).round() && height == (viewport.height * zoom).round();
-            // A viewport-sized crop always starts at the surface origin. Only a subregion needs the live
-            // scroll position; bound that optional read so a blocked isolated world cannot stall the shot.
-            if !whole && let Ok(Some(live)) = tokio::time::timeout(Duration::from_secs(2), async {
-                let frames = self.frames().await.ok()?;
-                let frame = frames.first()?;
-                let Ok(Ok(Evaluated::Json(live))) = self.evaluate(
-                        &Realm { frame: frame.id.clone(), world: World::Isolated },
-                        r#"(() => {
-  const de = document.documentElement;
-  const root = document.compatMode === 'BackCompat' ? document.body : de;
-  const se = document.scrollingElement || root;
-  const finite = (value) => typeof value === "number" && Number.isFinite(value);
-  const width = root?.clientWidth || window.innerWidth;
-  const height = root?.clientHeight || window.innerHeight;
-  return {
-    pageX: finite(window.scrollX) ? window.scrollX : (se ? se.scrollLeft : 0),
-    pageY: finite(window.scrollY) ? window.scrollY : (se ? se.scrollTop : 0),
-    width: width,
-    height: height,
-  };
-})()"#,
-                        CallOptions { returns: Returns::Json, await_promise: false, user_activation: false },
-                    )
-                    .await else { return None };
-                Some(live)
-            }).await {
-                let number = |key: &str| live.get(key).and_then(Value::as_f64).filter(|n| n.is_finite());
-                if let Some(value) = number("width").filter(|n| *n > 0.0) {
-                    viewport.width = value;
-                }
-                if let Some(value) = number("height").filter(|n| *n > 0.0) {
-                    viewport.height = value;
-                }
-                if let Some(value) = number("pageX") {
-                    viewport.page_x = value;
-                }
-                if let Some(value) = number("pageY") {
-                    viewport.page_y = value;
-                }
-            }
-            let on_screen = raster::OnScreen {
-                region: if whole { (0.0, 0.0, width, height) } else { (x - viewport.page_x * zoom, y - viewport.page_y * zoom, width, height) },
-                viewport: (viewport.width * zoom, viewport.height * zoom),
-                ratio: viewport.device_pixel_ratio,
-                scale,
-            };
-            // The whole viewport at native resolution is Chrome's own image, in the format asked for, unless
-            // scrollbars make the capture larger than the region.
-            if shot.format != ImageFormat::Png && on_screen.is_whole(on_screen.expected_whole()) {
-                let bytes = self.capture_raw(shot.format, shot.quality, None, false).await?;
-                if raster::as_is(&bytes, &on_screen) {
-                    return Ok(Image { bytes, format: shot.format, note: None });
-                }
-            }
-            let png = self.capture_raw(ImageFormat::Png, None, None, false).await?;
-            return raster::cut(png, &on_screen, shot.format, shot.quality);
-        }
-        match self.capture_raw(shot.format, shot.quality, clip, beyond).await {
-            Ok(bytes) => Ok(Image { bytes, format: shot.format, note: None }),
-            Err(DriverError::Protocol(message))
-                if beyond
-                    && message.contains("Unable to capture screenshot")
-                    && let Some((x, y, w, h, s)) = clip =>
-            {
-                let stitched = self.capture_tiled(x, y, w, h, s).await.map_err(|error| {
-                    DriverError::Protocol(format!(
-                        "Chrome couldn't capture this screenshot ({message}; in tiles: {error}). Capture a clip or an element instead."
-                    ))
-                })?;
-                let note = (shot.format != ImageFormat::Png)
-                    .then(|| format!("taken in tiles and returned as PNG (asked for {})", shot.format.name()));
-                Ok(Image { bytes: stitched, format: ImageFormat::Png, note })
-            }
-            Err(error) => Err(error),
-        }
+        self.take_screenshot(shot).await
     }
 
     async fn emulate(&self, change: Emulation) -> DriverResult<()> {
@@ -1835,7 +1148,7 @@ impl TabDriver for CdpTabDriver {
                     .cdp
                     .send(
                         "Emulation.setUserAgentOverride",
-                        json!({ "userAgent": agent.unwrap_or_default() }),
+                        crate::ua::user_agent_override_params(agent.as_deref()),
                         None,
                     )
                     .await
@@ -1942,6 +1255,13 @@ impl TabDriver for CdpTabDriver {
             .map_err(|error| DriverError::Protocol(format!("invalid PDF data: {error}")))
     }
 
+    async fn network_quiet(&self, quiet: Duration, max: Duration, disarm: NetQuietDisarm) -> DriverResult<NetQuiet> {
+        match self.shared.cdp.network_quiet(quiet, max, disarm).await.map_err(map_cdp_error)? {
+            Some(answer) => Ok(answer),
+            None => Err(DriverError::Unsupported("network_quiet")),
+        }
+    }
+
     fn capture(&self) -> &dyn CaptureDriver {
         self
     }
@@ -1950,7 +1270,8 @@ impl TabDriver for CdpTabDriver {
 #[async_trait]
 impl CaptureDriver for CdpTabDriver {
     async fn console(&self) -> DriverResult<Subscription<ConsoleEvent>> {
-        console::start(self.shared.cdp.clone()).await
+        let wait_for_debugger = self.shared.network_domain.lock().unwrap().capture;
+        console::start(self.shared.cdp.clone(), wait_for_debugger).await
     }
 
     async fn network(&self, opts: NetworkOptions) -> DriverResult<Subscription<NetworkEvent>> {
@@ -1979,109 +1300,322 @@ impl Screencast for CdpTabDriver {
     }
 }
 
-fn parse_eval_result(
-    value: &Value,
-    frame: &FrameId,
-    world: World,
-    doc: DocumentId,
-    return_by_value: bool,
-) -> Result<Evaluated, Box<JsError>> {
-    if let Some(details) = value.get("exceptionDetails") {
-        return Err(Box::new(parse_js_error(details)));
-    }
-    let result = &value["result"];
-    if !return_by_value
-        && let Some(object_id) = result.get("objectId").and_then(Value::as_str)
-        && !object_id.is_empty()
-    {
-        let handle = RemoteRef::new(frame.clone(), world, doc, object_id);
-        return if result.get("subtype").and_then(Value::as_str) == Some("node") {
-            Ok(Evaluated::Node(handle))
-        } else {
-            Ok(Evaluated::Object(handle))
-        };
-    }
-    Ok(Evaluated::Json(result.get("value").cloned().unwrap_or(Value::Null)))
-}
-
-fn parse_js_error(details: &Value) -> JsError {
-    let exception = &details["exception"];
-    let class_name = exception.get("className").and_then(Value::as_str).map(str::to_string);
-    let subtype = exception.get("subtype").and_then(Value::as_str);
-    let description = exception.get("description").and_then(Value::as_str);
-    let is_error = subtype == Some("error") || class_name.as_deref().is_some_and(|c| c.ends_with("Error"));
-
-    let message = if is_error {
-        let raw = description
-            .map(str::to_string)
-            .or_else(|| exception.get("value").and_then(Value::as_str).map(str::to_string))
-            .unwrap_or_else(|| str_of(details, "text"));
-        let lines: Vec<&str> = raw.lines().filter(|l| !l.trim_start().starts_with("at ")).collect();
-        let joined = lines.join("\n");
-        let stripped = joined.strip_prefix("Uncaught ").unwrap_or(&joined).to_string();
-        if stripped.is_empty() { "the page threw an exception".into() } else { stripped }
-    } else if let Some(value) = exception.get("value") {
-        format!("threw {}", serde_json::to_string(value).unwrap_or_default())
-    } else if let Some(unserializable) = exception.get("unserializableValue").and_then(Value::as_str) {
-        format!("threw {unserializable}")
-    } else if exception.get("type").and_then(Value::as_str) == Some("undefined") {
-        "threw undefined".into()
-    } else if let Some(preview) = exception.pointer("/preview/properties").and_then(Value::as_array) {
-        let fields: Vec<String> = preview
-            .iter()
-            .map(|p| format!("{}: {}", str_of(p, "name"), str_of(p, "value")))
-            .collect();
-        format!("threw {} {{ {} }}", class_name.as_deref().unwrap_or("Object"), fields.join(", "))
-    } else {
-        format!("threw {}", description.unwrap_or("a value"))
-    };
-
-    let stack = description.map(str::to_string);
-    let has_stack_trace = !details["stackTrace"].is_null();
-    let is_compile_syntax_error = class_name.as_deref() == Some("SyntaxError") && !has_stack_trace;
-
-    JsError {
-        name: class_name,
-        message,
-        stack,
-        thrown: exception.get("value").cloned(),
-        url: details.get("url").and_then(Value::as_str).map(str::to_string),
-        line: details.get("lineNumber").and_then(Value::as_i64),
-        column: details.get("columnNumber").and_then(Value::as_i64),
-        is_compile_syntax_error,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn entry(id: &str, session: Option<&str>, document: u64) -> FrameEntry {
-        FrameEntry {
-            frame: Frame {
-                id: FrameId::from(id),
-                parent: None,
-                url: String::new(),
-                name: String::new(),
-                document: DocumentId(document),
-            },
-            loader_id: String::new(),
-            session: session.map(str::to_string),
+    /// A CDP connection that answers `Page.handleJavaScriptDialog` as Chrome does with no dialog showing.
+    struct DialogCdp {
+        events: broadcast::Sender<CdpEvent>,
+    }
+
+    #[async_trait]
+    impl Cdp for DialogCdp {
+        async fn send(&self, method: &str, _: Value, _: Option<&str>) -> Result<Value, CdpError> {
+            match method {
+                "Page.handleJavaScriptDialog" => Err(CdpError::Protocol("No dialog is showing".into())),
+                _ => Ok(json!({})),
+            }
+        }
+        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+            self.events.subscribe()
         }
     }
 
-    #[test]
-    fn chooser_events_only_match_their_own_session() {
-        let mut st = DriverState { main_frame: Some(FrameId::from("main")), ..DriverState::default() };
-        st.frames.insert(FrameId::from("main"), entry("main", None, 1));
-        st.frames.insert(FrameId::from("child"), entry("child", Some("s1"), 2));
-        st.sessions.insert("s1".into(), FrameId::from("child"));
+    /// Records each command and holds every answer until the test opens the gate.
+    struct GatedCdp {
+        events: broadcast::Sender<CdpEvent>,
+        sent: Mutex<Vec<String>>,
+        gate: watch::Sender<bool>,
+    }
 
-        assert_eq!(file_chooser_frame(&st, "", &None), Some((FrameId::from("main"), DocumentId(1))));
-        assert_eq!(file_chooser_frame(&st, "", &Some("s1".into())), Some((FrameId::from("child"), DocumentId(2))));
-        assert_eq!(file_chooser_frame(&st, "child", &Some("s1".into())), Some((FrameId::from("child"), DocumentId(2))));
-        // An OOPIF frame id reported on the root session belongs to another session's DOM: ignore it.
-        assert_eq!(file_chooser_frame(&st, "child", &None), None);
-        assert_eq!(file_chooser_frame(&st, "", &Some("gone".into())), None);
+    #[async_trait]
+    impl Cdp for GatedCdp {
+        async fn send(&self, method: &str, _: Value, _: Option<&str>) -> Result<Value, CdpError> {
+            self.sent.lock().unwrap().push(method.to_string());
+            let _ = self.gate.subscribe().wait_for(|open| *open).await;
+            match method {
+                "Page.getFrameTree" => Ok(json!({ "frameTree": { "frame": { "id": "main", "url": "about:blank", "loaderId": "l1" } } })),
+                _ => Ok(json!({})),
+            }
+        }
+        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+            self.events.subscribe()
+        }
+    }
+
+    #[tokio::test]
+    async fn page_setup_sends_its_commands_together_and_auto_attaches_after_the_frame_tree() {
+        let cdp = Arc::new(GatedCdp { events: broadcast::channel(16).0, sent: Mutex::new(Vec::new()), gate: watch::channel(false).0 });
+        let driver = CdpTabDriver::new(cdp.clone());
+        let frames = tokio::spawn(async move { driver.frames().await });
+        let sent = || cdp.sent.lock().unwrap().clone();
+        for _ in 0..100 {
+            if sent().len() >= 3 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        // Nothing has answered yet, and three of the four are already out (no unconditional focus emulation).
+        assert_eq!(sent(), ["Page.enable", "Page.setLifecycleEventsEnabled", "Page.getFrameTree"]);
+        cdp.gate.send_replace(true);
+        let frames = frames.await.unwrap().unwrap();
+        assert_eq!(frames.iter().map(|f| f.id.to_string()).collect::<Vec<_>>(), ["main"]);
+        assert_eq!(sent().last().map(String::as_str), Some("Target.setAutoAttach"));
+        assert_eq!(sent().len(), 4);
+        assert!(!sent().iter().any(|m| m == "Emulation.setFocusEmulationEnabled"));
+    }
+
+    #[tokio::test]
+    async fn answering_with_no_dialog_showing_says_so() {
+        let cdp = Arc::new(DialogCdp { events: broadcast::channel(16).0 });
+        let driver = CdpTabDriver::new(cdp);
+        assert!(matches!(driver.answer_dialog(true, None).await, Err(DriverError::NoDialog)));
+    }
+
+    /// Answers like a page whose main frame is `main`. A method named in `gate` waits for `open`, and one named in
+    /// `fail` fails, as a command can while another extension's UI holds the tab.
+    struct TreeCdp {
+        events: broadcast::Sender<CdpEvent>,
+        main: Mutex<String>,
+        gate: Mutex<Option<&'static str>>,
+        fail: Mutex<Option<&'static str>>,
+        entered: std::sync::atomic::AtomicUsize,
+        open: tokio::sync::Notify,
+    }
+
+    impl TreeCdp {
+        fn new() -> Arc<Self> {
+            Arc::new(TreeCdp {
+                events: broadcast::channel(16).0,
+                main: Mutex::new("A".into()),
+                gate: Mutex::new(None),
+                fail: Mutex::new(None),
+                entered: Default::default(),
+                open: tokio::sync::Notify::new(),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl Cdp for TreeCdp {
+        async fn send(&self, method: &str, _: Value, _: Option<&str>) -> Result<Value, CdpError> {
+            if *self.gate.lock().unwrap() == Some(method) {
+                let opened = self.open.notified();
+                self.entered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                opened.await;
+            }
+            if *self.fail.lock().unwrap() == Some(method) {
+                return Err(CdpError::Protocol(format!("{method} failed")));
+            }
+            match method {
+                "Page.getFrameTree" => {
+                    let main = self.main.lock().unwrap().clone();
+                    Ok(json!({ "frameTree": { "frame": { "id": main, "loaderId": format!("loader-{main}"), "url": "https://example.com/" } } }))
+                }
+                _ => Ok(json!({})),
+            }
+        }
+        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+            self.events.subscribe()
+        }
+    }
+
+    /// Sends the relay's reattach event and waits until the driver has counted `generation` of them.
+    async fn reattach(driver: &CdpTabDriver, cdp: &TreeCdp, generation: u64) {
+        cdp.events.send(CdpEvent { method: DEBUGGER_REATTACHED.into(), params: json!({}), session_id: None }).unwrap();
+        for _ in 0..200 {
+            if driver.shared.state.lock().unwrap().reattach_generation >= generation {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the driver never saw reattach {generation}");
+    }
+
+    fn pending(driver: &CdpTabDriver) -> bool {
+        driver.shared.pending_reattach().is_some()
+    }
+
+    async fn main_frame(driver: &CdpTabDriver) -> String {
+        driver.frames().await.unwrap()[0].id.as_str().to_string()
+    }
+
+    /// After the relay attaches the debugger again, the driver drops the old attachment's worlds and reads the frame
+    /// tree again, reporting a main frame that changed meanwhile.
+    #[tokio::test]
+    async fn a_reattach_drops_old_worlds_and_reads_the_frame_tree_again() {
+        let cdp = TreeCdp::new();
+        let driver = CdpTabDriver::new(cdp.clone());
+        let mut events = driver.events();
+        assert_eq!(main_frame(&driver).await, "A");
+        driver.shared.state.lock().unwrap().isolated_worlds.insert((FrameId::from("A"), DocumentId(1)), 7);
+
+        *cdp.main.lock().unwrap() = "B".into();
+        reattach(&driver, &cdp, 1).await;
+        assert!(driver.shared.state.lock().unwrap().isolated_worlds.is_empty());
+
+        let frames = driver.frames().await.unwrap();
+        assert_eq!(frames.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), vec!["B"]);
+        assert!(!pending(&driver));
+        let mut seen = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            seen.push(match event {
+                PageEvent::FrameDetached(id) => format!("detached {}", id.as_str()),
+                PageEvent::FrameAttached(frame) => format!("attached {}", frame.id.as_str()),
+                PageEvent::Committed { frame, .. } => format!("committed {}", frame.as_str()),
+                _ => continue,
+            });
+        }
+        assert_eq!(seen, vec!["detached A", "attached B", "committed B"]);
+    }
+
+    /// A handle from before a reattach is stale instead of naming whatever object the new attachment gave its id
+    /// (browse's helpers id naming an iframe element made later), and one made after it works.
+    #[tokio::test]
+    async fn a_handle_from_before_a_reattach_is_stale() {
+        let cdp = TreeCdp::new();
+        let driver = CdpTabDriver::new(cdp.clone());
+        assert_eq!(main_frame(&driver).await, "A");
+        let handle = |attachment| Shared::remote_ref(attachment, FrameId::from("A"), World::Isolated, DocumentId(1), "1.2.1");
+        let old = handle(driver.attachment());
+        let options = CallOptions { returns: browse_core::Returns::Json, await_promise: false, user_activation: false };
+        assert!(driver.call(&Receiver::Ref(old.clone()), "function () {}", &[], options).await.is_ok());
+
+        reattach(&driver, &cdp, 1).await;
+        assert_eq!(driver.attachment(), 1);
+        assert!(matches!(driver.call(&Receiver::Ref(old.clone()), "function () {}", &[], options).await, Err(DriverError::Stale)));
+        let new = handle(driver.attachment());
+        assert!(matches!(driver.call(&Receiver::Ref(new.clone()), "function (a) {}", &[Arg::Ref(old)], options).await, Err(DriverError::Stale)));
+        assert!(driver.call(&Receiver::Ref(new), "function () {}", &[], options).await.is_ok());
+    }
+
+    /// A cross-origin iframe a reattach dropped keeps its document when Chrome announces it again with the same
+    /// loader, so snapshot refs taken in it still hold; a new loader is a new document.
+    #[tokio::test]
+    async fn a_cross_origin_iframe_back_after_a_reattach_keeps_its_document() {
+        let cdp = TreeCdp::new();
+        let driver = CdpTabDriver::new(cdp.clone());
+        assert_eq!(main_frame(&driver).await, "A");
+        let tree = |id: &str, loader: &str| json!({ "frame": { "id": id, "parentId": "A", "loaderId": loader, "url": "https://other.example/form" } });
+        driver.shared.merge_frame_tree(&tree("F", "L1"), Some("s1"), true, None);
+        driver.shared.merge_frame_tree(&tree("G", "L2"), Some("s2"), true, None);
+        let document = |id: &str| driver.shared.state.lock().unwrap().frames.get(&FrameId::from(id)).map(|e| e.frame.document);
+        let (f, g) = (document("F").unwrap(), document("G").unwrap());
+
+        reattach(&driver, &cdp, 1).await;
+        assert_eq!(document("F"), None);
+        driver.shared.merge_frame_tree(&tree("F", "L1"), Some("s3"), true, None);
+        driver.shared.merge_frame_tree(&tree("G", "L3"), Some("s4"), true, None);
+        assert_eq!(document("F"), Some(f));
+        assert_ne!(document("G"), Some(g));
+    }
+
+    /// A caller canceled at any step of catching up (a snapshot's deadline) leaves the reattach for the next caller.
+    #[tokio::test]
+    async fn a_catch_up_canceled_at_any_step_is_finished_by_the_next_call() {
+        for step in ["Page.setLifecycleEventsEnabled", "Page.getFrameTree", "Target.setAutoAttach"] {
+            let cdp = TreeCdp::new();
+            let driver = CdpTabDriver::new(cdp.clone());
+            assert_eq!(main_frame(&driver).await, "A");
+            *cdp.main.lock().unwrap() = "B".into();
+            reattach(&driver, &cdp, 1).await;
+
+            *cdp.gate.lock().unwrap() = Some(step);
+            assert!(tokio::time::timeout(Duration::from_millis(30), driver.frames()).await.is_err(), "{step} holds the call");
+            assert_eq!(cdp.entered.load(std::sync::atomic::Ordering::SeqCst), 1, "{step}");
+            assert!(pending(&driver), "canceled at {step}, the reattach is still pending");
+
+            *cdp.gate.lock().unwrap() = None;
+            assert_eq!(main_frame(&driver).await, "B", "{step}");
+            assert!(!pending(&driver), "{step}");
+        }
+    }
+
+    /// A step that fails (auto-attach refused) leaves the reattach pending, and the error reaches the caller.
+    #[tokio::test]
+    async fn a_failed_catch_up_step_leaves_the_reattach_pending() {
+        for step in ["Page.setLifecycleEventsEnabled", "Page.getFrameTree", "Target.setAutoAttach"] {
+            let cdp = TreeCdp::new();
+            let driver = CdpTabDriver::new(cdp.clone());
+            assert_eq!(main_frame(&driver).await, "A");
+            reattach(&driver, &cdp, 1).await;
+            *cdp.fail.lock().unwrap() = Some(step);
+            assert!(driver.frames().await.is_err(), "{step}");
+            assert!(pending(&driver), "{step}");
+            *cdp.fail.lock().unwrap() = None;
+            driver.frames().await.unwrap();
+            assert!(!pending(&driver), "{step}");
+        }
+    }
+
+    /// Callers during a catch-up wait for it instead of going ahead on the old frames, and a reattach that comes
+    /// meanwhile is caught up with on the next call.
+    #[tokio::test]
+    async fn callers_wait_for_a_catch_up_and_a_newer_reattach_stays_pending() {
+        let cdp = TreeCdp::new();
+        let driver = Arc::new(CdpTabDriver::new(cdp.clone()));
+        assert_eq!(main_frame(&driver).await, "A");
+        *cdp.main.lock().unwrap() = "B".into();
+        reattach(&driver, &cdp, 1).await;
+
+        *cdp.gate.lock().unwrap() = Some("Page.getFrameTree");
+        let first = tokio::spawn({
+            let driver = driver.clone();
+            async move { main_frame(&driver).await }
+        });
+        for _ in 0..200 {
+            if cdp.entered.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(cdp.entered.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let second = tokio::spawn({
+            let driver = driver.clone();
+            async move { main_frame(&driver).await }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!second.is_finished(), "the second caller waits for the catch-up");
+
+        reattach(&driver, &cdp, 2).await;
+        *cdp.gate.lock().unwrap() = None;
+        cdp.open.notify_waiters();
+        assert_eq!(first.await.unwrap(), "B");
+        assert_eq!(second.await.unwrap(), "B");
+        // The second caller caught up with the reattach that came while the first was catching up.
+        assert!(!pending(&driver));
+        assert_eq!(driver.shared.state.lock().unwrap().recovered_generation, 2);
+    }
+
+    /// A transport with the extension's network-quiet signal: `None` when it can't tell.
+    struct QuietCdp {
+        events: broadcast::Sender<CdpEvent>,
+        answer: Option<NetQuiet>,
+    }
+
+    #[async_trait]
+    impl Cdp for QuietCdp {
+        async fn send(&self, _: &str, _: Value, _: Option<&str>) -> Result<Value, CdpError> {
+            Ok(json!({}))
+        }
+        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+            self.events.subscribe()
+        }
+        async fn network_quiet(&self, _: Duration, _: Duration, _: NetQuietDisarm) -> Result<Option<NetQuiet>, CdpError> {
+            Ok(self.answer)
+        }
+    }
+
+    #[tokio::test]
+    async fn network_quiet_comes_from_the_transport_or_is_unsupported() {
+        let plain = CdpTabDriver::new(Arc::new(DialogCdp { events: broadcast::channel(16).0 }));
+        let quiet = Duration::from_millis(120);
+        assert!(matches!(plain.network_quiet(quiet, quiet, NetQuietDisarm::Never).await, Err(DriverError::Unsupported("network_quiet"))));
+        let unarmed = CdpTabDriver::new(Arc::new(QuietCdp { events: broadcast::channel(16).0, answer: None }));
+        assert!(matches!(unarmed.network_quiet(quiet, quiet, NetQuietDisarm::Never).await, Err(DriverError::Unsupported(_))));
+        let answer = NetQuiet { quiet: true, inflight: 0, since_last: quiet };
+        let armed = CdpTabDriver::new(Arc::new(QuietCdp { events: broadcast::channel(16).0, answer: Some(answer) }));
+        assert_eq!(armed.network_quiet(quiet, quiet, NetQuietDisarm::Never).await.unwrap(), answer);
     }
 }

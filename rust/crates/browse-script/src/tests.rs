@@ -81,13 +81,19 @@ impl Tool for Fake {
             // Without a tab, navigate opens tab 7 (in the browser the call names, echoed back).
             "navigate" => ToolOutput::text(json!({ "tab": args.get("tab").cloned().unwrap_or(json!(7)), "url": args["url"], "title": "T", "status": 200, "navigated": true, "browser": args.get("browser") }).to_string()),
             // `tabs new` opens tab 9.
-            "tabs" => ToolOutput::text(json!({ "tab": 9 }).to_string()),
+            "tabs" if args["action"] == "new" => ToolOutput::text(json!({ "tab": 9 }).to_string()),
             // Echo the upload args so a test can see what setInputFiles hands the tool.
-            "upload" | "pdf" => ToolOutput::text(args.to_string()),
+            "upload" | "pdf" | "click" => ToolOutput::text(args.to_string()),
             "cut" => ToolOutput { structured_content: Some(json!({ "value": null, "truncated": "the result is 300002 characters" })), ..ToolOutput::text("\"xxxx\n… [truncated: the result is 300002 characters]") },
             "handoff" => {
                 tokio::time::sleep(Duration::from_millis(args["ms"].as_u64().unwrap_or(0))).await;
                 ToolOutput::text(json!({ "outcome": "continued" }).to_string())
+            }
+            "tabs" => {
+                if let Some(ms) = args["ms"].as_u64() {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
+                ToolOutput::text(json!({ "tabs": [] }).to_string())
             }
             _ => ToolOutput::text(""),
         })
@@ -95,17 +101,17 @@ impl Tool for Fake {
 }
 
 fn context() -> ToolContext {
-    ToolContext { browser: Arc::new(FakeBrowser::default()), file_roots: vec![], in_script: false }
+    ToolContext { browser: Arc::new(FakeBrowser::default()), file_roots: vec![] }
 }
 
 fn front_context() -> (ToolContext, Arc<Front>) {
     let front = Arc::new(Front::default());
     let browser = FakeBrowser { front: Some(front.clone()), ..Default::default() };
-    (ToolContext { browser: Arc::new(browser), file_roots: vec![], in_script: false }, front)
+    (ToolContext { browser: Arc::new(browser), file_roots: vec![] }, front)
 }
 
 fn execute() -> Arc<dyn Tool> {
-    let fakes: Vec<Arc<dyn Tool>> = ["echo", "fail", "picture", "navigate", "handoff", "upload", "cut", "pdf", "tabs"].into_iter().map(|n| Arc::new(Fake(n)) as Arc<dyn Tool>).collect();
+    let fakes: Vec<Arc<dyn Tool>> = ["echo", "fail", "picture", "navigate", "handoff", "upload", "cut", "pdf", "click", "tabs"].into_iter().map(|n| Arc::new(Fake(n)) as Arc<dyn Tool>).collect();
     crate::tools(&fakes).remove(0)
 }
 
@@ -146,7 +152,7 @@ async fn context_cookies_reads_the_tabs_cookies_in_playwrights_shape() {
 /// S12: `page.context().cookies()` reads that page's tab, not the execute's default page.
 #[tokio::test]
 async fn a_pages_context_reads_that_pages_cookies() {
-    let code = r#"const page9 = await context.newPage(); const asked = (list) => JSON.parse(list.find((c) => c.name === "asked").value).tab; return [asked(await page9.context().cookies()), asked(await page.context().cookies()), asked(await context.cookies())]"#;
+    let code = r#"const page9 = await context.newPage({}); const asked = (list) => JSON.parse(list.find((c) => c.name === "asked").value).tab; return [asked(await page9.context().cookies()), asked(await page.context().cookies()), asked(await context.cookies())]"#;
     let (text, output) = run_in(&context(), json!({ "code": code, "tab": 7 })).await;
     assert!(!output.is_error, "{text}");
     assert!(text.lines().any(|line| line == "[9,7,7]"), "{text}");
@@ -183,6 +189,9 @@ async fn tools_and_errors() {
     assert_eq!(ok("page.url()").await, "about:blank", "a page without a tab is blank");
     let fetched = err("await fetch('https://example.com')").await;
     assert!(fetched.contains("page.evaluate"), "{fetched}");
+    let required = err("require('fs')").await;
+    assert!(required.contains("no Node modules"), "{required}");
+    assert_eq!(ok("typeof __browseHost + ',' + typeof __browsePrelude").await, "undefined,undefined");
     // A result cut to fit (eval over its cap) fails the call instead of handing the script the cut JSON text.
     let cut = err("const r = await browse.cut({}); return r.length").await;
     assert!(cut.contains("cut: the result is 300002 characters") && cut.contains("call once per part"), "{cut}");
@@ -217,6 +226,38 @@ async fn navigation_and_images() {
     let (_, output) = run_in(&context(), json!({ "code": "await browse.picture(); return 1" })).await;
     assert_eq!(output.content.len(), 1);
     assert_eq!(ok("(await browse.picture()).toString('base64')").await, "iVBORw0KGgo=");
+
+    // Producing more than 32 images evicts the oldest so memory stays bounded while newest images stay valid.
+    let (evicted, output) = run_in(
+        &context(),
+        json!({ "code": "const shots = []; for (let i = 0; i < 40; i++) shots.push(await browse.picture()); let oldErr = ''; try { shots[0].toString('base64') } catch (e) { oldErr = e.message } return { oldErr, latest: shots[39].toString('base64') }" }),
+    )
+    .await;
+    assert!(!output.is_error, "{evicted}");
+    assert!(evicted.contains("evicted") && evicted.contains("iVBORw0KGgo="), "{evicted}");
+}
+
+#[tokio::test]
+async fn sync_host_ops_respect_overall_timeout() {
+    struct SlowTabs;
+    #[async_trait]
+    impl Tool for SlowTabs {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "tabs".into(), description: String::new(), input_schema: json!({ "type": "object" }), output_schema: None }
+        }
+        async fn call(&self, _ctx: ToolContext, _args: Value) -> anyhow::Result<ToolOutput> {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok(ToolOutput::text(json!({ "tabs": [] }).to_string()))
+        }
+    }
+    let others: Vec<Arc<dyn Tool>> = vec![Arc::new(SlowTabs)];
+    let tool = crate::tools(&others).pop().unwrap();
+    let started = Instant::now();
+    // context.pages() invokes hostSync("tool", { name: "tabs", ... }).
+    let output = tool.call(context(), json!({ "code": "return context.pages().length", "timeoutMs": 150 })).await.unwrap();
+    let elapsed = started.elapsed();
+    assert!(output.is_error, "expected timeout error");
+    assert!(elapsed < Duration::from_secs(2), "sync op bypassed execute timeout: took {elapsed:?}");
 }
 
 #[tokio::test]
@@ -292,12 +333,24 @@ async fn timers_state_and_limits() {
     let (kept, _) = run_in(&ctx, json!({ "code": "state.mark", "tab": 7 })).await;
     assert_eq!(kept, "tab: 7\n\nx");
 
+    // Mutations after the last host call also survive unsettled-promise termination, including nested objects and arrays.
+    let (_, _) = run_in(
+        &ctx,
+        json!({ "code": "state.nested = { a: 1 }; state.nested.b = 2; state.list = [1]; state.list.push(2); await new Promise(() => {})", "tab": 7 }),
+    )
+    .await;
+    let (nested, _) = run_in(&ctx, json!({ "code": "return { nested: state.nested, list: state.list, keys: Object.keys(state).sort() }", "tab": 7 })).await;
+    assert!(
+        nested.contains(r#""nested":{"a":1,"b":2}"#) && nested.contains(r#""list":[1,2]"#) && nested.contains(r#""mark""#),
+        "{nested}"
+    );
+
     let (slow, output) = run_in(&ctx, json!({ "code": "state.slow = 1; await new Promise((r) => setTimeout(r, 5000))", "timeoutMs": 200, "tab": 7 })).await;
     assert!(output.is_error && slow.contains("timed out after 200 ms"), "{slow}");
     let (kept, _) = run_in(&ctx, json!({ "code": "state.slow", "tab": 7 })).await;
     assert_eq!(kept, "tab: 7\n\n1");
 
-    let memory = err("const a = []; for (let i = 0; i < 1e8; i++) a.push('x'.repeat(100) + i); return a.length").await;
+    let memory = err("const a = [], chunk = 'x'.repeat(65536); for (let i = 0; i < 1e6; i++) a.push(chunk + i); return a.length").await;
     assert!(memory.contains("out of memory"), "{memory}");
     let deep = err("const f = (n) => f(n + 1); f(0)").await;
     assert!(deep.contains("stack") || deep.contains("RangeError") || deep.contains("InternalError"), "{deep}");
@@ -378,4 +431,474 @@ async fn page_pdf_passes_playwright_lengths_in_inches() {
     assert_eq!(args["landscape"], true);
     assert!(err("await page.pdf({})").await.contains("pass path"));
     assert!(err("await page.pdf({ path: 'a.pdf', width: 'wide' })").await.contains("width must be"));
+}
+
+#[tokio::test]
+async fn click_delay_goes_to_click_as_delay_not_hold() {
+    // click decides what a delay does (a hold only with the lab on); the script layer never sends a strict hold.
+    let code = r##"
+      const sent = (result) => [result.delay ?? null, result.hold ?? null]
+      return [
+        sent(await page.mouse.click(5, 6, { delay: 3100 })),
+        sent(await page.locator("#b").click({ delay: 50.5 })),
+        sent(await page.click("#b", { delay: 250 })),
+        sent(await page.locator("#b").click()),
+      ]
+    "##;
+    let (text, output) = run_in(&context(), json!({ "code": code, "tab": 7 })).await;
+    assert!(!output.is_error, "{text}");
+    assert!(text.contains("[[3100,null],[50.5,null],[250,null],[null,null]]"), "{text}");
+}
+
+/// `tabs` lists tab 7 (an allowlist and a group), tab 9 (read-only) and tab 11 (no options) until they are closed;
+/// `tabs` new and `navigate` record what they were asked for.
+#[derive(Default)]
+struct FakeTabs {
+    calls: std::sync::Mutex<Vec<Value>>,
+    closed: std::sync::Mutex<Vec<i64>>,
+}
+
+struct RestrictedTabs(&'static str, Arc<FakeTabs>);
+
+#[async_trait]
+impl Tool for RestrictedTabs {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec { name: self.0.into(), description: String::new(), input_schema: json!({ "type": "object" }), output_schema: None }
+    }
+    async fn call(&self, _ctx: ToolContext, args: Value) -> anyhow::Result<ToolOutput> {
+        if self.0 == "navigate" {
+            self.1.calls.lock().unwrap().push(json!({ "navigate": args.clone() }));
+            return Ok(ToolOutput::text(json!({ "tab": 10, "url": args["url"], "title": "T", "navigated": true }).to_string()));
+        }
+        if args["action"] == "new" {
+            self.1.calls.lock().unwrap().push(args.clone());
+            return Ok(ToolOutput::text(json!({ "tab": 8, "url": "about:blank", "title": "" }).to_string()));
+        }
+        if args["action"] == "close" {
+            self.1.closed.lock().unwrap().extend(args["tab"].as_i64());
+            return Ok(ToolOutput::text(json!({ "closed": [args["tab"]] }).to_string()));
+        }
+        let all = [
+            json!({ "tab": 7, "url": "https://example.com/", "title": "Example", "lent": false, "busy": false, "group": "task", "allowedOrigins": ["example.com"], "keepOpen": true, "browser": "chrome-mac", "id": "work" }),
+            json!({ "tab": 9, "url": "https://example.com/", "title": "Example", "lent": false, "busy": false, "readOnly": true, "allowedOrigins": ["example.com"] }),
+            json!({ "tab": 11, "url": "https://example.com/", "title": "Example", "lent": false, "busy": false }),
+        ];
+        let closed = self.1.closed.lock().unwrap().clone();
+        let tabs: Vec<Value> = all.into_iter().filter(|t| !closed.contains(&t["tab"].as_i64().unwrap())).collect();
+        Ok(ToolOutput::text(json!({ "tabs": tabs }).to_string()))
+    }
+}
+
+#[tokio::test]
+async fn new_page_keeps_the_options_of_its_tab() {
+    let run = |args: Value| async move {
+        let fake = Arc::new(FakeTabs::default());
+        let others: Vec<Arc<dyn Tool>> = vec![Arc::new(RestrictedTabs("tabs", fake.clone())), Arc::new(RestrictedTabs("navigate", fake.clone()))];
+        let output = crate::tools(&others).pop().unwrap().call(context(), args).await.unwrap();
+        let text = output.content.iter().filter_map(|c| if let Content::Text { text } = c { Some(text.clone()) } else { None }).collect::<Vec<_>>().join("\n");
+        let calls = std::mem::take(&mut *fake.calls.lock().unwrap());
+        (text, output.is_error, calls)
+    };
+    let task = json!({ "action": "new", "group": "task", "allowedOrigins": ["example.com"], "keepOpen": true, "browser": "chrome-mac" });
+
+    let (text, failed, calls) = run(json!({ "code": "const p = await context.newPage(); return String(p)", "tab": 7 })).await;
+    assert!(!failed && text.contains("Page(tab 8)"), "{text}");
+    assert_eq!(calls, vec![task.clone()], "the new page keeps its tab's options, not its id");
+
+    let (text, failed, calls) = run(json!({ "code": "await browser.newPage({ group: 'other', keepOpen: false })", "tab": 7 })).await;
+    assert!(!failed, "{text}");
+    assert_eq!(calls, vec![json!({ "action": "new", "group": "other", "allowedOrigins": ["example.com"], "keepOpen": false, "browser": "chrome-mac" })], "options given replace the inherited ones");
+
+    let (text, failed, calls) = run(json!({ "code": "await context.newPage()" })).await;
+    assert!(!failed, "{text}");
+    assert_eq!(calls, vec![json!({ "action": "new" })], "a run without a tab has nothing to inherit");
+
+    // A read-only tab can't navigate, so a read-only new page opens on its first goto, at that URL.
+    let (text, failed, calls) = run(json!({ "code": "const p = await context.newPage(); const before = String(p); await p.goto('https://example.com/b'); return before + ' ' + String(p)", "tab": 9 })).await;
+    assert!(!failed && text.contains("Page(no tab yet) Page(tab 10)"), "{text}");
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let navigate = &calls[0]["navigate"];
+    assert_eq!((navigate["url"].as_str(), navigate["readOnly"].as_bool(), navigate["allowedOrigins"].clone()), (Some("https://example.com/b"), Some(true), json!(["example.com"])), "{navigate}");
+    assert!(navigate.get("tab").is_none(), "{navigate}");
+
+    // After page.close() (the tab leaves the list) a new page still keeps the closed tab's options.
+    let (text, failed, calls) = run(json!({ "code": "await page.close(); await context.newPage()", "tab": 7 })).await;
+    assert!(!failed, "{text}");
+    assert_eq!(calls, vec![task.clone()]);
+    let (text, failed, calls) = run(json!({ "code": "await page.close(); await context.newPage()", "tab": 11 })).await;
+    assert!(!failed, "{text}");
+    assert_eq!(calls, vec![json!({ "action": "new" })], "a closed tab without options gives a plain page");
+
+    // The run's tab is gone: newPage refuses rather than open a tab without its options, unless options are given.
+    let (text, failed, _) = run(json!({ "code": "await context.newPage()", "tab": 5 })).await;
+    assert!(failed && text.contains("tab is gone") && text.contains("{}"), "{text}");
+    let (text, failed, calls) = run(json!({ "code": "await context.newPage({})", "tab": 5 })).await;
+    assert!(!failed, "{text}");
+    assert_eq!(calls, vec![json!({ "action": "new" })]);
+    let (text, failed, calls) = run(json!({ "code": "await context.newPage({ allowedOrigins: ['example.org'] })", "tab": 5 })).await;
+    assert!(!failed, "{text}");
+    assert_eq!(calls, vec![json!({ "action": "new", "allowedOrigins": ["example.org"] })]);
+}
+
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "browse-script-test-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn missing_method_and_non_function_calls_are_named() {
+    let dir = TempDir::new("issue558");
+    std::fs::write(dir.0.join("a.txt"), "  hello  ").unwrap();
+    let ctx = ToolContext { browser: Arc::new(FakeBrowser::default()), file_roots: vec![dir.0.clone()] };
+
+    // #558 primary repro: files.read() without encoding returns Uint8Array, which has no .trim().
+    let (read_trim, out) = run_in(&ctx, json!({ "code": "(await files.read('a.txt')).trim()" })).await;
+    assert!(out.is_error, "{read_trim}");
+    assert!(
+        read_trim.contains("TypeError: (await files.read('a.txt')).trim is not a function"),
+        "expected named callee error, got: {read_trim}"
+    );
+
+    let obj_lit = err("({}).foo()").await;
+    assert!(obj_lit.contains("TypeError: ({}).foo is not a function"), "{obj_lit}");
+
+    let num_call = err("const n = 5; n()").await;
+    assert!(num_call.contains("TypeError: n is not a function"), "{num_call}");
+
+    let member = err("const obj = {}; obj.missing()").await;
+    assert!(member.contains("TypeError: obj.missing is not a function"), "{member}");
+
+    let indexed = err("const arr = [1]; arr[0]()").await;
+    assert!(indexed.contains("TypeError: arr[0] is not a function"), "{indexed}");
+
+    let optional = err("({ foo: 5 }).foo?.()").await;
+    assert!(optional.contains("TypeError: ({ foo: 5 }).foo is not a function"), "{optional}");
+
+    let multiline = err("const x = 1;\nconst y = 2;\n({}).bar()").await;
+    assert!(
+        multiline.contains("TypeError: ({}).bar is not a function") && multiline.contains("execute.js:3"),
+        "{multiline}"
+    );
+
+    // Chained calls followed by computed members must name the failing expression, not the leading call.
+    let chained = err("const f = () => [1]; f()[0]()").await;
+    assert!(
+        chained.contains("TypeError: f()[0] is not a function"),
+        "expected f()[0], got: {chained}"
+    );
+
+    let deep_chain = err("const a = () => ({ b: () => [1] }); a().b()[0]()").await;
+    assert!(
+        deep_chain.contains("TypeError: a().b()[0] is not a function"),
+        "expected a().b()[0], got: {deep_chain}"
+    );
+
+    let iife_chain = err("(() => [1])()[0]()").await;
+    assert!(
+        iife_chain.contains("TypeError: (() => [1])()[0] is not a function"),
+        "expected (() => [1])()[0], got: {iife_chain}"
+    );
+}
+
+#[tokio::test]
+async fn files_read_and_write_bytes_utf8_and_base64() {
+    let dir = TempDir::new("files");
+    let ctx = ToolContext { browser: Arc::new(FakeBrowser::default()), file_roots: vec![dir.0.clone()] };
+
+    let code = r#"
+      const p = await files.write("hello.txt", "hi 世界")
+      const asUtf8 = await files.read("hello.txt", "utf8")
+      const asBytes = await files.read("hello.txt")
+      const asB64 = await files.read("hello.txt", "base64")
+      await files.write("bin.dat", new Uint8Array([0, 1, 2, 255]))
+      const binBytes = await files.read("bin.dat")
+      const binB64 = await files.read("bin.dat", "base64")
+      const shot = await browse.picture()
+      await files.write("shot.png", shot)
+      const shotB64 = await files.read("shot.png", "base64")
+      return {
+        hasPath: p === files.path("hello.txt"),
+        hasDir: typeof files.dir === "string" && files.roots.length === 1,
+        asUtf8,
+        isUint8: asBytes instanceof Uint8Array,
+        utf8Len: asBytes.length,
+        asB64,
+        binIsUint8: binBytes instanceof Uint8Array,
+        binVals: Array.from(binBytes),
+        binB64,
+        shotB64,
+      }
+    "#;
+    let (text, out) = run_in(&ctx, json!({ "code": code })).await;
+    assert!(!out.is_error, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["hasPath"], true);
+    assert_eq!(v["hasDir"], true);
+    assert_eq!(v["asUtf8"], "hi 世界");
+    assert_eq!(v["isUint8"], true);
+    assert_eq!(v["utf8Len"], 9); // "hi " (3) + "世界" (6)
+    assert_eq!(v["asB64"], "aGkg5LiW55WM");
+    assert_eq!(v["binIsUint8"], true);
+    assert_eq!(v["binVals"], json!([0, 1, 2, 255]));
+    assert_eq!(v["binB64"], "AAEC/w==");
+    assert_eq!(v["shotB64"], "iVBORw0KGgo=");
+}
+
+#[tokio::test]
+async fn cancellation_and_abort_stops_running_script_promptly() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PendingTool {
+        dropped: Arc<AtomicUsize>,
+    }
+    struct DropFlag(Arc<AtomicUsize>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    #[async_trait]
+    impl Tool for PendingTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "hang".into(), description: String::new(), input_schema: json!({ "type": "object" }), output_schema: None }
+        }
+        async fn call(&self, _ctx: ToolContext, _args: Value) -> anyhow::Result<ToolOutput> {
+            let _flag = DropFlag(self.dropped.clone());
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+    }
+
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let pending_exec = crate::tools(&[Arc::new(PendingTool { dropped: dropped.clone() }) as Arc<dyn Tool>]).pop().unwrap();
+    let started = Instant::now();
+    let timed = tokio::time::timeout(
+        Duration::from_millis(80),
+        pending_exec.call(context(), json!({ "code": "await browse.hang({})", "timeoutMs": 0 })),
+    )
+    .await;
+    assert!(timed.is_err(), "outer timeout should cancel the script future");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(dropped.load(Ordering::SeqCst), 1, "pending tool future must be dropped on cancellation");
+
+    // Aborting a spawned task running a tight CPU loop must cancel promptly without blocking Tokio.
+    let started = Instant::now();
+    let handle = tokio::spawn({
+        let tool = execute();
+        async move {
+            let _ = tool.call(context(), json!({ "code": "while (true) {}", "timeoutMs": 0 })).await;
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    handle.abort();
+    let err_res = handle.await.unwrap_err();
+    assert!(err_res.is_cancelled(), "expected JoinError::is_cancelled");
+    assert!(started.elapsed() < Duration::from_secs(1), "CPU loop abort took {:?}", started.elapsed());
+
+    // Catastrophic regex backtracking must not stall overall timeoutMs or outer future cancellation.
+    let tool = execute();
+    let started = Instant::now();
+    let regex_out = tool
+        .call(context(), json!({ "code": r#"/(a+)+b/.test("a".repeat(23))"#, "timeoutMs": 80 }))
+        .await
+        .unwrap();
+    assert!(regex_out.is_error, "expected timeout error");
+    assert!(started.elapsed() < Duration::from_millis(600), "regex timeout stalled: {:?}", started.elapsed());
+
+    let started = Instant::now();
+    let regex_outer = tokio::time::timeout(
+        Duration::from_millis(80),
+        tool.call(context(), json!({ "code": r#"/(a+)+b/.test("a".repeat(23))"#, "timeoutMs": 0 })),
+    )
+    .await;
+    assert!(regex_outer.is_err(), "outer timeout should return promptly during regex backtracking");
+    assert!(started.elapsed() < Duration::from_millis(600), "outer regex cancel stalled: {:?}", started.elapsed());
+
+    // clearTimeout cancels the underlying sleep so an otherwise unsettled promise is detected immediately.
+    let started = Instant::now();
+    let never = err("const t = setTimeout(() => {}, 60000); clearTimeout(t); await new Promise(() => {})").await;
+    assert!(never.contains("nothing will ever settle"), "{never}");
+    assert!(started.elapsed() < Duration::from_secs(1), "cancelled timer kept run alive: {:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn cross_tab_promise_all_runs_concurrently_without_deadlock() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct SlowEcho {
+        active: AtomicUsize,
+        peak: AtomicUsize,
+    }
+    #[async_trait]
+    impl Tool for SlowEcho {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "slow".into(), description: String::new(), input_schema: json!({ "type": "object" }), output_schema: None }
+        }
+        async fn call(&self, _ctx: ToolContext, args: Value) -> anyhow::Result<ToolOutput> {
+            let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(cur, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(ToolOutput::text(args.to_string()))
+        }
+    }
+
+    let slow = Arc::new(SlowEcho { active: AtomicUsize::new(0), peak: AtomicUsize::new(0) });
+    let exec = crate::tools(&[slow.clone() as Arc<dyn Tool>]).pop().unwrap();
+    let ctx = context();
+
+    // 20 concurrent calls in Promise.all across two tabs: must run in parallel and respect MAX_INFLIGHT_TOOLS (16).
+    let code = r#"
+      const jobs = Array.from({ length: 20 }, (_, i) => browse.slow({ tab: i % 2 === 0 ? 7 : 8, idx: i }))
+      const results = await Promise.all(jobs)
+      return results.map((r) => r.idx)
+    "#;
+    let started = Instant::now();
+    let out = exec.call(ctx.clone(), json!({ "code": code, "tab": 7 })).await.unwrap();
+    let elapsed = started.elapsed();
+    assert!(!out.is_error, "{out:?}");
+    let peak = slow.peak.load(Ordering::SeqCst);
+    assert!((4..=16).contains(&peak), "expected bounded parallel fan-out 4..=16, got peak={peak}");
+    assert!(elapsed < Duration::from_millis(900), "Promise.all ran serially ({elapsed:?})");
+
+    // Two concurrent execute calls on different tabs complete in parallel without deadlocking.
+    let started = Instant::now();
+    let (a, b) = tokio::join!(
+        exec.call(ctx.clone(), json!({ "code": "const r = await browse.slow({ n: 1 }); state.a = r.n; return state.a", "tab": 7 })),
+        exec.call(ctx.clone(), json!({ "code": "const r = await browse.slow({ n: 2 }); state.b = r.n; return state.b", "tab": 8 })),
+    );
+    assert!(!a.unwrap().is_error && !b.unwrap().is_error);
+    assert!(started.elapsed() < Duration::from_millis(500));
+}
+
+#[tokio::test]
+async fn console_logs_levels_and_caps() {
+    let code = r#"
+      console.log("one", 2, 3n)
+      console.warn("careful")
+      console.error(new TypeError("bad"))
+      console.assert(false, "nope")
+      return "ok"
+    "#;
+    let out = ok(code).await;
+    assert!(out.contains("Console:\none 2 \"3\"\n[warn] careful\n[error] TypeError: bad\n[error] Assertion failed nope"), "{out}");
+
+    let capped = ok("for (let i = 0; i < 205; i++) console.log(i); return 'ok'").await;
+    assert!(capped.contains("… 5 more lines not shown"), "{capped}");
+}
+
+#[tokio::test]
+async fn syntax_error_preserves_tab_and_state_without_claiming_closure() {
+    let ctx = context();
+    let (seeded, out) = run_in(&ctx, json!({ "code": "state.keep = 'yes'; return 1", "tab": 7 })).await;
+    assert!(!out.is_error, "{seeded}");
+
+    let (syntax, out) = run_in(&ctx, json!({ "code": "return (", "tab": 7 })).await;
+    assert!(out.is_error, "{syntax}");
+    assert!(syntax.starts_with("tab: 7\n"), "syntax error lost continuation tab: {syntax}");
+    assert!(syntax.contains("SyntaxError"), "{syntax}");
+    assert!(!syntax.contains("the page closed"), "syntax error falsely reported page closure: {syntax}");
+
+    let (kept, out) = run_in(&ctx, json!({ "code": "state.keep", "tab": 7 })).await;
+    assert!(!out.is_error, "{kept}");
+    assert_eq!(kept, "tab: 7\n\nyes");
+}
+
+#[tokio::test]
+async fn ordinary_async_function_wrapper_and_global_this_facade() {
+    let expected = crate::engine::GLOBALS.len().to_string();
+    assert_eq!(ok("arguments.length").await, expected);
+
+    let globals_ok = ok(r#"
+      const timerValue = await new Promise((resolve) => globalThis.setTimeout(() => resolve(42), 5))
+      const t = globalThis.setTimeout(() => {}, 60000)
+      globalThis.clearTimeout(t)
+      return {
+        sameSetTimeout: globalThis.setTimeout === setTimeout,
+        sameClearTimeout: globalThis.clearTimeout === clearTimeout,
+        sameSelf: globalThis.globalThis === globalThis,
+        hasPage: globalThis.page === page,
+        timerValue,
+      }
+    "#).await;
+    let v: Value = serde_json::from_str(&globals_ok).unwrap();
+    assert_eq!(v["sameSetTimeout"], true);
+    assert_eq!(v["sameClearTimeout"], true);
+    assert_eq!(v["sameSelf"], true);
+    assert_eq!(v["hasPage"], true);
+    assert_eq!(v["timerValue"], 42);
+
+    let gfetch = err("await globalThis.fetch('https://example.com')").await;
+    assert!(gfetch.contains("page.evaluate"), "{gfetch}");
+}
+
+#[tokio::test]
+async fn pending_host_payload_quota_rejects_unbounded_queuing() {
+    struct SlowTool;
+    #[async_trait]
+    impl Tool for SlowTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "slow".into(), description: String::new(), input_schema: json!({ "type": "object" }), output_schema: None }
+        }
+        async fn call(&self, _ctx: ToolContext, _args: Value) -> anyhow::Result<ToolOutput> {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            Ok(ToolOutput::text("ok"))
+        }
+    }
+    let exec = crate::tools(&[Arc::new(SlowTool) as Arc<dyn Tool>]).pop().unwrap();
+    // Queue 20 concurrent calls each carrying ~512 KiB (> 8 MiB aggregate cap) without awaiting individually.
+    let code = r#"
+      const big = "x".repeat(512 * 1024)
+      const jobs = Array.from({ length: 20 }, () => browse.slow({ data: big }))
+      await Promise.all(jobs)
+    "#;
+    let out = exec.call(context(), json!({ "code": code, "timeoutMs": 5000 })).await.unwrap();
+    let text = out.content.iter().filter_map(|c| if let Content::Text { text } = c { Some(text.as_str()) } else { None }).collect::<Vec<_>>().join("\n");
+    assert!(out.is_error, "expected quota error, got: {text}");
+    assert!(text.contains("exceed 8 MB limit"), "{text}");
+}
+
+#[tokio::test]
+async fn script_tool_calls_see_the_callers_task_locals() {
+    // The relay's own tools (tabs behind page.close() and context.newPage()) read the relay from a task-local the
+    // relay sets around the execute call; a script's calls must run where it is set, sync and async alike.
+    tokio::task_local! {
+        static CALLER: u64;
+    }
+    struct ScopedTabs;
+    #[async_trait]
+    impl Tool for ScopedTabs {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "tabs".into(), description: String::new(), input_schema: json!({ "type": "object" }), output_schema: None }
+        }
+        async fn call(&self, _ctx: ToolContext, _args: Value) -> anyhow::Result<ToolOutput> {
+            let caller = CALLER.try_with(|id| *id).map_err(|_| anyhow::anyhow!("called outside the caller's scope"))?;
+            Ok(ToolOutput::text(json!({ "tabs": [], "caller": caller }).to_string()))
+        }
+    }
+    let others: Vec<Arc<dyn Tool>> = vec![Arc::new(ScopedTabs)];
+    let tool = crate::tools(&others).remove(0);
+    let code = "const listed = await browse.tabs(); return { caller: listed.caller, pages: context.pages().length }";
+    let output = CALLER.scope(42, tool.call(context(), json!({ "code": code }))).await.unwrap();
+    let text = output.content.iter().filter_map(|c| if let Content::Text { text } = c { Some(text.clone()) } else { None }).collect::<Vec<_>>().join("\n");
+    assert!(!output.is_error, "{text}");
+    assert!(text.contains(r#"{"caller":42,"pages":1}"#), "{text}");
 }

@@ -93,6 +93,7 @@ export type RelayInstallMethod =
   | "bunx"
   | "pnpm-dlx"
   | "yarn-dlx"
+  | "pacman"
   | "checkout"
   | "other"
 export const relayInstallMethods: readonly RelayInstallMethod[] = [
@@ -106,6 +107,7 @@ export const relayInstallMethods: readonly RelayInstallMethod[] = [
   "bunx",
   "pnpm-dlx",
   "yarn-dlx",
+  "pacman",
   "checkout",
   "other",
 ]
@@ -246,11 +248,21 @@ export const handoffNotifications = (value: unknown): HandoffNotifications => (v
 
 /** browse Labs: experimental features, each "off" unless the user turns it on. pdf: agents can save pages as PDF. */
 export const LABS_PDF_KEY = "labsPdf"
+/** browse Labs: name this browser after its profile ("Chrome – Work") when no name is set. Sent in the hello. */
+export const LABS_PROFILE_NAMES_KEY = "labsProfileNames"
+/** browse Labs: agents can keep the mouse button pressed for a while (click's `hold`), for long-press controls. */
+export const LABS_HOLD_KEY = "labsHold"
+/** browse Labs: a page tool that refuses a stale snapshot ref also returns a fresh snapshot, so agents can retry. */
+export const LABS_STALE_SNAPSHOT_KEY = "labsStaleSnapshot"
+/** browse Labs: agents can narrow the allowed sites of a tab that is already open, a lent one included. */
+export const LABS_RESTRICT_TABS_KEY = "labsRestrictTabs"
+/** browse Labs: the input tools take eval's `frame` (the <iframe> a selector is in). */
+export const LABS_INPUT_FRAME_KEY = "labsInputFrame"
 export type LabToggle = "on" | "off"
 export const labToggle = (value: unknown): LabToggle => (value === "on" ? "on" : "off")
 
 /** The settings the relay applies, sent to it after pairing and whenever they change (the `settings` event). */
-export type RelaySettings = { humanInput: HumanInput; labs: { pdf: LabToggle } }
+export type RelaySettings = { humanInput: HumanInput; labs: { pdf: LabToggle; hold: LabToggle; staleSnapshot: LabToggle; restrictTabs: LabToggle; inputFrame: LabToggle }; idleMinutes: number }
 
 /** Settings the relay's environment fixes, whatever the status page says (the relay's `relay.settings` answer). */
 export type RelayOverrides = { agentWindow?: "current" | "separate"; humanInput?: HumanInput }

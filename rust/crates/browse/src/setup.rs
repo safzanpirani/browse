@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use crate::browsers::{self, Browser};
 use crate::relay_api::{self, bin_root};
 use browse_relay::pairing;
-use crate::{VERSION, jsonc, relay, session, update};
+use crate::{VERSION, jsonc, relay, session, update, win_path};
 
 const MCP_NAME: &str = "browse";
 const LEGACY_MCP_NAME: &str = "opencode-browser";
@@ -20,7 +20,7 @@ const CONNECTED: &str = "✓ Connected to your browser. Ask your agent to open a
 const PAIRED_OFFLINE: &str = "! Not connected yet. Open the browser profile already paired with browse and make sure the extension is enabled. It reconnects automatically.";
 
 pub fn home() -> PathBuf {
-    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).unwrap_or_default()
+    browse_core::files::home_dir().unwrap_or_default()
 }
 
 pub fn config_home() -> PathBuf {
@@ -64,13 +64,17 @@ fn mcp_servers(file: &Path) -> anyhow::Result<(String, serde_json::Map<String, V
     Ok((text, servers))
 }
 
-/// A browse server an install wrote: `[<browse executable>, "mcp"]` (or an older `[node, <entry>, "mcp"]`).
+/// A browse server an install wrote: `[<browse executable>, "mcp"]` (or an older `[node, <entry>, "mcp"]`), maybe
+/// with `mcp`'s flags after it (`--tools plain`).
 fn owned(server: &Value, entry: &Path) -> bool {
     let Some(command) = server.get("command").and_then(Value::as_array) else { return false };
-    if !(2..=3).contains(&command.len()) || command.last().and_then(Value::as_str) != Some("mcp") {
+    let line: Vec<String> = command.iter().map(|part| part.as_str().unwrap_or_default().to_owned()).collect();
+    let Some(flags) = crate::agents::mcp_flags(&line) else { return false };
+    let program = &line[..line.len() - flags.len() - 1];
+    if !(1..=2).contains(&program.len()) {
         return false;
     }
-    let target = command[command.len() - 2].as_str().unwrap_or_default();
+    let target = program[program.len() - 1].as_str();
     let name = Path::new(target).file_name().and_then(|n| n.to_str()).unwrap_or_default();
     Path::new(target) == entry || ["browse", "browse.exe", "browse.cmd", "cli.mjs", "opencode-browser.mjs"].contains(&name)
 }
@@ -126,7 +130,9 @@ pub fn configure_opencode(file: &Path, entry: &Path, port: Option<u16>) -> anyho
     let mut server = existing.cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
     let environment = server.get("environment").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
     server["type"] = json!("local");
-    server["command"] = json!([entry.to_string_lossy(), "mcp"]);
+    // The flags the user gave `mcp` (`--tools plain`) stay.
+    let flags = existing.map(crate::agents::command_line).and_then(|line| crate::agents::mcp_flags(&line).map(<[String]>::to_vec)).unwrap_or_default();
+    server["command"] = json!([entry.to_string_lossy().into_owned(), "mcp".to_owned()].into_iter().chain(flags).collect::<Vec<_>>());
     server["cwd"] = json!(mcp_cwd());
     server["pool"] = json!(true);
     server["environment"] = environment;
@@ -195,10 +201,18 @@ fn path_line(dir: &Path) -> (Vec<PathBuf>, String) {
     (candidates, line)
 }
 
-/// Takes out the PATH line `add_to_path` wrote (with its `# browse` comment). Returns the file it was in.
+/// Where `add_to_path` notes the folder it put on the Windows user PATH, so uninstall takes out only an entry browse
+/// added, never one that was already there.
+fn windows_path_marker() -> PathBuf {
+    relay_api::paths().config.join("windows-path")
+}
+
+/// Takes out the PATH line `add_to_path` wrote (with its `# browse` comment), or on Windows the user PATH entry it
+/// added. Returns where it was.
 pub fn remove_from_path(dir: &Path) -> Option<String> {
     if cfg!(windows) {
-        return None;
+        let removed = win_path::remove(&mut win_path::Registry, &windows_path_marker(), &dir.to_string_lossy());
+        return removed.then(|| "Windows user PATH".into());
     }
     let (candidates, line) = path_line(dir);
     for file in candidates {
@@ -218,13 +232,8 @@ pub fn add_to_path(dir: &Path) -> Option<String> {
         return None;
     }
     if cfg!(windows) {
-        let script = "$p=[Environment]::GetEnvironmentVariable('Path','User'); if (($p -split ';') -notcontains $env:BROWSE_DIR) { [Environment]::SetEnvironmentVariable('Path', ($(if ($p) { \"$p;\" }) + $env:BROWSE_DIR), 'User') }";
-        let ok = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .env("BROWSE_DIR", dir)
-            .status()
-            .is_ok_and(|s| s.success());
-        return ok.then(|| "Windows user PATH".into());
+        let added = win_path::add(&mut win_path::Registry, &windows_path_marker(), &dir.to_string_lossy(), &win_path::env_lookup);
+        return added.then(|| "Windows user PATH".into());
     }
     let (candidates, line) = path_line(dir);
     let file = candidates.iter().find(|f| f.exists()).unwrap_or(&candidates[0]);
@@ -421,6 +430,12 @@ pub fn pair(args: &[String]) -> anyhow::Result<i32> {
             return Ok(match found {
                 Some((key, browser)) if pairing::revoke_browser_token(&paths, &key)? => {
                     relay::drop_browser(&key);
+                    if let Some(preferred) = browse_relay::config::read_preferred_browser(&paths) {
+                        let lower = preferred.to_lowercase();
+                        if browser.id.as_deref() == Some(&lower) || browser.name.as_deref().is_some_and(|n| n.to_lowercase() == lower) {
+                            eprintln!("Warning: \"{preferred}\" is still the preferred browser. Pair it again or run `browse set browser none` to clear the preference.");
+                        }
+                    }
                     println!("✓ Unpaired {}", browser.name.or(browser.id).unwrap_or(key));
                     0
                 }
@@ -544,7 +559,11 @@ pub fn status(args: &[String]) -> anyhow::Result<i32> {
                 _ => None,
             };
             if let Some(running) = relay_version.filter(|v| v != VERSION) {
-                println!("           runs {running}, this CLI is {VERSION}; it restarts with the new version once idle");
+                if update::install().restarts_onto_new_builds() {
+                    println!("           runs {running}, this CLI is {VERSION}; a relay browse started restarts with it once idle (`browse restart` does it now)");
+                } else {
+                    println!("           runs {running}, this CLI is {VERSION}; run `browse restart` to use it");
+                }
             }
             let state = match status.get("pairingState").and_then(Value::as_str).unwrap_or_default() {
                 "connected" => "connected",
@@ -560,13 +579,25 @@ pub fn status(args: &[String]) -> anyhow::Result<i32> {
             if let Some(next) = status.get("nextStep").and_then(Value::as_str) {
                 println!("           {next}");
             }
-            for browser in status.get("browsers").and_then(Value::as_array).into_iter().flatten() {
+            let browsers = status.get("browsers").and_then(Value::as_array).into_iter().flatten();
+            if let Some(preferred) = status.get("preferredBrowser").and_then(Value::as_str) {
+                let online = browsers.clone().any(|b| b["preferred"] == true && b["connected"] == true);
+                println!("Preferred: {preferred}{}", if online { "" } else { " (offline)" });
+            }
+            for browser in browsers {
                 let text = |k: &str| browser.get(k).and_then(Value::as_str).unwrap_or("?").to_owned();
-                let default = if browser["default"] == true { ", default" } else { "" };
+                let mut tags = Vec::new();
+                if browser["default"] == true {
+                    tags.push("default");
+                }
+                if browser["preferred"] == true {
+                    tags.push("preferred");
+                }
+                let suffix = if tags.is_empty() { String::new() } else { format!(", {}", tags.join(", ")) };
                 if browser["driver"] == "cdp-extension" {
-                    println!("Browser:   {} ({}){default}", text("name"), text("id"));
+                    println!("Browser:   {} ({}){suffix}", text("name"), text("id"));
                 } else {
-                    println!("Browser:   {}{default}", direct_line(browser));
+                    println!("Browser:   {}{suffix}", direct_line(browser));
                 }
             }
             let tabs = status.get("targets").and_then(Value::as_array);
@@ -579,7 +610,12 @@ pub fn status(args: &[String]) -> anyhow::Result<i32> {
                 println!("Waiting:   tab {tab} ({url}) waiting on you: {message}");
             }
         }
-        None => println!("Relay:     not running at {} (it starts when an agent uses browse)", relay_api::endpoint()),
+        None => {
+            println!("Relay:     not running at {} (it starts when an agent uses browse)", relay_api::endpoint());
+            if let Some(preferred) = browse_relay::config::read_preferred_browser(&relay_api::paths()) {
+                println!("Preferred: {preferred} (offline)");
+            }
+        }
     }
     Ok(0)
 }
@@ -659,6 +695,19 @@ mod tests {
         assert!(cwd != "~" && Path::new(cwd).is_absolute(), "cwd should be an absolute path: {cwd}");
         assert_eq!(server["pool"], true);
         assert!(matches!(configure_opencode(&file, Path::new("/usr/bin/browse"), None).unwrap(), McpEdit::UpToDate));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_opencode_entry_keeps_its_mcp_flags() {
+        let dir = scratch("mcp-flags");
+        let file = dir.join("opencode.json");
+        std::fs::write(&file, r#"{"mcp":{"servers":{"browse":{"type":"local","command":["/old/browse","mcp","--tools","execute"]}}}}"#).unwrap();
+        assert!(matches!(configure_opencode(&file, Path::new("/usr/bin/browse"), None).unwrap(), McpEdit::Updated));
+        let config = jsonc::parse(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(config["mcp"]["servers"]["browse"]["command"], json!(["/usr/bin/browse", "mcp", "--tools", "execute"]));
+        assert!(matches!(configure_opencode(&file, Path::new("/usr/bin/browse"), None).unwrap(), McpEdit::UpToDate));
+        assert!(remove_opencode(&file).unwrap());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

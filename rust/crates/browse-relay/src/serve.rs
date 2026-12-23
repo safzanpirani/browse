@@ -30,7 +30,7 @@ use crate::port::{self, RelayState};
 use crate::protocol::{EXTENSION_PROTOCOL_VERSION, MIN_EXTENSION_PROTOCOL_VERSION, PAIRING_SCHEME};
 use crate::relay::{AutoUpdateStatus, InFlight, Relay, RelayConfig};
 use crate::rlog;
-use crate::util::secrets_equal;
+use crate::secrets::secrets_equal;
 
 pub(crate) const MAX_BODY: usize = 16 * 1024 * 1024;
 const MAX_MESSAGE: usize = 256 * 1024 * 1024;
@@ -54,6 +54,8 @@ pub struct ServeOptions {
     /// The Chrome-family browsers here with browse enabled, to name a local browser that says it is Chrome (Helium
     /// does, on purpose). None: the extension's word is kept.
     pub installed: Option<crate::relay::InstalledBrowsers>,
+    /// Names a local browser after its profile when the user turned on the Labs feature. None: never.
+    pub profile_names: Option<crate::relay::ProfileNames>,
 }
 
 fn default_firefox() -> Option<crate::firefox::Discovery> {
@@ -72,6 +74,7 @@ impl Default for ServeOptions {
             port_candidates: None,
             firefox: default_firefox(),
             installed: None,
+            profile_names: None,
         }
     }
 }
@@ -159,9 +162,8 @@ pub async fn serve_until(options: ServeOptions, tools: Vec<Arc<dyn Tool>>, stop:
 }
 
 fn relay_host(paths: &Paths) -> IpAddr {
-    let configured = crate::paths::read_json::<Value>(&paths.relay_config()).and_then(|v| v["hostname"].as_str().map(str::to_string));
-    match configured.as_deref().map(str::trim) {
-        Some("0.0.0.0") => IpAddr::from([0, 0, 0, 0]),
+    match crate::config::read_hostname(paths).as_str() {
+        "0.0.0.0" => IpAddr::from([0, 0, 0, 0]),
         _ => IpAddr::from([127, 0, 0, 1]),
     }
 }
@@ -169,7 +171,7 @@ fn relay_host(paths: &Paths) -> IpAddr {
 /// Binds the relay and starts serving in the background.
 pub async fn start(options: ServeOptions, tools: Vec<Arc<dyn Tool>>) -> anyhow::Result<RelayHandle> {
     let paths = options.paths.clone();
-    crate::util::tune_allocator();
+    crate::host::tune_allocator();
     crate::log::set_path(paths.relay_log());
     crate::secrets::remove_stored_secrets(&paths);
     let configured = options.port.unwrap_or_else(port::configured_port);
@@ -188,6 +190,7 @@ pub async fn start(options: ServeOptions, tools: Vec<Arc<dyn Tool>>) -> anyhow::
         auto_update: options.auto_update.clone(),
         firefox: options.firefox.clone(),
         installed: options.installed.clone(),
+        profile_names: options.profile_names.clone(),
     })?;
     *relay.tools.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = tools;
     let state = RelayState { port: addr.port(), configured_port: configured, pid: std::process::id(), instance_id: relay.instance_id.clone(), started_at: relay.started_at.clone() };
@@ -200,9 +203,7 @@ pub async fn start(options: ServeOptions, tools: Vec<Arc<dyn Tool>>) -> anyhow::
     let _ = port::write_last_port(&paths, configured, addr.port());
     // Sessions are gone: tabs are the handle, and their registry replaces the session catalog.
     let _ = std::fs::remove_file(paths.legacy_session_catalog(configured));
-    for entry in crate::registry::load(&paths.tab_registry(configured)) {
-        relay.st().restorable.insert(entry.target_id.clone(), entry);
-    }
+    relay.st().load_restorable(crate::registry::load(&paths.tab_registry(configured)));
     relay.ready.store(true, Ordering::SeqCst);
     rlog!(
         "relay.ready",
@@ -287,6 +288,51 @@ async fn persist_loop(relay: Arc<Relay>) {
         let relay = relay.clone();
         let _ = tokio::task::spawn_blocking(move || relay.persist_now()).await;
     }
+}
+
+const PAIR_PAGE_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>OpenCode Browse — Pairing</title>
+  <style>
+    :root { color-scheme: light dark; --bg: #fafafa; --surface: #ffffff; --hair: rgba(0,0,0,0.09); --text: #141416; --muted: #6e6e77; }
+    @media (prefers-color-scheme: dark) { :root { --bg: #121214; --surface: #1a1a1d; --hair: rgba(255,255,255,0.10); --text: #f4f4f5; --muted: #a1a1aa; } }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px; background: var(--bg); color: var(--text); font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; letter-spacing: -0.04px; }
+    main { width: 100%; max-width: 400px; padding: 20px; border-radius: 8px; background: var(--surface); border: 1px solid var(--hair); }
+    h1 { margin: 0 0 8px; font-size: 15px; font-weight: 600; line-height: 1.35; }
+    p { margin: 0; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Pairing Firefox with OpenCode Browse</h1>
+    <p>If OpenCode Browse settings didn't open automatically, make sure the extension is loaded, then click its toolbar icon and enter the pairing code printed by <code>browse firefox --webext</code>.</p>
+  </main>
+</body>
+</html>
+"#;
+
+pub(crate) fn pair_page_response(peer: &SocketAddr, method: &hyper::Method) -> Response<Full<Bytes>> {
+    if !crate::origins::is_local_peer(peer) {
+        return json_response(StatusCode::FORBIDDEN, &json!({ "error": "Pairing page is only available on loopback" }));
+    }
+    if method != hyper::Method::GET {
+        return json_response(StatusCode::METHOD_NOT_ALLOWED, &json!({ "error": "Method not allowed" }));
+    }
+    let mut response = Response::new(Full::new(Bytes::from_static(PAIR_PAGE_HTML.as_bytes())));
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    headers.insert("content-type", HeaderValue::from_static("text/html; charset=utf-8"));
+    headers.insert(
+        "content-security-policy",
+        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"),
+    );
+    headers.insert("cache-control", HeaderValue::from_static("no-store"));
+    headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    response
 }
 
 fn json_response(status: StatusCode, value: &Value) -> Response<Full<Bytes>> {
@@ -391,6 +437,9 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
     let local = crate::origins::is_local_peer(&peer);
     let path = request.uri().path().trim_end_matches('/').to_string();
     let path = if path.is_empty() { "/".to_string() } else { path };
+    if path == "/pair" && !local {
+        return untouched(pair_page_response(&peer, request.method()));
+    }
     if !local && path != "/extension" {
         return untouched(json_response(StatusCode::NOT_FOUND, &json!({})));
     }
@@ -401,8 +450,11 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
         && let Err(error) = crate::origins::validate_host_header(header(request, "host"), &relay.host, relay.port) {
             return untouched(json_response(StatusCode::FORBIDDEN, &json!({ "error": error })));
         }
-    if path == "/extension" {
+    if path == crate::protocol::EXTENSION_ROUTE {
         return untouched(upgrade_extension(relay, peer, request));
+    }
+    if path == crate::protocol::FIREFOX_EXTENSION_ROUTE {
+        return untouched(upgrade_firefox_extension(relay, peer, request));
     }
     let probing = header(request, "x-browse-install") == Some("probe") && relay.st().install_waiting_until.is_some_and(|until| Instant::now() < until);
     let compatibility = json!({ "extensionProtocol": { "min": MIN_EXTENSION_PROTOCOL_VERSION, "version": EXTENSION_PROTOCOL_VERSION }, "pairing": PAIRING_SCHEME });
@@ -416,6 +468,9 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
             }
         }
         return untouched(json_response(StatusCode::FORBIDDEN, &body));
+    }
+    if path == "/pair" {
+        return untouched(pair_page_response(&peer, request.method()));
     }
     if path == "/" || path == "/version" {
         let mut body = json!({
@@ -459,6 +514,7 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
     let waiting = header(request, "x-browse-install") == Some("waiting");
     let client_pid = header(request, "opencode-browser-client-pid").and_then(|v| v.parse::<u32>().ok()).filter(|p| *p > 0);
     let client = header(request, &browse_core::CLIENT_HEADER.to_ascii_lowercase()).map(str::to_string);
+    let requested = header(request, &browse_core::TOOLS_HEADER.to_ascii_lowercase()).map(str::to_string);
     let call_key = header(request, &browse_core::CALL_HEADER.to_ascii_lowercase()).filter(|k| !k.is_empty() && k.len() <= 128).map(str::to_string);
     // The TypeScript client's HTTP client (Effect's) sends trace headers on every request; this build's never does.
     let typescript_client = header(request, "b3").is_some();
@@ -492,10 +548,11 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
                 .iter()
                 .map(|t| t.spec())
                 .collect();
-            let specs = crate::surface::labs(crate::surface::tools(client.as_deref(), specs), |lab| relay.lab_on_anywhere(lab));
+            let specs = crate::surface::labs(crate::surface::tools(client.as_deref(), requested.as_deref(), specs), |lab| relay.lab_on_anywhere(lab));
             json_response(StatusCode::OK, &serde_json::to_value(specs).unwrap_or_default())
         }
-        ("GET", "/instructions") => json_response(StatusCode::OK, &json!({ "instructions": crate::surface::instructions(client.as_deref().unwrap_or_default()) })),
+        ("GET", "/instructions") => json_response(StatusCode::OK, &json!({ "instructions": crate::surface::instructions(client.as_deref().unwrap_or_default(), requested.as_deref()) })),
+        ("GET", "/skill") => json_response(StatusCode::OK, &json!({ "skill": crate::surface::skill(client.as_deref().unwrap_or_default(), requested.as_deref()) })),
         ("POST", "/tools/call") => {
             let request: ToolCallRequest = match parsed().map(serde_json::from_value) {
                 Ok(Ok(request)) => request,
@@ -516,6 +573,38 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
             rlog!("tool.cancel", stopped = stopped);
             json_response(StatusCode::OK, &json!({ "stopped": stopped }))
         }
+        ("GET", "/events/handoff") => {
+            let mut cursor: Option<(String, u64)> = None;
+            let mut handoff_id: Option<String> = None;
+            let mut tab: Option<i64> = None;
+            let mut max_age_ms: Option<u64> = None;
+            let mut wait_ms: u64 = 0;
+            for (k, v) in url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes()) {
+                match k.as_ref() {
+                    "cursor" if !v.is_empty() => match crate::presentation::parse_handoff_cursor(&v) {
+                        Some((instance, seq)) => cursor = Some((instance.to_string(), seq)),
+                        None => return finish(json_response(StatusCode::BAD_REQUEST, &json!({ "error": format!("Invalid cursor: {v}"), "code": "invalid-request" }))),
+                    },
+                    "handoffId" if !v.is_empty() => handoff_id = Some(v.into_owned()),
+                    "tab" if !v.is_empty() => match v.parse::<i64>() {
+                        Ok(id) => tab = Some(id),
+                        Err(_) => return finish(json_response(StatusCode::BAD_REQUEST, &json!({ "error": format!("Invalid tab: {v}"), "code": "invalid-request" }))),
+                    },
+                    "maxAgeMs" if !v.is_empty() => match v.parse::<u64>() {
+                        Ok(ms) => max_age_ms = Some(ms),
+                        Err(_) => return finish(json_response(StatusCode::BAD_REQUEST, &json!({ "error": format!("Invalid maxAgeMs: {v}"), "code": "invalid-request" }))),
+                    },
+                    "waitMs" if !v.is_empty() => match v.parse::<u64>() {
+                        Ok(ms) => wait_ms = ms.min(25_000),
+                        Err(_) => return finish(json_response(StatusCode::BAD_REQUEST, &json!({ "error": format!("Invalid waitMs: {v}"), "code": "invalid-request" }))),
+                    },
+                    _ => {}
+                }
+            }
+            let cursor_ref = cursor.as_ref().map(|(inst, seq)| (inst.as_str(), *seq));
+            let payload = relay.poll_handoff_events(cursor_ref, handoff_id.as_deref(), tab, max_age_ms, wait_ms).await;
+            json_response(StatusCode::OK, &payload)
+        }
         // An old MCP server checks the extension before each browser call, and this relay's answer doesn't decode there.
         ("GET", "/extension/status") if typescript_client => json_response(StatusCode::GONE, &json!({ "error": LEGACY_CLIENT })),
         ("GET", "/extension/status") => {
@@ -533,7 +622,8 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
             for link in &links {
                 link.close(4006, "Pairing revoked: run `pair` and enter the code to pair again");
             }
-            json_response(StatusCode::OK, &json!({ "dropped": !links.is_empty() }))
+            let dropped_ffext = crate::ffext::revoke(&relay, key).await;
+            json_response(StatusCode::OK, &json!({ "dropped": !links.is_empty() || dropped_ffext }))
         }
         ("POST", "/extension/reload") => {
             let links: Vec<_> = relay.st().links.iter().filter(|l| l.connected()).cloned().collect();
@@ -580,6 +670,32 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
                 Err((status, error)) => json_response(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST), &json!({ "error": error })),
             }
         }
+        ("POST", "/config") => {
+            let body = match parsed() {
+                Ok(body) => body,
+                Err(response) => return finish(*response),
+            };
+            let preferred = match body.get("preferredBrowser") {
+                Some(Value::Null) => None,
+                Some(Value::String(value)) => Some(value.clone()),
+                Some(_) => {
+                    return finish(json_response(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "error": "preferredBrowser must be a string or null", "code": "invalid-request" }),
+                    ));
+                }
+                None => {
+                    return finish(json_response(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "error": "preferredBrowser is required", "code": "invalid-request" }),
+                    ));
+                }
+            };
+            match relay.set_preferred_browser(preferred) {
+                Ok(saved) => json_response(StatusCode::OK, &json!({ "preferredBrowser": saved })),
+                Err(error) => json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": format!("couldn't save relay config: {error}") })),
+            }
+        }
         ("POST", "/shutdown") => {
             relay.stop();
             json_response(StatusCode::OK, &json!({ "stopping": true }))
@@ -610,6 +726,28 @@ fn upgrade_extension(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<
         rlog!("extension.rejected", reason = error, origin = origin);
         return json_response(StatusCode::FORBIDDEN, &json!({ "error": error }));
     }
+    finish_ws_upgrade(relay, peer, request, origin, crate::handshake::Route::Chromium)
+}
+
+fn upgrade_firefox_extension(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incoming>) -> Response<Full<Bytes>> {
+    if !crate::origins::is_local_peer(&peer) {
+        return json_response(StatusCode::FORBIDDEN, &json!({ "error": "Firefox extension connections must be local" }));
+    }
+    let origin = header(request, "origin").map(str::to_string);
+    if let Err(error) = crate::origins::validate_firefox_extension_origin(origin.as_deref()) {
+        rlog!("extension.rejected", reason = error, origin = origin);
+        return json_response(StatusCode::FORBIDDEN, &json!({ "error": error }));
+    }
+    finish_ws_upgrade(relay, peer, request, origin, crate::handshake::Route::FirefoxWebExt)
+}
+
+fn finish_ws_upgrade(
+    relay: Arc<Relay>,
+    peer: SocketAddr,
+    request: &mut Request<Incoming>,
+    origin: Option<String>,
+    route: crate::handshake::Route,
+) -> Response<Full<Bytes>> {
     let websocket = header(request, "upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
     let Some(key) = header(request, "sec-websocket-key").filter(|_| websocket).map(|k| derive_accept_key(k.as_bytes())) else {
         return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "Expected a WebSocket upgrade" }));
@@ -619,7 +757,7 @@ fn upgrade_extension(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<
         let Ok(upgraded) = upgrade.await else { return };
         let config = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
         let ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config)).await;
-        crate::handshake::run(relay, ws, peer, origin).await;
+        crate::handshake::run(relay, ws, peer, origin, route).await;
     });
     let mut response = Response::new(Full::new(Bytes::new()));
     *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
@@ -682,9 +820,16 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
     let tool = relay.tools.read().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().find(|t| t.spec().name == request.name).cloned();
     let Some(tool) = tool else { return Err((StatusCode::NOT_FOUND, format!("Unknown tool: {}", request.name))) };
     relay.note_activity();
-    let context = ToolContext { browser: Arc::new(RelayBrowser(relay.clone())), file_roots: relay.file_roots.clone(), in_script: false };
+    let context = ToolContext { browser: Arc::new(RelayBrowser(relay.clone())), file_roots: relay.file_roots.clone() };
     let id = relay.next_call.fetch_add(1, Ordering::SeqCst);
     let mut arguments = if request.arguments.is_null() { json!({}) } else { request.arguments };
+    // Wrong types and values fail before the tool runs; arguments the tool doesn't take are named if the call fails.
+    let spec = tool.spec();
+    let declares_output = spec.output_schema.is_some();
+    let ignored = match crate::validate::arguments(spec, &arguments, |lab| relay.lab_on_anywhere(lab)) {
+        Ok(note) => note,
+        Err(message) => return Ok(ToolOutput::error(message)),
+    };
     // `tab` takes a numeric id or a chosen id (`work-mail`); tools below this line see the numeric one.
     let chosen = match resolve_tab_arguments(relay, &mut arguments) {
         Ok(chosen) => chosen,
@@ -698,7 +843,7 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
             let mut st = relay.st();
             let busy = st.tab_call_busy(tab) || st.chosen_reserved(chosen);
             if !busy {
-                st.chosen_calls.insert(id, tab);
+                st.calls.chosen.insert(id, tab);
             }
             busy
         };
@@ -710,17 +855,45 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
     let name = request.name.clone();
     let started = Instant::now();
     relay.inflight.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(id, InFlight { tool: name.clone(), tab, since: started });
-    let declares_output = tool.spec().output_schema.is_some();
-    let task = tokio::spawn(RELAY.scope(relay.clone(), CALL.scope(id, TOOL.scope(name.clone(), CLIENT.scope(client_pid, async move { tool.call(context, arguments).await })))));
-    relay.call_started(id, task.abort_handle(), client_pid, key);
-    let mut call = RunningCallGuard { relay: relay.clone(), id, task: Some(task) };
-    let outcome = call.wait().await;
-    let (stopped, used) = call.finish();
+    let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(RELAY.scope(relay.clone(), CALL.scope(id, TOOL.scope(name.clone(), CLIENT.scope(client_pid, async move {
+        let Ok(()) = start_rx.await else { anyhow::bail!("call cancelled before start") };
+        tool.call(context, arguments).await
+    })))));
+    let abort = task.abort_handle();
+    relay.call_started(id, abort.clone(), client_pid, key);
+    let _ = start_tx.send(());
+
+    /// If Hyper drops this route future (e.g. client TCP disconnect) before the tool completes, abort the spawned tool
+    /// task immediately and release its call/inflight entries instead of waiting for `sweep_clients`.
+    struct CallAbortGuard {
+        relay: Arc<Relay>,
+        id: u64,
+        abort: tokio::task::AbortHandle,
+        armed: bool,
+    }
+    impl Drop for CallAbortGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                self.abort.abort();
+                self.relay.st().calls.stopped.remove(&self.id);
+                let _ = self.relay.call_finished(self.id);
+                self.relay.inflight.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&self.id);
+            }
+        }
+    }
+    let mut call_guard = CallAbortGuard { relay: relay.clone(), id, abort, armed: true };
+    let outcome = task.await;
+    call_guard.armed = false;
+    let stopped = relay.st().calls.stopped.remove(&id);
+    let used = relay.call_finished(id);
+    relay.inflight.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
     let ms = started.elapsed().as_millis() as u64;
+    let cancelled = matches!(&outcome, Err(join) if join.is_cancelled());
     let mut output = match outcome {
         Ok(Ok(output)) => output,
         Ok(Err(error)) => ToolOutput::error(format!("{error:#}")),
-        Err(join) if join.is_cancelled() => {
+        Err(_) if cancelled => {
             rlog!("tool.stopped", tool = name.clone(), tabId = tab, ms = ms, reason = stopped.clone());
             ToolOutput::error(stopped.unwrap_or_else(|| "The call was stopped.".into()))
         }
@@ -738,7 +911,17 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
             .and_then(|v| v["outcome"].as_str().map(str::to_string));
         match outcome {
             Some(outcome) => rlog!("tool.outcome", tool = name.clone(), tabId = tab, ms = ms, outcome = outcome),
-            None => rlog!("tool.error", tool = name.clone(), tabId = tab, ms = ms, error = text.chars().take(500).collect::<String>()),
+            None => {
+                rlog!("tool.error", tool = name.clone(), tabId = tab, ms = ms, error = text.chars().take(500).collect::<String>());
+                // The call failed: an argument it ignored is often the one it needed under another name.
+                if let Some(note) = ignored.filter(|_| !cancelled) {
+                    match output.content.iter_mut().rev().find_map(|c| if let Content::Text { text } = c { Some(text) } else { None }) {
+                        // A stale-ref error can end with a fresh snapshot. Keep the hint in its own paragraph.
+                        Some(text) => text.push_str(&format!("\n\n{note}")),
+                        None => output.content.push(Content::Text { text: note }),
+                    }
+                }
+            }
         }
     } else if ms >= 20_000 {
         rlog!("tool.slow", tool = name.clone(), tabId = tab, ms = ms);
@@ -772,56 +955,6 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
     }
     add_warnings(&mut output, warnings);
     Ok(output)
-}
-
-/// A running call's bookkeeping (`calls`, `stopped`, `chosen_calls`, `inflight`), ended exactly once. The request
-/// that waits on the call can be dropped before the call ends: a client that exits closes its connection, and hyper
-/// then drops the request's future. Nobody can get the answer then, so the call is stopped and forgotten once its task
-/// is gone, instead of counting as running (the relay never idle, so never updated) for as long as the relay runs.
-struct RunningCallGuard {
-    relay: Arc<Relay>,
-    id: u64,
-    task: Option<tokio::task::JoinHandle<anyhow::Result<ToolOutput>>>,
-}
-
-impl RunningCallGuard {
-    async fn wait(&mut self) -> Result<anyhow::Result<ToolOutput>, tokio::task::JoinError> {
-        self.task.as_mut().expect("the call is still running").await
-    }
-
-    /// The call ended: why it was stopped, if it was, and the tabs it used.
-    fn finish(&mut self) -> (Option<String>, Vec<i64>) {
-        self.task = None;
-        forget_call(&self.relay, self.id)
-    }
-}
-
-fn forget_call(relay: &Arc<Relay>, id: u64) -> (Option<String>, Vec<i64>) {
-    let stopped = relay.st().stopped.remove(&id);
-    let used = relay.call_finished(id);
-    relay.inflight.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
-    (stopped, used)
-}
-
-impl Drop for RunningCallGuard {
-    fn drop(&mut self) {
-        let Some(task) = self.task.take() else { return };
-        task.abort();
-        rlog!("tool.abandoned", id = self.id);
-        let (relay, id) = (self.relay.clone(), self.id);
-        match tokio::runtime::Handle::try_current() {
-            // After the task is gone, so what its drop does (a handoff card coming down) happens first.
-            Ok(runtime) => {
-                runtime.spawn(async move {
-                    let _ = task.await;
-                    forget_call(&relay, id);
-                });
-            }
-            Err(_) => {
-                forget_call(&relay, id);
-            }
-        }
-    }
 }
 
 /// A tool with an outputSchema returns its JSON object as structured content too: clients that read it (OpenCode's
@@ -860,40 +993,28 @@ fn release_memory_soon() {
     tokio::spawn(async {
         // After the response is written and its buffers are gone.
         tokio::time::sleep(Duration::from_millis(500)).await;
-        let _ = tokio::task::spawn_blocking(crate::util::release_memory).await;
+        let _ = tokio::task::spawn_blocking(crate::host::release_memory).await;
         RELEASING.store(false, Ordering::SeqCst);
     });
 }
 
-/// Calls and handoffs whose own process exited are stopped; every other client's carry on. A call whose task ended
-/// but that is still listed a sweep later is forgotten, so nothing can keep the relay busy for good.
+/// Calls and handoffs whose own process exited are stopped; every other client's carry on.
 pub(crate) async fn sweep_clients(relay: &Arc<Relay>) {
-    let (dead, stale) = {
+    let dead: Vec<u32> = {
         let mut st = relay.st();
         let mut alive = HashMap::new();
-        let mut alive = |pid: u32| *alive.entry(pid).or_insert_with(|| crate::util::process_alive(pid));
-        let calls = st.calls.iter().filter(|(id, _)| !st.stopped.contains_key(id)).filter_map(|(_, c)| c.pid);
-        let mut dead: Vec<u32> = calls.chain(st.handoffs.values().filter_map(|h| h.pid)).filter(|pid| !alive(*pid)).collect();
+        let mut alive = |pid: u32| *alive.entry(pid).or_insert_with(|| browse_core::sys::process_alive(pid));
+        let mut dead: Vec<u32> = st.calls.running.values().filter_map(|c| c.pid).chain(st.handoffs.values().filter_map(|h| h.pid)).filter(|pid| !alive(*pid)).collect();
         dead.sort();
         dead.dedup();
-        st.clients.retain(|pid| alive(*pid));
-        let ended: std::collections::HashSet<u64> = st.calls.iter().filter(|(_, call)| call.abort.is_finished()).map(|(id, _)| *id).collect();
-        let stale: Vec<u64> = ended.intersection(&st.lingering).copied().collect();
-        st.lingering = ended.into_iter().filter(|id| !stale.contains(id)).collect();
-        (dead, stale)
+        st.calls.clients.retain(|pid| alive(*pid));
+        dead
     };
-    for id in stale {
-        let pid = relay.st().calls.get(&id).and_then(|call| call.pid);
-        rlog!("call.forgotten", id = id, pid = pid);
-        forget_call(relay, id);
-    }
     for pid in dead {
         let message = format!("The client that called this (process {pid}) exited, so it was stopped.");
         let stopped = relay.stop_calls_where(&message, |call| call.pid == Some(pid));
-        let handoffs = relay.finish_client_handoffs(pid);
-        if stopped > 0 || handoffs > 0 {
-            rlog!("client.gone", pid = pid, calls = stopped, handoffs = handoffs);
-        }
+        rlog!("client.gone", pid = pid, calls = stopped);
+        relay.finish_client_handoffs(pid);
     }
 }
 
@@ -901,31 +1022,31 @@ pub(crate) async fn sweep_clients(relay: &Arc<Relay>) {
 /// step with the options page's list (10 min, 30 min, 1 hour, never; src/status/settings.tsx).
 const SHORTEST_IDLE_SETTING: Duration = Duration::from_secs(10 * 60);
 
-/// How long an extension tab may stay idle: the browser's idleMinutes setting (None for never). A browser that
-/// can't say (an extension too old for `settings.get`) gets the relay's `fallback`; one that isn't connected gets
-/// None, since its tabs can't be closed now anyway.
+/// How long a lent extension tab may stay idle: the browser's pushed `idleMinutes` setting (None for never),
+/// falling back to `settings.get` only for older extensions that don't push it in their `settings` event. A browser
+/// too old for `settings.get` gets `fallback`; one that isn't connected gets None.
 async fn extension_idle_ttl(relay: &Arc<Relay>, link_key: &str, fallback: Option<Duration>) -> Option<Duration> {
     let link = relay.st().link(link_key).filter(|l| l.connected())?;
+    if let Some(ttl) = link.idle_ttl() {
+        return ttl;
+    }
     match relay.ext_link(&link, "settings.get", Value::Null).await {
-        Ok(answer) => {
-            let settings = crate::settings::from_extension(&answer).ok()?;
-            let minutes = settings.iter().find(|(k, _)| k == "idleMinutes").and_then(|(_, v)| v.parse::<u64>().ok())?;
-            (minutes > 0).then(|| Duration::from_secs(minutes * 60))
-        }
+        Ok(answer) => crate::settings::from_extension(&answer).ok().and_then(|s| crate::settings::idle_ttl(&s)),
         Err(error) if error.to_string().contains("Invalid extension command") => fallback,
         Err(_) => None,
     }
 }
 
-/// Tabs no call used for their idle time: an agent's closes, a lent one goes back to the user. A tab in a browser
-/// the extension drives follows that browser's idleMinutes setting, so `never` leaves it open; a directly driven tab
-/// uses `direct_ttl` (OPENCODE_BROWSER_IDLE_TAB_TTL_MS, None for never).
+/// Tabs the relay itself owns idle cleanup for: directly driven tabs close or release past `direct_ttl`
+/// (OPENCODE_BROWSER_IDLE_TAB_TTL_MS, None for never), and lent extension tabs detach back to the user past their
+/// browser's `idleMinutes` setting. Agent-opened extension tabs are closed by the extension's own `TabCleanup` alarm,
+/// which sees active/audible/pinned/ungrouped state in Chrome.
 pub(crate) async fn reap_idle(relay: &Arc<Relay>, direct_ttl: Option<Duration>) {
     let shortest = direct_ttl.map_or(SHORTEST_IDLE_SETTING, |ttl| ttl.min(SHORTEST_IDLE_SETTING));
     let mut ttls: HashMap<String, Option<Duration>> = HashMap::new();
     let mut idle = Vec::new();
     for candidate in relay.idle_candidates().into_iter().filter(|c| c.idle >= shortest) {
-        let ttl = if relay.is_direct_tab(candidate.tab) {
+        let ttl = if candidate.direct {
             direct_ttl
         } else if let Some(ttl) = ttls.get(&candidate.link_key) {
             *ttl
@@ -935,17 +1056,15 @@ pub(crate) async fn reap_idle(relay: &Arc<Relay>, direct_ttl: Option<Duration>) 
             ttl
         };
         if ttl.is_some_and(|ttl| candidate.idle >= ttl) {
-            idle.push((candidate.tab, candidate.owner));
+            idle.push((candidate.tab, candidate.owner, candidate.direct));
         }
     }
-    for (tab, owner) in idle {
+    for (tab, owner, direct) in idle {
         rlog!("tab.reaped", tabId = tab, owner = owner.name());
-        if relay.is_direct_tab(tab) {
+        if direct {
             let _ = relay.close_or_release_why(tab, "idle").await;
-        } else if owner == crate::relay::Owner::User {
+        } else {
             let _ = relay.detach_tab(tab, "idle").await;
-        } else if relay.ext_tab(tab, "tabs.remove", json!({})).await.is_ok() {
-            relay.remove_tab(tab, crate::tabs::Release { gone: true, ..Default::default() }, "idle");
         }
     }
 }
@@ -968,6 +1087,7 @@ async fn housekeeping(relay: Arc<Relay>) {
                 rlog!("extension.revoked", browser = link.id.clone());
                 link.close(4006, "Pairing revoked: run `pair` and enter the code to pair again");
             }
+            crate::ffext::drop_revoked(&relay, &pairings).await;
             let links: Vec<_> = relay.st().links.iter().filter(|l| (l.connected() || l.unresponsive()) && !l.ping_pending()).cloned().collect();
             for link in links {
                 let relay = relay.clone();
@@ -990,7 +1110,7 @@ async fn housekeeping(relay: Arc<Relay>) {
         if now - last_memory >= Duration::from_secs(60) {
             last_memory = now;
             release_memory_soon();
-            if let Some(bytes) = crate::util::resident_bytes().filter(|b| *b >= 256 * 1024 * 1024) {
+            if let Some(bytes) = crate::host::resident_bytes().filter(|b| *b >= 256 * 1024 * 1024) {
                 let tabs = relay.st().tabs.len();
                 rlog!("relay.memory", rssMb = bytes / (1024 * 1024), tabs = tabs);
             }

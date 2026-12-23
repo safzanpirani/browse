@@ -10,10 +10,11 @@ import { serialQueue } from "./serial"
 // forgotten; an ungroup the relay starts itself keeps it tracked. `cleanup()` runs every few minutes from an alarm
 // and on demand (relay `tabs.cleanup`).
 
-type Tracked = { touched: number; keepOpen?: boolean }
+type Tracked = { touched: number; keepOpen?: boolean; released?: boolean }
 
 const STORAGE_KEY = "tabCleanup"
 const SESSION_KEY = "tabCleanupSession"
+const STARTED_KEY = "tabCleanupBrowserStarted"
 const ALARM = "opencode-browser-tab-cleanup"
 
 const tracked = new Map<number, Tracked>()
@@ -27,6 +28,8 @@ let writes: Promise<unknown> = Promise.resolve()
 /** Bumped when the browser starts; a restore already reading the old list must not apply it. */
 let generation = 0
 let browserSession: Promise<boolean> | undefined
+/** The browser started and the relay hasn't taken back the tabs it restored yet (takeBrowserStart). */
+let browserStarted = false
 /** Touches are written at most this often; which tabs are tracked is written at once. */
 const TOUCH_SAVE_MS = 2_000
 /** How long restore() waits for the tab and group lists; Dia's tab-group API can never settle. */
@@ -42,6 +45,7 @@ export function track(tabId: number, options: { keepOpen?: boolean } = {}) {
   const entry = tracked.get(tabId)
   if (entry) {
     entry.touched = Date.now()
+    entry.released = undefined
     if (options.keepOpen !== undefined) entry.keepOpen = options.keepOpen || undefined
   } else {
     tracked.set(tabId, { touched: Date.now(), ...(options.keepOpen ? { keepOpen: true } : {}) })
@@ -57,11 +61,40 @@ export function keepOpen(tabId: number, keep: boolean) {
   save()
 }
 
+/**
+ * Marks a tracked agent tab as intentionally detached (released by the relay, or detached when the user dismissed the
+ * debugging bar) so `closeUnattached` leaves it on the normal idle-cleanup timer instead of closing it on worker wake.
+ */
+export async function setReleased(tabId: number, released: boolean) {
+  await restore()
+  const entry = tracked.get(tabId)
+  if (!entry) return
+  const next = released || undefined
+  if (entry.released === next && !released) return
+  entry.released = next
+  if (released) entry.touched = Date.now()
+  save()
+  await flushed()
+}
+
 export function touch(tabId: number) {
   const entry = tracked.get(tabId)
   if (!entry) return
   entry.touched = Date.now()
   save({ soon: true })
+}
+
+/**
+ * CDP commands the relay sends by itself only to read a tab, such as a tab list refreshing every tab's url and title.
+ * They are not use: counting them let any tab list restart the idle clock of every agent tab, so idle tabs stayed
+ * open long past the setting.
+ */
+const LOOKUPS = new Set(["Target.getTargetInfo"])
+
+/** A CDP command for a tab: anything but a lookup counts as an agent using it. */
+export function touchForCommand(tabId: number, method: unknown) {
+  if (typeof method === "string" && LOOKUPS.has(method)) return
+  touch(tabId)
 }
 
 /**
@@ -101,6 +134,34 @@ export async function relayUngroup<T>(tabId: number, ungroup: () => Promise<T>):
     // Let a group-change event queued by the ungroup consume the mark first.
     setTimeout(() => relayUngrouping.delete(tabId), 0)
   }
+}
+
+/**
+ * A tab the browser restored into one of browse's groups when it started. Tab ids don't survive a restart, so the
+ * stored list can't say which tab it was or whether it was opened with keepOpen; it is taken back as an agent's tab
+ * and kept open (as before the restart for a keepOpen tab) until an agent or the user closes it, rather than being
+ * ungrouped and left behind as a loose tab.
+ */
+export async function adoptRestored(tabId: number) {
+  await restore()
+  if (tracked.has(tabId)) return
+  tracked.set(tabId, { touched: Date.now(), keepOpen: true })
+  save()
+}
+
+/**
+ * True once after the browser starts: the first relay connection since then takes back the tabs the browser restored
+ * into browse's groups (adoptRestored). Kept in session storage too, so a worker that stopped before the relay
+ * connected still knows; session storage is cleared by a browser restart and an extension reload, neither of which
+ * leaves the flag behind.
+ */
+export async function takeBrowserStart(): Promise<boolean> {
+  const pending = browserStarted
+  browserStarted = false
+  const stored = (await chrome.storage.session.get(STARTED_KEY).catch(() => ({}))) as Record<string, unknown>
+  if (!pending && stored[STARTED_KEY] !== true) return false
+  await chrome.storage.session.remove(STARTED_KEY).catch(() => undefined)
+  return true
 }
 
 /** Whether an agent opened this tab (and it hasn't been handed to the user). */
@@ -226,27 +287,19 @@ async function lastTabReplacement(tab: chrome.tabs.Tab): Promise<LastTab> {
 }
 
 /**
- * Closes tracked tabs idle for at least `minutes` (the setting by default; with the setting at never, an agent's
+ * Closes tracked tabs idle for at least `minutes` (the setting by default; with the setting at never, an explicit
  * cleanup without a time still closes only tabs idle for the default 10 minutes). Skips a tab that is the active tab
  * of the focused window, is playing audio, or is guarded. `minutes: 0` closes every unguarded tracked tab.
- * `own` is one agent's cleanup: its minutes apply to its own tabs, and every other tab also waits for the setting.
  */
-export async function cleanup(options: { minutes?: number; own?: { tabIds: readonly number[]; minutes?: number } } = {}) {
+export async function cleanup(options: { minutes?: number } = {}) {
   await restore()
-  const setting = (await idleMinutes()) || DEFAULT_IDLE_MINUTES
-  const minutes = options.minutes ?? setting
-  const own = options.own
-  const threshold = (tabId: number) => {
-    if (!own) return minutes
-    const asked = own.minutes ?? setting
-    return own.tabIds.includes(tabId) ? asked : Math.max(asked, setting)
-  }
+  const minutes = options.minutes ?? ((await idleMinutes()) || DEFAULT_IDLE_MINUTES)
   const now = Date.now()
   const focused = await chrome.windows.getLastFocused().catch(() => undefined)
   const closed: Closed[] = []
   for (const [tabId, entry] of Array.from(tracked)) {
     const idle = now - entry.touched
-    if (idle < threshold(tabId) * 60_000) continue
+    if (idle < minutes * 60_000) continue
     const tab = await chrome.tabs.get(tabId).catch(() => undefined)
     if (!tab) {
       tracked.delete(tabId)
@@ -440,18 +493,28 @@ export async function reconcileCreates(attached: (tabId: number) => boolean): Pr
 export async function closeUnattached(attached: (tabId: number) => boolean): Promise<Closed[]> {
   await restore()
   const closed: Closed[] = []
-  for (const tabId of Array.from(tracked.keys())) {
+  for (const [tabId, entry] of Array.from(tracked)) {
     if (attached(tabId)) continue
-    // A keepOpen tab is kept whatever happened to the worker that opened it.
-    if (tracked.get(tabId)?.keepOpen) continue
+    // A keepOpen tab, or one intentionally detached to idle cleanup (released / canceled_by_user), stays open.
+    if (entry.keepOpen || entry.released) continue
     const tab = await chrome.tabs.get(tabId).catch(() => undefined)
-    tracked.delete(tabId)
-    if (tab && !tab.pinned && (await closeAgentTab(tabId).then(() => true, () => false))) {
-      closed.push({ tabId, title: tab.title || tab.url || "Untitled", idleMinutes: 0 })
+    if (!tab) {
+      tracked.delete(tabId)
       continue
     }
-    // A tab that stays open (pinned, or its close failed) comes back with its sound.
-    if (tab) void unmuteIfOurs(tabId)
+    if (tab.pinned) {
+      tracked.delete(tabId)
+      void unmuteIfOurs(tabId)
+      continue
+    }
+    const removed = await closeAgentTab(tabId).then(
+      () => true,
+      () => false,
+    )
+    // Keep a tab that failed to close, so a later cleanup retries it.
+    if (!removed) continue
+    tracked.delete(tabId)
+    closed.push({ tabId, title: tab.title || tab.url || "Untitled", idleMinutes: 0 })
   }
   save()
   return closed
@@ -468,12 +531,15 @@ function updateCreating(change: (list: Creating[]) => Creating[]) {
 
 // The user switching to a tab counts as using it; a tab the user moves out of the agent's group is theirs now.
 // Kept in local storage so a service worker restart or an extension reload doesn't forget which tabs agents opened.
-// A browser start clears it instead: tab ids can be reused across a restart, so the stored ids aren't trusted then.
+// A browser start clears it instead: tab ids can be reused across a restart, so the stored ids aren't trusted then;
+// the relay's first connection afterwards takes back the tabs the browser restored into browse's groups.
 chrome.runtime.onStartup.addListener(() => {
   generation += 1
   tracked.clear()
   closing.clear()
   relayUngrouping.clear()
+  browserStarted = true
+  void chrome.storage.session.set({ [STARTED_KEY]: true }).catch(() => undefined)
   void chrome.storage.local.remove([STORAGE_KEY, CREATING_KEY])
 })
 chrome.tabs.onActivated.addListener(({ tabId }) => touch(tabId))

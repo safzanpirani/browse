@@ -27,6 +27,7 @@ mod install;
 mod jsonc;
 mod legacy;
 mod mcp;
+mod mcp_order;
 mod method;
 mod omp;
 mod picker;
@@ -40,6 +41,8 @@ mod session;
 mod setup;
 mod show;
 mod update;
+mod webext;
+mod win_path;
 
 pub const VERSION: &str = match option_env!("BROWSE_VERSION") {
     Some(version) => version,
@@ -76,7 +79,7 @@ fn asked_for_help(command: &str, args: &[String]) -> bool {
 }
 
 const HELP: &str = "browse lets your AI agents use your real browser: Chrome-family browsers through the browse extension, and
-Firefox-family browsers through WebDriver BiDi.
+Firefox-family browsers through WebDriver BiDi (beta).
 
 SETUP
   install                     Install browse, add it to your agents and connect the extension
@@ -92,9 +95,9 @@ SETUP
     --client omp              Set up omp: a `browse` launcher for this build (--bin-dir) and the browse skill
                               (--skills-dir); --mcp also adds the MCP server to omp's mcp.json. Without --agent,
                               only omp is set up
-    --firefox                 Connect a Firefox-family browser instead of the Chrome extension
+    --firefox                 (Beta) Connect a Firefox-family browser instead of the Chrome extension
   extension                   Where to get the extension
-  firefox                     Connect a Firefox-family browser directly, starting it with remote control when needed
+  firefox                     (Beta) Connect a Firefox-family browser directly, starting it with remote control when needed
     --app <firefox|dev|nightly|zen|path>
                               Which app (default: the one connected before, else the first installed)
     --profile <name|dir>      Which profile (default: the one connected before, else the running or default one)
@@ -102,12 +105,17 @@ SETUP
     --dedicated               Use a separate browse profile instead of yours
     --headless                A dedicated profile with no window (browse disconnect quits it)
     --url <ws://...>          Connect a WebDriver BiDi endpoint that's already listening
+    --webext                  Pair Firefox via the WebExtension add-on (no --remote-debugging-port)
+    --ext-dir <dir>           Write relay-pairing.json into an unpacked Firefox WebExtension directory (with --webext)
+    --no-open                 Print the pairing code and URL without opening Firefox automatically (with --webext)
   disconnect [browser]        Let a directly connected browser go; browse stops reconnecting it
   pair [--wait-seconds <s>]   Print a one-time pairing code and wait for the browser that redeems it
     --list                    Show paired browsers
     --revoke <browser>        Unpair a browser (its id, name or profile)
   set hostname <127.0.0.1|0.0.0.0>
                               Who can reach the relay: this computer only (default), or other computers too
+  set browser [<id|name|none>]
+                              Require this browser for new tabs unless another is named (none: first connected)
   update [--check]            Update now, or only check
     --mode <on|notify|off>    Automatic updates (OPENCODE_BROWSER_AUTO_UPDATE overrides)
   status [--json]             Setup, relay and extension state
@@ -122,6 +130,9 @@ RUNNING
   find [site] [--json]        Every browser (connected or not) and the tabs agents can use in it; with a site, the
                               matching tabs and the command to run next. Starts no relay
   mcp                         The MCP server agents run (stdio)
+    --tools <plain|execute|all>
+                              The tools this agent gets: plain tools, `execute` (plus status and tabs) or both
+                              (default: plain for OpenCode, execute for others; OPENCODE_BROWSER_TOOLS overrides)
   tools                       List the browser tools
   show [tab] [--json]         Bring a tab waiting on you (a handoff) to the front; with no tab, the only one waiting
   <tool> [value]... [--arg value]...
@@ -194,7 +205,7 @@ fn main() {
             Ok(0)
         }
         "serve" => serve::run(),
-        "mcp" => mcp::run().map(|_| 0),
+        "mcp" => mcp::run(rest).map(|_| 0),
         "install" => install::install(rest),
         "uninstall" => install::uninstall(rest),
         "set" => remote::command(rest),

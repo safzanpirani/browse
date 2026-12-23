@@ -11,9 +11,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine;
 use browse_cdp::{Cdp, CdpError, CdpEvent};
-use browse_core::{
-    Browser, Content, HandoffResult, TabDriver, TabId, TabInfo, TabOptions, TabState, Tool, ToolContext, ToolOutput,
-};
+use browse_core::{Content, TabDriver, TabInfo, Tool, ToolContext, ToolOutput};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
@@ -194,39 +192,8 @@ pub fn rand_suffix() -> u32 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos().wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed) as u32 * 7919)
 }
 
-/// The one live tab (id 1) as a browser: its driver, its state, and the busy flags tools report.
-pub struct TestBrowser(pub Arc<dyn TabDriver>, pub Arc<Mutex<HashMap<String, bool>>>, pub Arc<TabState>);
-
-#[async_trait]
-impl Browser for TestBrowser {
-    async fn open_tab(&self, _: Option<&str>, _: &TabOptions) -> anyhow::Result<TabInfo> {
-        anyhow::bail!("not in tests")
-    }
-    async fn tabs(&self) -> anyhow::Result<Vec<TabInfo>> {
-        Ok(vec![tab()])
-    }
-    async fn close_tab(&self, _: TabId) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn tab_driver(&self, _: TabId) -> anyhow::Result<Arc<dyn TabDriver>> {
-        Ok(self.0.clone())
-    }
-    async fn state(&self, _: TabId) -> anyhow::Result<Arc<TabState>> {
-        Ok(self.2.clone())
-    }
-    async fn handoff(&self, _: TabId, _: &str) -> anyhow::Result<HandoffResult> {
-        anyhow::bail!("not in tests")
-    }
-    async fn read_only(&self, _: TabId) -> bool {
-        false
-    }
-    fn set_busy(&self, _: TabId, key: &str, busy: bool) {
-        self.1.lock().unwrap().insert(key.to_string(), busy);
-    }
-}
-
 pub fn tab() -> TabInfo {
-    TabInfo { tab: 1, url: String::new(), title: String::new(), lent: false, opener: None, chosen: None, last_used: None, busy: false, handoff: None, options: TabOptions::default() }
+    TabInfo::simple(1)
 }
 
 /// Arguments in the live tab (`tab` 1).
@@ -346,18 +313,20 @@ pub async fn evaluate(cdp: &WsCdp, expression: &str) -> Value {
 }
 
 pub fn ffprobe(path: &std::path::Path) -> Option<String> {
-    let output = std::process::Command::new("ffprobe")
+    let mut command = std::process::Command::new("ffprobe");
+    command
         .args(["-v", "error", "-show_entries", "stream=codec_name,width,height,pix_fmt:format=duration", "-of", "compact"])
-        .arg(path)
-        .output()
-        .ok()?;
+        .arg(path);
+    let output = browse_core::sys::no_window(&mut command).output().ok()?;
     assert!(output.status.success(), "ffprobe rejected {}: {}", path.display(), String::from_utf8_lossy(&output.stderr));
     Some(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
 
 pub fn which(binary: &str) -> bool {
-    std::process::Command::new(binary).arg("-version").output().is_ok_and(|output| output.status.success())
+    let mut command = std::process::Command::new(binary);
+    command.arg("-version");
+    browse_core::sys::no_window(&mut command).output().is_ok_and(|output| output.status.success())
 }
 
 /// A tool context over the live tab, writing files into a fresh private root.
@@ -372,7 +341,10 @@ pub fn context(cdp: &Arc<WsCdp>) -> (ToolContext, PathBuf, Arc<Mutex<HashMap<Str
     let root = std::fs::canonicalize(&root).unwrap();
     let busy: Arc<Mutex<HashMap<String, bool>>> = Arc::default();
     let driver: Arc<dyn TabDriver> = browse_cdp::CdpTabDriver::new(cdp.clone());
-    let ctx = ToolContext { browser: Arc::new(TestBrowser(driver, busy.clone(), Arc::new(TabState::default()))), file_roots: vec![root.clone()], in_script: false };
+    let ctx = ToolContext {
+        browser: Arc::new(browse_core::testing::SingleTabBrowser::new(driver).with_busy(busy.clone())),
+        file_roots: vec![root.clone()],
+    };
     (ctx, root, busy)
 }
 

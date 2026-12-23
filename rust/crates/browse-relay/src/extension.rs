@@ -52,6 +52,8 @@ pub fn handle(relay: &Arc<Relay>, link: &Arc<Link>, text: &str) {
                 relay.queue_inventory(link, tab, params.get("agent") == Some(&Value::Bool(true)));
             }
         }
+        // Kept as a no-op for v0.4.0 extensions that still emit tabs.active.
+        "tabs.active" => {}
         "toolbar.clicked" => {
             if let Some(tab) = tab {
                 link.announced.lock().unwrap().insert(tab);
@@ -66,8 +68,13 @@ pub fn handle(relay: &Arc<Relay>, link: &Arc<Link>, text: &str) {
         }
         "pageStatus.requested" => {
             if let Some(tab) = tab {
-                if let Some(presented) = relay.st().presented.get_mut(&tab) {
-                    presented.status = None;
+                {
+                    let mut st = relay.st();
+                    let epoch = st.next_epoch();
+                    if let Some(presented) = st.presented.get_mut(&tab) {
+                        presented.epoch = epoch;
+                        presented.status = None;
+                    }
                 }
                 relay.refresh_presentation(tab, false);
             }

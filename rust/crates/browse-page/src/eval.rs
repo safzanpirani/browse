@@ -2,13 +2,14 @@
 //! TypeScript implementation, plus the error, timeout and navigation handling around it.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use browse_core::{Arg as DriverArg, CallOptions, Evaluated, FrameId, JsError, Realm, Receiver, RemoteRef, Returns, World};
 use serde_json::Value;
 
-use crate::page::{Element, TabPage, is_stale};
+use crate::page::{Element, StaleContext, TabPage, is_stale};
 
 /// Turns any value into JSON-safe data in the page: Map → object, Set → array, Date → ISO string, Error →
 /// {name, message, stack}, DOM nodes → "<tag#id.class>", circular references → "[Circular]", BigInt → "10n",
@@ -116,10 +117,17 @@ fn statements_body(code: &str) -> String {
 
 /// Whether `body` parses as an async function body, checked in browse's isolated world of `frame` by compiling it
 /// with the AsyncFunction constructor, which runs nothing. None when that isn't possible (a Content Security Policy
-/// that blocks it).
-async fn compiles(page: &Arc<TabPage>, frame: &Option<String>, body: &str) -> Option<bool> {
-    let frame = frame.as_ref()?;
-    page.call_value(frame, "parses", vec![crate::page::v(body)], false).await.ok()?.as_bool()
+/// that blocks it). Propagates `StaleContext` if the frame navigated or went stale without retrying in a replacement
+/// document.
+async fn compiles(page: &Arc<TabPage>, frame: &Option<String>, expected_generation: Option<u64>, body: &str) -> Result<Option<bool>> {
+    let Some(frame) = frame.as_ref() else {
+        return Ok(None);
+    };
+    match page.call_value_for_generation(frame, expected_generation, "parses", vec![crate::page::v(body)]).await {
+        Ok(value) => Ok(value.as_bool()),
+        Err(error) if is_lost(&error) => Err(error),
+        Err(_) => Ok(None),
+    }
 }
 
 const STATEMENT_KEYWORDS: &[&str] = &["return", "throw", "if", "else", "for", "while", "do", "switch", "try", "catch", "finally", "const", "let", "var", "function", "class", "async function", "import", "export", "break", "continue", "debugger", "case", "default", "}", "{"];
@@ -127,7 +135,7 @@ const STATEMENT_KEYWORDS: &[&str] = &["return", "throw", "if", "else", "for", "w
 /// REPL-like statements: when the last statement is an expression, the body that returns its value. Split points
 /// are the `;` and line breaks near the end; Chrome's parser confirms that the tail is a whole expression and the
 /// head plus `return (tail)` is valid, so a split inside a string, comment or expression is never taken.
-async fn last_expression_body(page: &Arc<TabPage>, context: &Option<String>, code: &str) -> Option<String> {
+async fn last_expression_body(page: &Arc<TabPage>, context: &Option<String>, expected_generation: Option<u64>, code: &str) -> Result<Option<String>> {
     let mut candidates: Vec<usize> = code.char_indices().filter(|(_, c)| *c == ';' || *c == '\n').map(|(i, _)| i + 1).collect();
     candidates.reverse();
     for split in candidates.into_iter().take(30) {
@@ -143,15 +151,15 @@ async fn last_expression_body(page: &Arc<TabPage>, context: &Option<String>, cod
         if starts_with_keyword || matches!(head_word, "return" | "throw" | "else" | "do") {
             continue;
         }
-        if compiles(page, context, &expression_body(tail)).await != Some(true) {
+        if compiles(page, context, expected_generation, &expression_body(tail)).await? != Some(true) {
             continue;
         }
         let body = format!("\n{head}return ({tail}\n)");
-        if compiles(page, context, &body).await == Some(true) {
-            return Some(body);
+        if compiles(page, context, expected_generation, &body).await? == Some(true) {
+            return Ok(Some(body));
         }
     }
-    None
+    Ok(None)
 }
 
 /// Whether the code has a `return` outside strings and comments (roughly: nested functions count too).
@@ -201,44 +209,87 @@ pub enum Outcome {
     Undefined { block: bool },
 }
 
-pub async fn run(page: &Arc<TabPage>, target: &Target, compile: Option<String>, expression: &str, arg: Option<&Value>, callable: bool) -> Result<Outcome> {
-    let expression = expression.trim().trim_end_matches(';').trim_end();
-    let known = compiles(page, &compile, &expression_body(expression)).await;
-    let mut block = known == Some(false);
-    let mut body = if block {
-        match last_expression_body(page, &compile, expression).await {
+/// Options for an ordinary eval call. Reading the page must not claim a user gesture: `userGesture: true` makes
+/// `navigator.userActivation.isActive` / `hasBeenActive` true before the user has clicked or typed anything.
+pub(crate) fn call_options() -> CallOptions {
+    CallOptions { returns: Returns::Json, await_promise: true, user_activation: false }
+}
+
+pub struct Prepared {
+    expression: String,
+    known: Option<bool>,
+    block: bool,
+    body: String,
+}
+
+/// Compiles and classifies `expression` in `compile`'s isolated world for `expected_generation` without running
+/// user code or retrying into a replacement document.
+pub async fn prepare(
+    page: &Arc<TabPage>,
+    compile: Option<String>,
+    expected_generation: Option<u64>,
+    expression: &str,
+) -> Result<Prepared> {
+    let expression = expression.trim().trim_end_matches(';').trim_end().to_string();
+    let known = compiles(page, &compile, expected_generation, &expression_body(&expression)).await?;
+    let block = known == Some(false);
+    let body = if block {
+        match last_expression_body(page, &compile, expected_generation, &expression).await? {
             Some(body) => body,
-            None => statements_body(expression),
+            None => statements_body(&expression),
         }
     } else {
-        expression_body(expression)
+        expression_body(&expression)
     };
+    Ok(Prepared { expression, known, block, body })
+}
+
+/// Dispatches prepared user code to `target`, guarding every driver dispatch with `can_dispatch(page)` so user code
+/// never runs in a replacement document. Sets `dispatched` right before invoking the driver.
+pub async fn execute<F>(
+    page: &Arc<TabPage>,
+    target: &Target,
+    prepared: Prepared,
+    arg: Option<&Value>,
+    callable: bool,
+    mut can_dispatch: F,
+    dispatched: &AtomicBool,
+) -> Result<Outcome>
+where
+    F: FnMut(&TabPage) -> bool,
+{
+    let Prepared { expression, known, mut block, mut body } = prepared;
     let element = matches!(target, Target::Element { .. });
     let receiver = target.receiver();
     let args = target.args(arg);
     loop {
+        if !can_dispatch(page) {
+            return Err(anyhow::Error::new(StaleContext));
+        }
+        dispatched.store(true, Ordering::SeqCst);
         let outcome = page
             .call_driver(
                 &receiver,
-                &declaration(&body, callable, expression),
+                &declaration(&body, callable, &expression),
                 &args,
-                CallOptions { returns: Returns::Json, await_promise: true, user_activation: true },
+                call_options(),
             )
             .await?;
         let value = match outcome {
             Err(details) => {
                 if known.is_none() && details.is_compile_syntax_error && !block {
                     block = true;
-                    body = statements_body(expression);
+                    body = statements_body(&expression);
                     continue;
                 }
                 if element && details.name.as_deref() == Some("ReferenceError") {
                     bail!(
                         "{}. With ref or selector, expression must be a function called with the element, e.g. \"(el) => el.textContent\" or \"(el, arg) => …\"",
-                        exception_text(&details, expression)
+                        exception_text(&details, &expression)
                     );
                 }
-                bail!("{}", exception_text(&details, expression));
+                let hint = main_world_hint(page, target, &details, &expression).await;
+                bail!("{}{}", exception_text(&details, &expression), hint.unwrap_or_default());
             }
             Ok(Evaluated::Json(value)) => value,
             Ok(_) => Value::Null,
@@ -254,6 +305,78 @@ pub async fn run(page: &Arc<TabPage>, target: &Target, compile: Option<String>, 
         }
         return Ok(Outcome::Value(value.get("value").cloned().unwrap_or(Value::Null)));
     }
+}
+
+/// Names that are never the missing page global (`window.x.y` names `x`, not `window`).
+const NOT_GLOBALS: [&str; 6] = ["window", "globalThis", "self", "document", "this", "frames"];
+
+fn identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+/// The page globals an eval error may be missing: `X` of "X is not defined"; for "Cannot read properties of
+/// undefined (reading 'p')", each `X` the code reads `p` from as `X.p`, `X?.p` or `X["p"]` (`window.X.p` included);
+/// Firefox's "window.X is undefined" too. At most three, in order.
+pub fn missing_globals(details: &JsError, expression: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut add = |name: &str| {
+        if identifier(name) && !NOT_GLOBALS.contains(&name) && !names.iter().any(|n| n == name) && names.len() < 3 {
+            names.push(name.to_string());
+        }
+    };
+    let message = details.message.as_str();
+    if details.name.as_deref() == Some("ReferenceError") {
+        // The message may start with the error's name, as Chromium's exception descriptions do.
+        let message = message.strip_prefix("Uncaught ").unwrap_or(message);
+        let message = message.strip_prefix("ReferenceError: ").unwrap_or(message);
+        if let Some(name) = message.strip_suffix(" is not defined") {
+            add(name.trim());
+        }
+        return names;
+    }
+    if details.name.as_deref() != Some("TypeError") {
+        return names;
+    }
+    let read = regex_lite::Regex::new(r"Cannot (?:read|set) properties of (?:undefined|null) \((?:reading|setting) '([^']+)'\)").unwrap();
+    if let Some(prop) = read.captures(message).map(|c| c[1].to_string()) {
+        let prop = regex_lite::escape(&prop);
+        let base = r"(?:^|[^\w$.])(?:(?:window|globalThis|self)\s*\.\s*)?([A-Za-z_$][\w$]*)\s*";
+        let uses = regex_lite::Regex::new(&format!(r#"{base}(?:\?\.\s*|\.\s*){prop}(?:[^\w$]|$)|{base}(?:\?\.)?\[\s*["'`]{prop}["'`]\s*\]"#)).unwrap();
+        for found in uses.captures_iter(expression) {
+            if let Some(name) = found.get(1).or_else(|| found.get(2)) {
+                add(name.as_str());
+            }
+        }
+    }
+    let firefox = regex_lite::Regex::new(r"(?:^|[\s,])(?:(?:window|globalThis|self)\.)?([A-Za-z_$][\w$]*) is (?:undefined|null)").unwrap();
+    if let Some(found) = firefox.captures(message) {
+        add(&found[1]);
+    }
+    names
+}
+
+/// For an eval in browse's isolated world that failed on a missing global: which of those the page's own world has
+/// (`name in globalThis`, which runs none of the page's code), as a hint to retry with world "main".
+async fn main_world_hint(page: &Arc<TabPage>, target: &Target, details: &JsError, expression: &str) -> Option<String> {
+    let world = match target {
+        Target::Element { handle } => &handle.world,
+        Target::Realm(realm) => &realm.world,
+    };
+    if !matches!(world, World::Isolated) {
+        return None;
+    }
+    let receiver = Receiver::Global(Realm { frame: FrameId::from(target.frame_id()), world: World::Main });
+    let mut found: Vec<String> = Vec::new();
+    for name in missing_globals(details, expression) {
+        let args = [DriverArg::Json(Value::String(name.clone()))];
+        let probe = page.call_driver(&receiver, "function (name) { return name in globalThis }", &args, call_options());
+        if let Ok(Ok(Ok(Evaluated::Json(Value::Bool(true))))) = tokio::time::timeout(Duration::from_secs(1), probe).await {
+            found.push(name);
+        }
+    }
+    let names = found.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+    (!found.is_empty()).then(|| format!(". {names} {} in the page's own JavaScript, which eval's default isolated world can't see: run it again with world: \"main\"", if found.len() == 1 { "exists" } else { "exist" }))
 }
 
 pub fn exception_text(details: &JsError, expression: &str) -> String {
@@ -319,10 +442,25 @@ pub async fn frame_target(_page: &Arc<TabPage>, frame: &str, main_world: bool) -
     Ok(Target::Realm(Realm { frame: FrameId::from(frame), world }))
 }
 
-pub fn lost_context(page: &TabPage, navigated: bool) -> anyhow::Error {
-    if navigated {
+pub fn lost_context(page: &TabPage, frame_id: &str, main_navigated: bool, frame_changed: bool) -> anyhow::Error {
+    if main_navigated {
         let to = page.pending_navigation().unwrap_or_else(|| page.main_url());
         anyhow!("The page navigated to {to} while eval ran, so its result is lost (the code may have run partly). Run it again on the new page if needed.")
+    } else if frame_changed && frame_id != page.main_frame() {
+        match page.frame(frame_id) {
+            Some(info) if !info.url.is_empty() => anyhow!(
+                "The iframe navigated to {} while eval ran, so its result is lost (the code may have run partly). Run it again on the new frame if needed.",
+                info.url
+            ),
+            Some(_) => anyhow!(
+                "The iframe navigated while eval ran, so its result is lost (the code may have run partly). Run it again on the new frame if needed."
+            ),
+            None => anyhow!(
+                "The iframe was removed or navigated away while eval ran, so its result is lost (the code may have run partly)."
+            ),
+        }
+    } else if frame_id != page.main_frame() {
+        anyhow!("The iframe's document changed while eval ran; run it again.")
     } else {
         anyhow!("The page's document changed while eval ran; run it again.")
     }
@@ -330,4 +468,32 @@ pub fn lost_context(page: &TabPage, navigated: bool) -> anyhow::Error {
 
 pub fn is_lost(error: &anyhow::Error) -> bool {
     is_stale(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eval_does_not_claim_user_activation() {
+        let options = call_options();
+        assert!(!options.user_activation, "eval must not set userGesture: it would fake navigator.userActivation");
+        assert!(options.await_promise);
+        assert_eq!(options.returns, Returns::Json);
+    }
+
+    #[test]
+    fn missing_globals_come_from_the_error_and_the_code() {
+        let error = |name: &str, message: &str| JsError { name: Some(name.into()), message: message.into(), ..Default::default() };
+        let read = error("TypeError", "Cannot read properties of undefined (reading 'render')");
+        assert_eq!(missing_globals(&error("ReferenceError", "turnstile is not defined"), "turnstile.render()"), ["turnstile"]);
+        assert_eq!(missing_globals(&error("ReferenceError", "ReferenceError: turnstile is not defined"), "turnstile.render()"), ["turnstile"]);
+        assert_eq!(missing_globals(&read, "window.turnstile.render('#box', {})"), ["turnstile"]);
+        assert_eq!(missing_globals(&read, "grecaptcha?.render(); hcaptcha['render']()"), ["grecaptcha", "hcaptcha"]);
+        assert!(missing_globals(&read, "document.body.renderer.render()").is_empty(), "only a global read straight from the window");
+        assert!(missing_globals(&read, "window.render()").is_empty());
+        assert_eq!(missing_globals(&error("TypeError", "can't access property \"render\", window.turnstile is undefined"), "window.turnstile.render()"), ["turnstile"]);
+        assert!(missing_globals(&error("SyntaxError", "turnstile is not defined"), "x").is_empty());
+        assert!(missing_globals(&error("ReferenceError", "Cannot access 'a' before initialization"), "a").is_empty());
+    }
 }

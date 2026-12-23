@@ -160,6 +160,43 @@ async fn captures_end_when_their_tab_closes() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A debugger attached again to the same page (another extension's frame made Chrome drop it) starts with nothing
+/// enabled: captures end and say so, keeping what they saw before, instead of staying active and empty.
+#[tokio::test]
+async fn captures_end_when_the_debugger_is_attached_again() {
+    let cdp = FakeCdp::new();
+    let ctx = context(cdp.clone(), vec![]);
+    let (network, console) = (tool("network"), tool("console"));
+    assert!(!call(&ctx, network.as_ref(), json!({ "action": "start", "bodies": false })).await.0);
+    assert!(!call(&ctx, console.as_ref(), json!({ "action": "start" })).await.0);
+    cdp.emit(
+        "Network.requestWillBeSent",
+        json!({ "requestId": "1", "type": "Document", "request": { "url": "https://a.test/form", "method": "POST", "headers": {} } }),
+        None,
+    );
+    let ok = json!({ "status": 200, "statusText": "OK", "headers": { "content-type": "text/html" } });
+    cdp.emit("Network.responseReceived", json!({ "requestId": "1", "response": ok }), None);
+    cdp.emit("Network.loadingFinished", json!({ "requestId": "1" }), None);
+    settle().await;
+    cdp.emit(browse_cdp::DEBUGGER_REATTACHED, json!({}), None);
+    settle().await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    let (_, status) = call(&ctx, network.as_ref(), json!({ "action": "status" })).await;
+    assert_eq!(status["active"], json!(false), "{status}");
+    assert!(status["ended"].as_str().unwrap().contains("attached again"), "{status}");
+    assert_eq!(status["entryCount"], json!(1), "{status}");
+    let (error, stopped) = call(&ctx, network.as_ref(), json!({ "action": "stop" })).await;
+    assert!(!error, "{stopped}");
+    assert!(stopped["endedBecause"].as_str().unwrap().contains("attached again"), "{stopped}");
+    assert_eq!(stopped["exchanges"][0]["request"]["url"], json!("https://a.test/form"), "{stopped}");
+    assert_eq!(stopped["exchanges"][0]["response"]["status"], json!(200), "{stopped}");
+
+    let (error, read) = call(&ctx, console.as_ref(), json!({ "action": "read" })).await;
+    assert!(!error, "{read}");
+    assert!(read["ended"].as_str().unwrap().contains("attached again"), "{read}");
+}
+
 #[tokio::test]
 async fn recording_cancel_removes_the_folder_it_made() {
     let cdp = FakeCdp::new();
@@ -255,4 +292,42 @@ async fn pdf_refuses_while_its_lab_is_off_and_saves_when_on() {
     assert_eq!(std::fs::read(value["path"].as_str().unwrap()).unwrap(), b"%PDF-1.4");
     assert_eq!(cdp.calls("Page.printToPDF")[0].0["paperWidth"], 8.5);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A request that finished while its extra info was still due is reported as finished when the tab closes.
+#[tokio::test]
+async fn a_finished_request_stays_finished_when_the_tab_closes_during_its_grace() {
+    let cdp = FakeCdp::new();
+    let ctx = context(cdp.clone(), vec![]);
+    let network = tool("network");
+    assert!(!call(&ctx, network.as_ref(), json!({ "action": "start", "bodies": false })).await.0);
+    cdp.emit(
+        "Network.requestWillBeSent",
+        json!({ "requestId": "1", "type": "Fetch", "request": { "url": "http://a/api", "method": "GET", "headers": {} } }),
+        None,
+    );
+    let api = json!({ "status": 200, "statusText": "OK", "headers": { "content-type": "application/json" } });
+    cdp.emit("Network.responseReceived", json!({ "requestId": "1", "hasExtraInfo": true, "response": api }), None);
+    cdp.emit("Network.loadingFinished", json!({ "requestId": "1" }), None);
+    settle().await;
+    cdp.close();
+    settle().await;
+    let (error, stopped) = call(&ctx, network.as_ref(), json!({ "action": "stop" })).await;
+    assert!(!error, "{stopped}");
+    assert!(stopped["endedBecause"].is_string(), "{stopped}");
+    let exchange = &stopped["exchanges"][0];
+    assert_eq!(exchange["response"]["status"], json!(200), "{stopped}");
+    assert!(exchange.get("failure").is_none(), "{stopped}");
+}
+
+/// Starting console capture during a network capture keeps new child targets paused until Network is enabled in them.
+#[tokio::test]
+async fn console_start_keeps_the_network_capture_pause_on_new_targets() {
+    let cdp = FakeCdp::new();
+    let ctx = context(cdp.clone(), vec![]);
+    assert!(!call(&ctx, tool("network").as_ref(), json!({ "action": "start" })).await.0);
+    assert!(!call(&ctx, tool("console").as_ref(), json!({ "action": "start" })).await.0);
+    let auto_attach = cdp.calls("Target.setAutoAttach");
+    let (last, _) = auto_attach.iter().rfind(|(_, session)| session.is_none()).unwrap();
+    assert_eq!(last["waitForDebuggerOnStart"], json!(true), "{auto_attach:?}");
 }

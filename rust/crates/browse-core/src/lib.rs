@@ -4,22 +4,40 @@
 //! of them; and the binary wires everything together.
 
 pub mod driver;
+pub mod files;
 pub mod image;
+pub mod rand;
+pub mod sys;
+#[cfg(feature = "testing")]
+pub mod testing;
+pub mod time;
 
 pub use driver::{
     Arg, BodyKind, BrowserDriver, BrowserEvent, CallOptions, CaptureDriver, CloseReason, ConsoleEntry, ConsoleEvent,
     Dialog, DialogKind, DocumentId, DragOutcome, DriverError, DriverInfo, DriverResult, Emulation, Eval, Evaluated,
     FileChooser, FileChooserArm, Frame, FrameId, Geolocation, GuardedTabDriver, Image, ImageFormat, JsError, KeyEvent,
     LoadState, MediaFeature, MediaOverride, Modifiers, MouseButton, NavigationError, NavigationErrorKind, NavigationId,
-    NetworkEvent, NetworkOptions, NetworkRequest, PageEvent, PdfOptions, PointerEvent, PointerStep, Realm, Receiver, Rect, RemoteRef,
+    NetQuiet, NetQuietDisarm, NetworkEvent, NetworkOptions, NetworkRequest, PageEvent, PdfOptions, PointerEvent, PointerStep, Realm, Receiver, Rect, RemoteRef,
     RequestId,
     ResponseHead, Returns, Screencast, ScreencastFrame, ScreencastOptions, Screenshot, ScreenshotArea, Subscription,
-    TabDriver, TabPolicy, TargetId, UserPresence, Viewport, ViewportOverride, World,
+    TabDriver, TabPolicy, TargetId, Viewport, ViewportOverride, WindowPlacement, World, is_fragment_change, order_frames,
 };
 
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// A tool's failure the agent can act on, returned as a tool error result instead of a transport error.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct UserError(pub String);
+
+#[macro_export]
+macro_rules! bail_user {
+    ($($arg:tt)*) => {
+        return Err(::anyhow::Error::new($crate::UserError(format!($($arg)*))))
+    };
+}
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -27,6 +45,84 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 
 pub type TabId = i64;
+
+/// An active eviction authorization: the tab, how many times foreign UI was evicted in it since input last reached
+/// the page, and whether it evicted any at all. Nested scopes for the same tab share both.
+#[derive(Clone)]
+struct EvictionScope {
+    tab: TabId,
+    evictions: Arc<std::sync::atomic::AtomicU32>,
+    evicted: Arc<std::sync::atomic::AtomicBool>,
+}
+
+tokio::task_local! {
+    static PROTECTED_UI_EVICTION: EvictionScope;
+}
+
+/// How many times one eviction scope may evict foreign extension UI without any input reaching the page in between.
+/// A popup that reopens each time the page regains focus would otherwise be evicted and reattached in a loop.
+pub const PROTECTED_UI_EVICTION_LIMIT: u32 = 3;
+
+/// Runs `fut` with explicit authorization to evict another extension's UI in `tab` (used only for
+/// explicit `Escape` dismissal and autofill menus that open mid-`fill`/`type`). Scoped lexically to
+/// the polled future so concurrent operations on the same tab cannot inherit it.
+pub async fn with_protected_ui_eviction<F: std::future::Future>(tab: TabId, fut: F) -> F::Output {
+    let evicted = PROTECTED_UI_EVICTION
+        .try_with(|scope| (scope.tab == tab).then(|| scope.evicted.clone()))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    with_protected_ui_eviction_tracked(tab, evicted, fut).await
+}
+
+/// [with_protected_ui_eviction], setting `evicted` once the scope actually evicts foreign UI (see
+/// [note_protected_ui_evicted]), so the caller can tell a dismissal apart from a plain action.
+pub async fn with_protected_ui_eviction_tracked<F: std::future::Future>(
+    tab: TabId,
+    evicted: Arc<std::sync::atomic::AtomicBool>,
+    fut: F,
+) -> F::Output {
+    let evictions = PROTECTED_UI_EVICTION
+        .try_with(|scope| (scope.tab == tab).then(|| scope.evictions.clone()))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    PROTECTED_UI_EVICTION.scope(EvictionScope { tab, evictions, evicted }, fut).await
+}
+
+/// Whether the currently polled async operation is authorized to evict foreign extension UI in `tab`.
+pub fn protected_ui_eviction_allowed(tab: TabId) -> bool {
+    PROTECTED_UI_EVICTION.try_with(|scope| scope.tab == tab).unwrap_or(false)
+}
+
+/// Counts one eviction in the current scope for `tab`. False once the scope has evicted
+/// [`PROTECTED_UI_EVICTION_LIMIT`] times without input reaching the page, so the caller stops evicting.
+pub fn take_protected_ui_eviction(tab: TabId) -> bool {
+    use std::sync::atomic::Ordering;
+    PROTECTED_UI_EVICTION
+        .try_with(|scope| {
+            scope.tab == tab && scope.evictions.fetch_add(1, Ordering::SeqCst) < PROTECTED_UI_EVICTION_LIMIT
+        })
+        .unwrap_or(false)
+}
+
+/// Input reached the page in `tab`: a popup evicted before it isn't looping, so the current scope's count restarts.
+pub fn protected_ui_input_delivered(tab: TabId) {
+    let _ = PROTECTED_UI_EVICTION.try_with(|scope| {
+        if scope.tab == tab {
+            scope.evictions.store(0, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+}
+
+/// Records that the current eviction scope for `tab` removed foreign extension UI.
+pub fn note_protected_ui_evicted(tab: TabId) {
+    let _ = PROTECTED_UI_EVICTION.try_with(|scope| {
+        if scope.tab == tab {
+            scope.evicted.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+}
 
 /// How an agent tab is opened, kept with it for its life (and across relay restarts). Popups a tab opens inherit
 /// these.
@@ -47,7 +143,7 @@ pub struct TabOptions {
     /// Never close the tab as idle: it stays until an agent closes it or the user does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_open: bool,
-    /// The connected browser to open the tab in (an id or name `status` lists); the first connected one by default.
+    /// The connected browser to open the tab in (an id or name `status` lists); defaults to the preferred browser or, if unset, the first connected one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser: Option<String>,
     /// Open this one tab in a new background window. Not kept with the tab: popups and later tabs don't inherit it
@@ -128,7 +224,7 @@ impl TabOptions {
             "readOnly": { "type": "boolean", "description": "When opening a tab: only read it (snapshots, screenshots, page state); input and later navigation commands are refused, but `eval` and `webmcp` still run page JavaScript that can read, change and navigate the page, so it is not a data boundary." },
             "keepVisible": { "type": "boolean", "description": "When opening a tab: keep it focused to the page between calls, for apps that pause while hidden. Pages can notice." },
             "keepOpen": { "type": "boolean", "description": "When opening a tab: never close it as idle; it stays open until an agent closes it or the user does. Off by default." },
-            "browser": { "type": "string", "description": "When opening a tab: which connected browser, by the id or name `status` lists. Defaults to the first connected one." },
+            "browser": { "type": "string", "description": "When opening a tab: which connected browser, by the id or name `status` lists. Omit to use the preferred browser (fails if offline), or the first connected browser if no preference is set." },
             "newWindow": { "type": "boolean", "description": "When opening a tab: open it in a new background window, when the user asks for a task in a new window. Give it a `group`: later tabs with that group open there too." },
             "windowOf": { "type": ["integer", "string"], "description": "When opening a tab: open it in the window this tab (one of yours or a lent one, by id) is in. Use it when the user names the window to continue in." },
         }) else {
@@ -138,7 +234,7 @@ impl TabOptions {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TabInfo {
     pub tab: TabId,
     pub url: String,
@@ -159,6 +255,13 @@ pub struct TabInfo {
     pub options: TabOptions,
 }
 
+impl TabInfo {
+    /// A minimal `TabInfo` for tests and synthetic single-tab fixtures.
+    pub fn simple(tab: TabId) -> Self {
+        Self { tab, ..Self::default() }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HandoffInfo {
     pub message: String,
@@ -173,7 +276,6 @@ pub struct HandoffResult {
     pub note: Option<String>,
 }
 
-/// Why an action is refused on a tab opened with `readOnly`.
 /// An MCP outputSchema for a tool's JSON object result. Kept loose on purpose: it tells agents what comes back, while
 /// results may carry more keys than it lists.
 pub fn output_schema(properties: Value, required: &[&str]) -> Value {
@@ -184,6 +286,58 @@ pub fn output_schema(properties: Value, required: &[&str]) -> Value {
     schema
 }
 
+/// Where `value` breaks `schema`, for the subset output schemas use (`type`, `properties`, `required`, `items`), or
+/// None when it conforms. Clients that validate structured content against the output schema reject such results.
+pub fn schema_mismatch(schema: &Value, value: &Value) -> Option<String> {
+    mismatch_at(schema, value, "")
+}
+
+fn mismatch_at(schema: &Value, value: &Value, path: &str) -> Option<String> {
+    if let Some(expected) = schema.get("type") {
+        let types: Vec<&str> = match expected {
+            Value::String(t) => vec![t.as_str()],
+            Value::Array(ts) => ts.iter().filter_map(Value::as_str).collect(),
+            _ => vec![],
+        };
+        let matches = |t: &str| match t {
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            "string" => value.is_string(),
+            "boolean" => value.is_boolean(),
+            "integer" => value.is_i64() || value.is_u64(),
+            "number" => value.is_number(),
+            "null" => value.is_null(),
+            _ => true,
+        };
+        if !types.is_empty() && !types.iter().any(|t| matches(t)) {
+            return Some(format!("{} must be {}, got {value}", if path.is_empty() { "the result" } else { path }, types.join(" or ")));
+        }
+    }
+    if let Value::Object(object) = value {
+        for key in schema.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+            if !object.contains_key(key) {
+                return Some(format!("{path}/{key} is required but missing"));
+            }
+        }
+        if let Some(Value::Object(properties)) = schema.get("properties") {
+            for (key, inner) in object {
+                if let Some(problem) = properties.get(key).and_then(|s| mismatch_at(s, inner, &format!("{path}/{key}"))) {
+                    return Some(problem);
+                }
+            }
+        }
+    }
+    if let (Value::Array(items), Some(item_schema)) = (value, schema.get("items")) {
+        for (i, item) in items.iter().enumerate() {
+            if let Some(problem) = mismatch_at(item_schema, item, &format!("{path}/{i}")) {
+                return Some(problem);
+            }
+        }
+    }
+    None
+}
+
+/// Why an action is refused on a tab opened with `readOnly`.
 pub fn read_only_refusal(command: &str) -> String {
     format!(
         "browse blocked {command}: this tab is read-only. Read-only tabs can take snapshots and screenshots, read page information and subscribe to events. Open a tab without readOnly to interact with pages."
@@ -223,6 +377,10 @@ pub trait Browser: Send + Sync {
         false
     }
     async fn read_only(&self, tab: TabId) -> bool;
+    /// Whether agent input on `tab` should be refused right now (for example, while a handoff waits on the user).
+    async fn check_input(&self, _tab: TabId, _action: &str) -> Result<(), String> {
+        Ok(())
+    }
     fn set_busy(&self, _tab: TabId, _key: &str, _busy: bool) {}
     /// execute's `context.cookies(urls?)`: the tab's cookies (CDP's Network.Cookie objects) for `urls`, or for the
     /// tab's pages when empty, limited to the hosts of the pages related to the tab in its own browser. No relay
@@ -238,39 +396,54 @@ pub trait Browser: Send + Sync {
     }
 }
 
-/// Per-tab state tools keep between calls (snapshot refs, network capture, ...), keyed by a crate-chosen string.
+/// Per-tab state tools keep between calls (snapshot refs, network capture, execute state, ...), keyed by type.
 #[derive(Default)]
-pub struct TabState(Mutex<HashMap<String, Box<dyn Any + Send>>>);
+pub struct TabState(Mutex<HashMap<TypeId, Box<dyn Any + Send>>>);
 
 impl TabState {
-    pub fn inner(&self) -> &Mutex<HashMap<String, Box<dyn Any + Send>>> {
-        &self.0
-    }
-
-    pub async fn get_or_insert<T: Clone + Send + 'static>(&self, key: &str, make: impl FnOnce() -> T) -> T {
+    pub async fn get_or_insert<T: Clone + Send + 'static>(&self, make: impl FnOnce() -> T) -> T {
         let mut map = self.0.lock().await;
-        if let Some(value) = map.get(key).and_then(|v| v.downcast_ref::<T>()) {
+        let key = TypeId::of::<T>();
+        if let Some(value) = map.get(&key).and_then(|v| v.downcast_ref::<T>()) {
             return value.clone();
         }
         let value = make();
-        map.insert(key.to_string(), Box::new(value.clone()));
+        map.insert(key, Box::new(value.clone()));
         value
     }
+}
+
+tokio::task_local! {
+    static IN_SCRIPT: ();
+}
+
+/// Runs a tool as a step of `execute`: its result goes to the script (which can keep it, write it to a file or return
+/// part of it), not straight into an agent's context, so a tool that caps what it returns to an agent returns it whole.
+pub async fn in_script<T>(step: impl Future<Output = T>) -> T {
+    IN_SCRIPT.scope((), step).await
+}
+
+pub fn is_in_script() -> bool {
+    IN_SCRIPT.try_with(|_| ()).is_ok()
 }
 
 #[derive(Clone)]
 pub struct ToolContext {
     pub browser: Arc<dyn Browser>,
     pub file_roots: Vec<std::path::PathBuf>,
-    /// The call is a step inside `execute`: its result goes to the script (which can keep it, write it to a file or
-    /// return part of it), not straight into an agent's context, so tools that cap what they return to an agent
-    /// return the whole value.
-    pub in_script: bool,
 }
 
 impl ToolContext {
     pub async fn state(&self, tab: TabId) -> anyhow::Result<Arc<TabState>> {
         self.browser.state(tab).await
+    }
+
+    /// Refuses input actions on a read-only tab (unless `allow_read_only`) or while a handoff waits on the user.
+    pub async fn check_input(&self, tab: TabId, action: &str, allow_read_only: bool) -> anyhow::Result<()> {
+        if !allow_read_only && self.browser.read_only(tab).await {
+            anyhow::bail!("{}", read_only_refusal(action));
+        }
+        self.browser.check_input(tab, action).await.map_err(anyhow::Error::msg)
     }
 }
 
@@ -396,6 +569,8 @@ pub struct ToolCallRequest {
 }
 
 pub const CLIENT_HEADER: &str = "OpenCode-Browser-Client";
+/// The tools an MCP client asked for (`browse mcp --tools plain|execute|all`); OPENCODE_BROWSER_TOOLS on the relay wins.
+pub const TOOLS_HEADER: &str = "OpenCode-Browser-Tools";
 pub const CALL_HEADER: &str = "OpenCode-Browser-Call";
 
 #[cfg(test)]
@@ -403,6 +578,20 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn schema_mismatch_finds_wrong_types_and_missing_keys() {
+        let schema = output_schema(
+            json!({ "clicked": { "type": "string" }, "urlChanged": { "type": "object" }, "filled": { "type": "array", "items": { "type": "object" } } }),
+            &["filled"],
+        );
+        assert_eq!(schema_mismatch(&schema, &json!({ "filled": [{}], "clicked": "a", "extra": 1 })), None);
+        assert_eq!(schema_mismatch(&schema, &json!({ "filled": [], "clicked": { "x": 1 } })).as_deref(), Some(r#"/clicked must be string, got {"x":1}"#));
+        assert_eq!(schema_mismatch(&schema, &json!({ "filled": [], "urlChanged": true })).as_deref(), Some("/urlChanged must be object, got true"));
+        assert_eq!(schema_mismatch(&schema, &json!({ "clicked": "a" })).as_deref(), Some("/filled is required but missing"));
+        assert_eq!(schema_mismatch(&schema, &json!({ "filled": [1] })).as_deref(), Some("/filled/0 must be object, got 1"));
+        assert_eq!(schema_mismatch(&json!({ "type": "integer" }), &json!(1.5)).as_deref(), Some("the result must be integer, got 1.5"));
+    }
 
     #[test]
     fn a_digit_only_string_is_the_number_it_spells() {

@@ -1,5 +1,5 @@
 //! `execute`: JavaScript for MCP clients without a code mode of their own (Claude Code, Codex, Cursor, ...). The code
-//! runs in an embedded QuickJS on its own thread and drives the browser through browse's own tools, with a
+//! runs in an embedded pure-Rust JavaScript engine (psychoscript) and drives the browser through browse's own tools, with a
 //! Playwright-style `page`/`locator` layer on top so scripts agents write from memory mostly work as they are.
 //! No Node, no Playwright, no host access beyond browse calls, timers and `files` inside the file roots.
 
@@ -28,27 +28,12 @@ pub fn tools(others: &[Arc<dyn Tool>]) -> Vec<Arc<dyn Tool>> {
 
 pub const NAME: &str = "execute";
 const DEFAULT_TIMEOUT_MS: u64 = 60_000;
-const STATE_KEY: &str = "browse-script/state";
 const MAX_STATE: usize = 1024 * 1024;
 const MAX_RESULT_CHARS: usize = 100_000;
 const MAX_IMAGES: usize = 20;
 
-/// A tool's failure the agent can act on (used by the shared files rules).
-#[derive(Debug)]
-pub(crate) struct UserError(pub String);
-
-impl std::fmt::Display for UserError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for UserError {}
-
-macro_rules! bail_user {
-    ($($arg:tt)*) => { return Err(anyhow::Error::new($crate::UserError(format!($($arg)*)))) };
-}
-pub(crate) use bail_user;
+#[derive(Clone)]
+struct ScriptState(Arc<tokio::sync::Mutex<String>>);
 
 struct ExecuteTool {
     tools: Arc<HashMap<String, Arc<dyn Tool>>>,
@@ -58,11 +43,11 @@ pub const DESCRIPTION: &str = "Run JavaScript that drives the browser: the user'
 
 const CODE_DESCRIPTION: &str = "JavaScript (an async function body). Globals:
 - page: a Playwright-style Page for the tab passed as `tab`; without one it has no tab until its first goto(url), which opens a new tab. goto(url, {waitUntil, timeout}), url(), title(), content(), evaluate(fn | string, arg), $eval/$$eval, waitForTimeout/Selector/URL/LoadState/Function, click/fill/type/press/hover/selectOption/check/uncheck(selector, ...), locator(selector), getByRole/Text/Label/Placeholder/TestId/AltText/Title, frameLocator, keyboard.press/type, mouse.click/move/wheel, screenshot({path, fullPage}), goBack/goForward/reload, setViewportSize, close(). Locators: click, dblclick, fill, clear, type, pressSequentially, press, hover, check, uncheck, selectOption, setInputFiles, textContent, innerText, innerHTML, inputValue, getAttribute, isVisible/Hidden/Checked/Enabled/Disabled, count, all, first, last, nth, filter, locator, getBy*, waitFor, evaluate, evaluateAll, allTextContents, boundingBox, screenshot, dragTo. Selectors are CSS or Playwright selectors (role=button[name=\"Save\"], text=Sign in, >> nth=0, iframe >> frame >> ...). Locators are strict: one element. setInputFiles takes paths, { name, buffer } with bytes, or { name, data } with base64 for files not on this machine.
-- context.newPage() (a new tab), context.pages() (the tabs this execute works in and their popups); context.cookies(urls?) (the cookies of `page`'s tab for its own hosts, httpOnly included, like Playwright's); browser.contexts().
+- context.newPage() (a new tab with the options of `page`'s tab, like its popups; a read-only one opens on its first goto(url)), context.pages() (the tabs this execute works in and their popups); context.cookies(urls?) (the cookies of `page`'s tab for its own hosts, httpOnly included, like Playwright's); browser.contexts().
 - page.route(pattern, handler) / page.unroute(pattern, handler?): temporary HTTP interception on this execute's owned Chrome-family tab (updated extension required). route.request(), continue(), fulfill(), abort(), and fetch() for the original status, headers and redacted structured body; no raw text or HTML. For Mendel documents, use route.fetch({mendelFlags: ids}), await response.mendelFlags(), then route.fulfill({mendelFlags: overrides}). Synthetic responses cannot set profile cookies. Routes are removed when execute ends.
 - page.routeSupports(\"cookie-safe-fulfill\"), for scripts that refuse older relays before registering an interception.
 - snapshot(options?) → a compact outline with refs (options: find, diff, delta, interactive, within, mode: \"aria\"); ref(\"e12\") → a locator for a snapshot ref. Prefer snapshot + ref over guessing selectors.
-- handoff(message, {timeoutMs?, start?}) when only the user can proceed (login, 2FA, captcha, payment); demonstrate(message) to watch the user do a flow.
+- handoff(message, {timeoutMs?, start?}) when only the user can proceed (a login or 2FA you have no credentials or codes for, a passkey, a captcha you couldn't clear, or payment); demonstrate(message) to watch the user do a flow.
 - screenshotWithLabels(), screenshotDiff({baseline}), network.start/status/stop/cancel, pageConsole.start/read/stop, webmcp.list/call(name, input).
 - browse.<tool>(args): any browse tool directly (navigate, snapshot, click, fill, type, press, select, hover, drag, scroll, eval, wait_for, dialog, upload, emulate, webmcp, screenshot, screenshot_diff, network, console, recording, tabs, handoff, demonstrate, status, settings); they act in `page`'s tab unless you pass `tab` (browse.navigate without one opens a tab for `page`); returns its JSON and throws its error.
 - files.path(name), files.write(name, data), files.read(name, encoding?) inside the file roots (files.dir, files.roots).
@@ -145,15 +130,19 @@ impl Tool for ExecuteTool {
             if saved.len() > MAX_STATE {
                 warnings.push(format!("state is {} KB as JSON, more than the {} KB kept between calls, so this call's changes to it were dropped", saved.len() / 1024, MAX_STATE / 1024));
             } else {
-                match (&mut held, ended_on) {
-                    (Some(guard), Some(on)) if Some(on) == tab => **guard = saved,
-                    // `page` opened its tab during the run: the state goes with that tab.
-                    (_, Some(on)) => {
-                        if let Ok(slot) = state_slot(&ctx, on).await {
-                            *slot.lock().await = saved;
+                match (held.take(), ended_on) {
+                    (Some(mut guard), Some(on)) if Some(on) == tab => *guard = saved,
+                    // Drop the starting tab's lock before locking a different tab so cross-tab executes
+                    // (Tab A -> B vs Tab B -> A) can never AB-BA deadlock or hang past timeoutMs.
+                    (maybe_held, Some(on)) => {
+                        drop(maybe_held);
+                        if let Ok(slot) = state_slot(&ctx, on).await
+                            && let Ok(mut guard) = tokio::time::timeout(std::time::Duration::from_millis(250), slot.lock()).await
+                        {
+                            *guard = saved;
                         }
                     }
-                    _ => {}
+                    (maybe_held, None) => drop(maybe_held),
                 }
             }
         }
@@ -164,7 +153,7 @@ impl Tool for ExecuteTool {
 
 /// The tab's execute slot: its `state` as JSON, locked while an execute runs in the tab.
 async fn state_slot(ctx: &ToolContext, tab: TabId) -> anyhow::Result<Arc<tokio::sync::Mutex<String>>> {
-    Ok(ctx.state(tab).await?.get_or_insert(STATE_KEY, || Arc::new(tokio::sync::Mutex::new("{}".to_string()))).await)
+    Ok(ctx.state(tab).await?.get_or_insert(|| ScriptState(Arc::new(tokio::sync::Mutex::new("{}".to_string())))).await.0)
 }
 
 fn clip(text: &str, limit: usize) -> String {
@@ -214,6 +203,23 @@ fn render(outcome: host::Outcome, mut warnings: Vec<String>, tab: Option<TabId>,
         parts.push(format!("tab: {tab}{also}"));
     }
     parts.push(head);
+    let mut attached_images = Vec::new();
+    let mut dropped_returned = 0;
+    for id in images {
+        if attached_images.len() >= MAX_IMAGES {
+            break;
+        }
+        if let Some(image) = outcome.images.get(id) {
+            attached_images.push(Content::Image { data: image.data.clone(), mime_type: image.mime_type.clone() });
+        } else if outcome.images.was_evicted(id) {
+            dropped_returned += 1;
+        }
+    }
+    if dropped_returned > 0 {
+        warnings.push(format!(
+            "{dropped_returned} earlier returned image(s) were evicted from memory after exceeding the per-execute image buffer"
+        ));
+    }
     if !warnings.is_empty() {
         parts.push(format!("Warnings:\n{}", warnings.iter().map(|w| format!("- {w}")).collect::<Vec<_>>().join("\n")));
     }
@@ -228,16 +234,7 @@ fn render(outcome: host::Outcome, mut warnings: Vec<String>, tab: Option<TabId>,
         parts.push(format!("Console:\n{}", clip(&lines.join("\n"), 20_000)));
     }
     let mut content = vec![Content::Text { text: parts.join("\n\n") }];
-    let mut attached = 0;
-    for id in images {
-        if attached >= MAX_IMAGES {
-            break;
-        }
-        if let Some(image) = outcome.images.get(id) {
-            content.push(Content::Image { data: image.data.clone(), mime_type: image.mime_type.clone() });
-            attached += 1;
-        }
-    }
+    content.extend(attached_images);
     ToolOutput { content, is_error, structured_content: None }
 }
 

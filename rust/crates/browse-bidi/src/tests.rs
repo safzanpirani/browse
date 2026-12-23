@@ -6,7 +6,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use browse_core::{
     CallOptions, CloseReason, DialogKind, DriverError, Evaluated, FrameId, LoadState, PageEvent, Realm, Returns,
-    TabDriver, TargetId, World,
+    TabDriver, TabOptions, TargetId, WindowPlacement, World,
 };
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -20,11 +20,24 @@ struct Fake {
     events: Mutex<Option<broadcast::Sender<BiDiEvent>>>,
     sent: Mutex<Vec<(String, Value)>>,
     handler: Handler,
+    tree: Mutex<Value>,
 }
 
 impl Fake {
     fn new(handler: impl Fn(&str, &Value) -> Option<Result<Value, BiDiError>> + Send + Sync + 'static) -> Arc<Fake> {
-        Arc::new(Fake { events: Mutex::new(Some(broadcast::channel(256).0)), sent: Mutex::default(), handler: Box::new(handler) })
+        Arc::new(Fake {
+            events: Mutex::new(Some(broadcast::channel(256).0)),
+            sent: Mutex::default(),
+            handler: Box::new(handler),
+            tree: Mutex::new(json!([{ "context": "top", "url": "http://a/", "parent": null, "children": [
+                { "context": "child", "url": "http://b/", "children": [] }
+            ] }])),
+        })
+    }
+
+    /// Replaces the top-level contexts `browsingContext.getTree` reports.
+    fn set_tree(&self, contexts: Value) {
+        *self.tree.lock().unwrap() = contexts;
     }
 
     fn emit(&self, method: &str, params: Value) {
@@ -50,9 +63,7 @@ impl BiDiTransport for Fake {
         match method {
             "session.subscribe" => return Ok(json!({ "subscription": "sub-1" })),
             "browsingContext.getTree" => {
-                return Ok(json!({ "contexts": [{ "context": "top", "url": "http://a/", "parent": null, "children": [
-                    { "context": "child", "url": "http://b/", "children": [] }
-                ] }] }));
+                return Ok(json!({ "contexts": self.tree.lock().unwrap().clone() }));
             }
             _ => {}
         }
@@ -159,6 +170,22 @@ async fn dialogs_are_answered_in_the_frame_that_opened_them() {
 }
 
 #[tokio::test]
+async fn a_dialog_closes_after_its_frame_is_destroyed() {
+    let fake = Fake::new(|_, _| Some(Ok(json!({}))));
+    let tab = attach(&fake).await;
+    let mut events = tab.events();
+    fake.emit("browsingContext.userPromptOpened", json!({ "context": "child", "type": "alert", "message": "hi", "handler": "ignore" }));
+    assert!(matches!(next(&mut events).await, PageEvent::DialogOpened(_)));
+    // Firefox's order when a script removes the frame while its prompt is open.
+    fake.emit("browsingContext.contextDestroyed", json!({ "context": "child", "parent": "top" }));
+    assert!(matches!(next(&mut events).await, PageEvent::FrameDetached(f) if f.as_str() == "child"));
+    fake.emit("browsingContext.userPromptClosed", json!({ "context": "child", "accepted": true }));
+    assert!(matches!(next(&mut events).await, PageEvent::DialogClosed { accepted: true }));
+    fake.emit("browsingContext.userPromptOpened", json!({ "context": "top", "type": "alert", "message": "next", "handler": "ignore" }));
+    assert!(matches!(next(&mut events).await, PageEvent::DialogOpened(dialog) if dialog.message == "next"), "the next prompt is reported");
+}
+
+#[tokio::test]
 async fn awaited_scripts_end_when_their_document_goes_away() {
     // Firefox never answers a call awaiting a promise once its document navigated away.
     let fake = Fake::new(|method, _| match method {
@@ -176,7 +203,10 @@ async fn awaited_scripts_end_when_their_document_goes_away() {
     let (result, _) = tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(pending, navigate) }).await.unwrap();
     assert!(matches!(result, Err(DriverError::Stale)), "{result:?}");
     let sent = &fake.sent("script.evaluate")[0];
-    assert_eq!(sent["target"], json!({ "context": "top", "sandbox": "__browse" }));
+    let sandbox = crate::sandbox_name();
+    assert_ne!(sandbox, "__browse");
+    assert!(sandbox.starts_with("__b"), "{sandbox}");
+    assert_eq!(sent["target"], json!({ "context": "top", "sandbox": sandbox }));
     assert_eq!(sent["resultOwnership"], "none");
 }
 
@@ -238,7 +268,7 @@ async fn commands_map_errors_by_code() {
     assert_eq!(tab.capture().body(&browse_core::RequestId::from("r"), browse_core::BodyKind::Response).await.unwrap(), None);
     let input = browse_core::RemoteRef::new(FrameId::from("top"), World::Isolated, tab.frames().await.unwrap()[0].document, "n:s");
     assert!(matches!(tab.set_files(&input, &["/nope".into()]).await, Err(DriverError::Refused(_))));
-    assert!(matches!(tab.answer_dialog(true, None).await, Err(DriverError::Protocol(m)) if m == "no dialog is open"));
+    assert!(matches!(tab.answer_dialog(true, None).await, Err(DriverError::NoDialog)));
     let media = browse_core::MediaOverride {
         media: String::new(),
         features: vec![browse_core::MediaFeature { name: "prefers-reduced-motion".into(), value: "reduce".into() }],
@@ -297,6 +327,89 @@ async fn closing_the_last_tab_blanks_it_instead() {
 }
 
 #[tokio::test]
+async fn open_placed_asks_for_the_requested_window() {
+    use browse_core::BrowserDriver;
+    let fake = Fake::new(|method, _| match method {
+        "browsingContext.create" => Some(Ok(json!({ "context": "new" }))),
+        _ => Some(Ok(json!({}))),
+    });
+    let driver = crate::BiDiBrowserDriver::new(driver_info(), fake.clone()).await.unwrap();
+    let opts = TabOptions::default();
+
+    // `open` keeps the browser's default placement.
+    driver.open(None, &opts).await.unwrap();
+    assert_eq!(fake.sent("browsingContext.create")[0], json!({ "type": "tab", "background": true }));
+
+    driver.open_placed(None, &opts, &WindowPlacement::Default).await.unwrap();
+    let created = fake.sent("browsingContext.create");
+    assert_eq!(created[1], json!({ "type": "tab", "background": true }));
+
+    driver.open_placed(None, &opts, &WindowPlacement::NewWindow).await.unwrap();
+    let created = fake.sent("browsingContext.create");
+    assert_eq!(created[2], json!({ "type": "window", "background": true }));
+
+    driver.open_placed(None, &opts, &WindowPlacement::Beside(TargetId::from("reference"))).await.unwrap();
+    let created = fake.sent("browsingContext.create");
+    assert_eq!(created[3], json!({ "type": "tab", "referenceContext": "reference", "background": true }));
+
+    // keep_visible on NewWindow must not call browsingContext.activate (which raises the new window over the user).
+    let visible = TabOptions { keep_visible: true, ..TabOptions::default() };
+    driver.open_placed(None, &visible, &WindowPlacement::NewWindow).await.unwrap();
+    assert!(fake.sent("browsingContext.activate").is_empty());
+}
+
+#[tokio::test]
+async fn open_placed_beside_missing_reference_maps_to_stale() {
+    use browse_core::{BrowserDriver, DriverError};
+    let fake = Fake::new(|method, _| match method {
+        "browsingContext.create" => Some(Err(BiDiError::Command { error: "no such frame".into(), message: "gone".into() })),
+        _ => Some(Ok(json!({}))),
+    });
+    let driver = crate::BiDiBrowserDriver::new(driver_info(), fake).await.unwrap();
+    let err = driver.open_placed(None, &TabOptions::default(), &WindowPlacement::Beside(TargetId::from("gone"))).await.unwrap_err();
+    assert!(matches!(err, DriverError::Stale), "{err:?}");
+}
+
+#[tokio::test]
+async fn target_windows_reports_and_filters_client_windows() {
+    use std::collections::HashMap;
+    use browse_core::BrowserDriver;
+    let fake = Fake::new(|_, _| Some(Ok(json!({}))));
+    fake.set_tree(json!([
+        { "context": "tab-a", "url": "about:blank", "clientWindow": "win-1" },
+        { "context": "tab-b", "url": "about:blank", "clientWindow": "win-2" },
+        // A top-level entry Firefox didn't give a client window is skipped.
+        { "context": "nowin", "url": "about:blank" },
+    ]));
+    let driver = crate::BiDiBrowserDriver::new(driver_info(), fake.clone()).await.unwrap();
+
+    let all = driver.target_windows(&[]).await.unwrap();
+    let expected: HashMap<TargetId, String> = [
+        (TargetId::from("tab-a"), "win-1".to_string()),
+        (TargetId::from("tab-b"), "win-2".to_string()),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(all, expected);
+    assert_eq!(fake.sent("browsingContext.getTree")[0]["maxDepth"], 0);
+
+    let filtered = driver.target_windows(&[TargetId::from("tab-b")]).await.unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered.get(&TargetId::from("tab-b")).map(String::as_str), Some("win-2"));
+    assert!(!filtered.contains_key(&TargetId::from("tab-a")));
+}
+
+fn driver_info() -> browse_core::DriverInfo {
+    browse_core::DriverInfo {
+        id: "bidi+ws".into(),
+        name: "WebDriver BiDi".into(),
+        protocol: "webdriver-bidi".into(),
+        transport: "ws".into(),
+        browser: "firefox".into(),
+    }
+}
+
+#[tokio::test]
 async fn watchdog_ignores_transient_about_blank_during_non_blank_navigation() {
     let fake = Fake::new(|method, params| {
         if method == "script.evaluate"
@@ -338,4 +451,157 @@ async fn watchdog_ignores_transient_about_blank_during_non_blank_navigation() {
     assert!(matches!(next(&mut events).await, PageEvent::FrameDetached(f) if f.as_str() == "child"));
     assert!(matches!(next(&mut events).await, PageEvent::Committed { url, .. } if url == "http://c/gate"));
     assert_eq!(tab.frames().await.unwrap()[0].url, "http://c/gate");
+}
+
+#[tokio::test]
+async fn network_quiet_wakes_when_the_last_request_finishes() {
+    let fake = Fake::new(|_, _| Some(Ok(json!({}))));
+    let tab = attach(&fake).await;
+    let request = |id: &str, destination: &str| json!({ "context": "child", "request": { "request": id, "destination": destination } });
+    fake.emit("network.beforeRequestSent", request("r1", ""));
+    fake.emit("network.beforeRequestSent", request("img", "image"));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let started = std::time::Instant::now();
+    let waiting = {
+        let tab = tab.clone();
+        tokio::spawn(async move { tab.network_quiet(Duration::from_millis(60), Duration::from_secs(3), browse_core::NetQuietDisarm::Never).await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!waiting.is_finished(), "a script request in flight holds the tab");
+    fake.emit("network.responseCompleted", request("r1", ""));
+    let answer = tokio::time::timeout(Duration::from_secs(2), waiting).await.unwrap().unwrap().unwrap();
+    assert!(answer.quiet);
+    assert_eq!(answer.inflight, 0, "the image doesn't count");
+    assert!(answer.since_last >= Duration::from_millis(60));
+    // Woken by the finish and answered one window later, not at the 1 s stale mark.
+    assert!(started.elapsed() < Duration::from_millis(700), "took {:?}", started.elapsed());
+    let now = tab.network_quiet(Duration::from_millis(60), Duration::ZERO, browse_core::NetQuietDisarm::Never).await.unwrap();
+    assert!(now.quiet, "an already quiet tab answers at once");
+}
+
+#[tokio::test]
+async fn network_quiet_gives_up_at_max_and_ends_when_the_tab_closes() {
+    let fake = Fake::new(|_, _| Some(Ok(json!({}))));
+    let tab = attach(&fake).await;
+    fake.emit("network.beforeRequestSent", json!({ "context": "top", "request": { "request": "r1" } }));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let answer = tab.network_quiet(Duration::from_millis(50), Duration::from_millis(80), browse_core::NetQuietDisarm::Never).await.unwrap();
+    assert_eq!((answer.quiet, answer.inflight), (false, 1));
+    let waiting = {
+        let tab = tab.clone();
+        tokio::spawn(async move { tab.network_quiet(Duration::from_millis(50), Duration::from_secs(3), browse_core::NetQuietDisarm::Never).await })
+    };
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    fake.emit("browsingContext.contextDestroyed", json!({ "context": "top" }));
+    let result = tokio::time::timeout(Duration::from_secs(1), waiting).await.unwrap().unwrap();
+    assert!(matches!(result, Err(DriverError::Closed(_))), "{result:?}");
+}
+
+#[tokio::test]
+async fn network_quiet_passes_through_the_policy_guard_even_read_only() {
+    struct ReadOnly;
+    impl browse_core::TabPolicy for ReadOnly {
+        fn is_read_only(&self) -> bool {
+            true
+        }
+    }
+    let fake = Fake::new(|_, _| Some(Ok(json!({}))));
+    let tab: Arc<dyn TabDriver> = attach(&fake).await;
+    let guarded = browse_core::GuardedTabDriver::new(tab, Arc::new(ReadOnly));
+    let answer = guarded.network_quiet(Duration::ZERO, Duration::ZERO, browse_core::NetQuietDisarm::Never).await.unwrap();
+    assert!(answer.quiet, "reading the network state is not input");
+}
+
+#[tokio::test]
+async fn frameless_tab_skips_per_key_and_per_move_sandbox_evals() {
+    use browse_core::{KeyEvent, Modifiers, PointerEvent};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let viewport_calls = Arc::new(AtomicUsize::new(0));
+    let vc = viewport_calls.clone();
+    let oob_once = Arc::new(AtomicUsize::new(0));
+    let oob = oob_once.clone();
+
+    let fake = Fake::new(move |method, params| match method {
+        "script.callFunction" => {
+            let call = vc.fetch_add(1, Ordering::SeqCst);
+            let (w, h) = if call == 0 { (1280, 800) } else { (800, 600) };
+            Some(Ok(json!({
+                "type": "success",
+                "result": {
+                    "type": "array",
+                    "value": [
+                        { "type": "number", "value": w },
+                        { "type": "number", "value": h }
+                    ]
+                }
+            })))
+        }
+        "input.performActions" => {
+            let x = params["actions"][0]["actions"][0]["x"].as_f64().unwrap_or(0.0);
+            if x > 900.0 && oob.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Some(Err(command("move target out of bounds", "outside resized viewport")));
+            }
+            Some(Ok(json!({})))
+        }
+        _ => Some(Ok(json!({}))),
+    });
+    fake.set_tree(json!([{ "context": "top", "url": "http://a/", "parent": null, "children": [] }]));
+    let tab = attach(&fake).await;
+
+    // Keystrokes on a frameless page must emit 0 script.callFunction evals.
+    let key_down = KeyEvent { down: true, key: "a".into(), code: "KeyA".into(), text: "a".into(), modifiers: Modifiers::NONE, mac: false };
+    let key_up = KeyEvent { down: false, ..key_down.clone() };
+    tab.key(key_down).await.unwrap();
+    tab.key(key_up).await.unwrap();
+    assert_eq!(fake.sent("script.callFunction").len(), 0, "frameless key input must not invoke FOCUSED");
+
+    // 10 consecutive mouse moves must invoke at most 1 lightweight viewport-size read and 0 elementFromPoint/getComputedStyle calls.
+    for i in 1..=10 {
+        tab.pointer(PointerEvent::Move { x: (i * 20) as f64, y: (i * 15) as f64, modifiers: Modifiers::NONE })
+            .await
+            .unwrap();
+    }
+    let calls = fake.sent("script.callFunction");
+    assert_eq!(calls.len(), 1, "expected 1 cached viewport read across 10 moves, got {}", calls.len());
+    let decl = calls[0]["functionDeclaration"].as_str().unwrap_or("");
+    assert!(!decl.contains("elementFromPoint") && !decl.contains("getComputedStyle"), "unexpected HIT_TEST on frameless page: {decl}");
+
+    // An out-of-bounds error after window shrink triggers a 1-time viewport refresh and retries clamped.
+    tab.pointer(PointerEvent::Move { x: 1100.0, y: 750.0, modifiers: Modifiers::NONE }).await.unwrap();
+    assert_eq!(fake.sent("script.callFunction").len(), 2, "OOB should refresh cached viewport once");
+    let last_action = fake.sent("input.performActions").last().unwrap().clone();
+    assert_eq!(last_action["actions"][0]["actions"][0]["x"], 799.0);
+    assert_eq!(last_action["actions"][0]["actions"][0]["y"], 599.0);
+}
+
+#[tokio::test]
+async fn tab_with_child_iframe_still_runs_focused_and_hit_test() {
+    use browse_core::{KeyEvent, Modifiers, PointerEvent};
+
+    let fake = Fake::new(|method, _| match method {
+        "script.callFunction" => Some(Ok(json!({
+            "type": "success",
+            "result": { "type": "array", "value": [{ "type": "number", "value": 1000 }, { "type": "number", "value": 700 }] }
+        }))),
+        _ => Some(Ok(json!({}))),
+    });
+    fake.set_tree(json!([{ "context": "top", "url": "http://a/", "parent": null, "children": [] }]));
+    let tab = attach(&fake).await;
+    let mut events = tab.events();
+
+    fake.emit("browsingContext.contextCreated", json!({ "context": "child", "parent": "top", "url": "http://b/" }));
+    assert!(matches!(next(&mut events).await, PageEvent::FrameAttached(f) if f.id.as_str() == "child"));
+
+    let key_down = KeyEvent { down: true, key: "x".into(), code: "KeyX".into(), text: "x".into(), modifiers: Modifiers::NONE, mac: false };
+    tab.key(key_down).await.unwrap();
+    tab.pointer(PointerEvent::Move { x: 50.0, y: 60.0, modifiers: Modifiers::NONE }).await.unwrap();
+
+    let decls: Vec<String> = fake
+        .sent("script.callFunction")
+        .into_iter()
+        .map(|p| p["functionDeclaration"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert!(decls.iter().any(|d| d.contains("activeElement")), "expected FOCUSED eval when child frame present: {decls:?}");
+    assert!(decls.iter().any(|d| d.contains("elementFromPoint")), "expected HIT_TEST eval when child frame present: {decls:?}");
 }

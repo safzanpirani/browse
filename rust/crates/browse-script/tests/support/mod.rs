@@ -349,7 +349,7 @@ impl Harness {
         }
         let driver: Arc<dyn TabDriver> = browse_cdp::CdpTabDriver::new(tab.clone());
         let browser = FakeBrowser { connection: connection.clone(), tabs: Mutex::new(vec![(1, tab.clone(), driver, Arc::new(TabState::default()))]), next: AtomicI64::new(2), human };
-        let ctx = ToolContext { browser: Arc::new(browser), file_roots: vec![std::fs::canonicalize(&files.0).unwrap()], in_script: false };
+        let ctx = ToolContext { browser: Arc::new(browser), file_roots: vec![std::fs::canonicalize(&files.0).unwrap()] };
         let server = Server::start().await;
         let mut tools: Vec<Arc<dyn browse_core::Tool>> = browse_page::tools();
         tools.extend(browse_capture::tools());

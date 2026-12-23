@@ -9,7 +9,7 @@ async fn connected_routes(profile: &str, local: i64) -> (Harness, Arc<Seen>, mps
 }
 
 async fn connected_faults(profile: &str, local: i64, state: TargetUrls) -> (Harness, Arc<Seen>, mpsc::UnboundedSender<Value>) {
-    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-route-test-{}", crate::util::random_hex(6))));
+    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-route-test-{}", browse_core::rand::random_hex(6))));
     let options = ServeOptions { port: Some(0), paths: paths.clone(), version: "0.0.0-test".into(), ..ServeOptions::default() };
     let mut tools: Vec<Arc<dyn Tool>> = crate::tools();
     tools.extend(browse_page::tools());
@@ -409,7 +409,7 @@ async fn a_detached_body_read_reconnects_the_same_tab_and_retires_its_quarantine
     let tab = original.tab;
     let (old_attachment, old_state) = {
         let st = relay.st();
-        (st.tabs[&tab].attachment, st.tabs[&tab].state.clone())
+        (st.tabs[&tab].attachment_epoch, st.tabs[&tab].state.clone())
     };
     let session = crate::routing::start(relay.clone(), tab).await.unwrap();
     page_event(&events, 78, "Fetch.requestPaused", document("reading-before-drop", "T78"));
@@ -435,7 +435,7 @@ async fn a_detached_body_read_reconnects_the_same_tab_and_retires_its_quarantine
     let socket = pair_with_token(h.handle.port(), &h.paths, "profile-route-reconnect").await;
     let (reconnected, inventory) = fake_extension(socket, 78);
     inventory.send(json!({ "method": "ready" })).unwrap();
-    eventually("same tab reattached", || relay.st().tabs.get(&tab).is_some_and(|entry| entry.attachment != old_attachment)).await;
+    eventually("same tab reattached", || relay.st().tabs.get(&tab).is_some_and(|entry| entry.attachment_epoch != old_attachment)).await;
     assert!(reconnected.commands("debugger.attach").iter().any(|call| call["params"]["tabId"] == 78));
     assert_eq!(relay.st().tabs[&tab].chosen.as_deref(), Some("route-reconnect"));
     assert!(Arc::ptr_eq(&relay.st().tabs[&tab].state, &old_state));

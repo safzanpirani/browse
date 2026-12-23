@@ -39,18 +39,27 @@ struct Active {
     ends_at: String,
     shared: Arc<Shared>,
     stop_tx: Option<oneshot::Sender<()>>,
-    events_task: Option<tokio::task::JoinHandle<()>>,
+    events_task: Option<tokio::task::JoinHandle<Option<Subscription<NetworkEvent>>>>,
     _expiry: TaskGuard,
     _busy: BusyGuard,
 }
 
 impl Active {
-    async fn stop_events(&mut self) {
+    /// Stops reading events and hands back the subscription, still running: bodies are fetched before it is stopped,
+    /// since `Network.disable` discards them.
+    async fn stop_events(&mut self) -> Option<Subscription<NetworkEvent>> {
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
         }
-        if let Some(task) = self.events_task.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        let task = self.events_task.take()?;
+        tokio::time::timeout(Duration::from_secs(2), task).await.ok()?.ok()?
+    }
+
+    /// Ends the capture without a result, switching its events off before returning: a subscription left to drop on
+    /// its own sends `Network.disable` late, and that would switch off a capture started right after.
+    async fn discard(mut self) {
+        if let Some(sub) = self.stop_events().await {
+            sub.stop().await;
         }
     }
 }
@@ -453,12 +462,10 @@ async fn start(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
             Some(_) => bail_user!("{name} must be an array of strings"),
         }
     };
-    let filters = Filters {
-        url: arg_str(args, "urlFilter")?.filter(|text| !text.is_empty()).map(str::to_string),
-        resource_types: strings("resourceTypes")?,
-        methods: strings("methods")?,
-        bodies: arg_bool(args, "bodies")?.unwrap_or(true),
-    };
+    let explicit_bodies = arg_bool(args, "bodies")?;
+    let url = arg_str(args, "urlFilter")?.filter(|text| !text.is_empty()).map(str::to_string);
+    let resource_types = strings("resourceTypes")?;
+    let methods = strings("methods")?;
     let max_duration = arg_int(args, "maxDurationMs", 1_000, 24 * 60 * 60_000)?.unwrap_or(DEFAULT_MAX_DURATION_MS);
     let capture = state::get(ctx, tab).await?;
     let mut network = capture.network.lock().await;
@@ -466,7 +473,9 @@ async fn start(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
         bail_user!("network capture is already active in tab {tab}; stop or cancel it first");
     }
     let driver = ctx.browser.tab_driver(tab).await?;
-    let mut sub = driver.capture().network(NetworkOptions { bodies: filters.bodies }).await?;
+    let effective_bodies = explicit_bodies.unwrap_or_else(|| driver.capture().default_network_bodies());
+    let filters = Filters { url, resource_types, methods, bodies: effective_bodies };
+    let mut sub = driver.capture().network(NetworkOptions { bodies: explicit_bodies }).await?;
     let shared = Arc::new(Shared {
         driver,
         filters,
@@ -482,8 +491,7 @@ async fn start(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
             tokio::select! {
                 _ = &mut stopped => {
                     drain_after_flush(&listener, &mut sub);
-                    sub.stop().await;
-                    return;
+                    return Some(sub);
                 }
                 event = sub.recv() => match event {
                     Some(NetworkEvent::Closed(reason)) => break reason.to_string(),
@@ -492,7 +500,11 @@ async fn start(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
                 }
             }
         };
+        // Clean up now, not after the drain: a tab the debugger was attached to again lives on, and a late
+        // `Network.disable` would switch off a capture started on it in the meantime.
+        drop(sub);
         end_with_tab(weak, listener, reason).await;
+        None
     });
     let weak = Arc::downgrade(&capture);
     let expiry = tokio::spawn(async move {
@@ -501,6 +513,7 @@ async fn start(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
             let mut network = capture.network.lock().await;
             if let Some(mut active) = network.active.take() {
                 active._expiry.disarm();
+                active.discard().await;
             }
             network.ended = Some(format!(
                 "it reached its maximum duration of {} s (maxDurationMs), and what it captured was discarded",
@@ -508,12 +521,13 @@ async fn start(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
             ));
         }
     });
-    let ends_at = crate::iso_time(std::time::SystemTime::now() + Duration::from_millis(max_duration as u64));
+    let now = browse_core::time::now_ms();
+    let ends_at = browse_core::time::iso(now.saturating_add(max_duration as u64));
     network.ended = None;
     network.ended_result = None;
     network.active = Some(Active {
         tab,
-        started_at: crate::now_iso(),
+        started_at: browse_core::time::iso(now),
         ends_at,
         shared,
         stop_tx: Some(stop_tx),
@@ -534,32 +548,41 @@ async fn end_with_tab(weak: Weak<state::CaptureState>, shared: Arc<Shared>, reas
     active.stop_tx.take();
     active.events_task.take();
     let entries = active.shared.drain(&format!("the capture ended before the request completed: {reason}")).await;
-    let mut result = stop_result(&active, &entries);
+    let mut result = stop_result(&active, entries).await;
     result["endedBecause"] = json!(reason);
     network.ended = Some(reason);
     network.ended_result = Some(result);
 }
 
-fn stop_result(active: &Active, entries: &[CapturedEntry]) -> Value {
-    let (redacted, omissions) = finish(entries);
-    let inner = active.shared.inner.lock().unwrap();
-    let mut result = json!({
-        "active": false,
-        "tab": active.tab,
-        "startedAt": active.started_at,
-        "stoppedAt": crate::now_iso(),
-        "entryCount": redacted.len(),
-        "responseCount": redacted.iter().filter(|entry| entry.response.is_some()).count(),
-        "failureCount": redacted.iter().filter(|entry| entry.failure.is_some()).count(),
-        "capturedBodyBytes": inner.budget.captured_body_bytes,
-        "truncatedBodyCount": inner.budget.truncated_body_count + omissions,
-        "droppedEntryCount": inner.dropped_entry_count,
-    });
-    if inner.missed_event_count > 0 {
-        result["missedEventCount"] = json!(inner.missed_event_count);
-    }
-    result["exchanges"] = json!(redacted);
-    result
+async fn stop_result(active: &Active, entries: Vec<CapturedEntry>) -> Value {
+    let tab = active.tab;
+    let started_at = active.started_at.clone();
+    let (captured_body_bytes, truncated_body_count, dropped_entry_count, missed_event_count) = {
+        let inner = active.shared.inner.lock().unwrap();
+        (inner.budget.captured_body_bytes, inner.budget.truncated_body_count, inner.dropped_entry_count, inner.missed_event_count)
+    };
+    tokio::task::spawn_blocking(move || {
+        let (redacted, omissions) = finish(&entries);
+        let mut result = json!({
+            "active": false,
+            "tab": tab,
+            "startedAt": started_at,
+            "stoppedAt": crate::now_iso(),
+            "entryCount": redacted.len(),
+            "responseCount": redacted.iter().filter(|entry| entry.response.is_some()).count(),
+            "failureCount": redacted.iter().filter(|entry| entry.failure.is_some()).count(),
+            "capturedBodyBytes": captured_body_bytes,
+            "truncatedBodyCount": truncated_body_count + omissions,
+            "droppedEntryCount": dropped_entry_count,
+        });
+        if missed_event_count > 0 {
+            result["missedEventCount"] = json!(missed_event_count);
+        }
+        result["exchanges"] = json!(redacted);
+        result
+    })
+    .await
+    .unwrap_or_else(|_| json!({ "active": false, "tab": tab }))
 }
 
 async fn stop(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
@@ -575,9 +598,13 @@ async fn stop(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
             None => bail_user!("network capture is not active in this tab"),
         }
     };
-    active.stop_events().await;
+    let sub = active.stop_events().await;
     let entries = active.shared.drain("the capture stopped before the request completed").await;
-    json_output(&stop_result(&active, &entries))
+    if let Some(sub) = sub {
+        sub.stop().await;
+    }
+    let result = stop_result(&active, entries).await;
+    json_output(&result)
 }
 
 pub(crate) struct NetworkTool;
@@ -592,8 +619,9 @@ impl Tool for NetworkTool {
                 exchange (method, url, headers, status, bodies; 1000 requests max); cancel discards it. JSON, form \
                 and multipart bodies are returned as text (≤1 MB each, 25 MB per capture); other bodies (HTML, \
                 scripts, CSS, images, ...) are never fetched and only described {mimeType, size, omitted}, since they \
-                can't be checked for credentials. If the tab closes the capture ends and the next stop still returns \
-                what it captured, with endedBecause. Credentials are always replaced with [redacted]: authorization and API-key headers, all \
+                can't be checked for credentials. If the tab closes, or Chrome detaches browse from it and browse \
+                attaches again, the capture ends and the next stop still returns what it captured, with \
+                endedBecause. Credentials are always replaced with [redacted]: authorization and API-key headers, all \
                 cookie values, secret-named query/fragment/JSON/form fields, token-like path segments, and known values \
                 where they reappear in URLs, headers and JSON bodies (inside JSON bodies a value under 16 characters is \
                 matched only if it came from a password or one-time-code field, or from a secret-named URL query or \
@@ -607,7 +635,7 @@ impl Tool for NetworkTool {
                     "urlFilter": { "type": "string", "description": "start: capture only URLs containing this text." },
                     "resourceTypes": { "type": "array", "items": { "type": "string" }, "description": "start: capture only these resource types, e.g. [\"XHR\", \"Fetch\", \"Document\"]." },
                     "methods": { "type": "array", "items": { "type": "string" }, "description": "start: capture only these HTTP methods, e.g. [\"POST\"]." },
-                    "bodies": { "type": "boolean", "description": "start: capture request and response bodies (default true)." },
+                    "bodies": { "type": "boolean", "description": "start: capture request and response bodies (default true; default false on Firefox WebExtension, which is metadata-only unless bodies: true is explicitly passed)." },
                     "maxDurationMs": { "type": "integer", "minimum": 1000, "maximum": 86_400_000, "description": "start: end and discard the capture after this long (default 1800000)." }
                 },
                 "required": ["tab", "action"],
@@ -631,7 +659,11 @@ impl Tool for NetworkTool {
                     _ => {
                         let capture = state::get(&ctx, target_tab(&args)?).await?;
                         let mut network = capture.network.lock().await;
-                        let cancelled = network.active.take().is_some() || network.ended_result.take().is_some();
+                        let active = network.active.take();
+                        let cancelled = active.is_some() || network.ended_result.take().is_some();
+                        if let Some(active) = active {
+                            active.discard().await;
+                        }
                         network.ended = None;
                         json_output(&json!({ "cancelled": cancelled }))
                     }
@@ -694,6 +726,59 @@ mod tests {
         assert!(!error, "{stopped}");
         assert!(started.elapsed() < Duration::from_millis(100), "stop waited {}", started.elapsed().as_millis());
         assert_eq!(stopped["exchanges"][0]["request"]["url"], json!("http://a/hang"), "{stopped}");
+    }
+
+    /// Bodies still being fetched when stop arrives are fetched before `Network.disable`, which discards them.
+    #[tokio::test]
+    async fn stop_fetches_queued_bodies_before_disabling_network() {
+        let cdp = FakeCdp::new();
+        cdp.reply("Network.getResponseBody", json!({ "body": "{\"ok\":true}", "base64Encoded": false }));
+        let ctx = context(cdp.clone(), vec![]);
+        let network = network_tool();
+        assert!(!call(&ctx, network.as_ref(), json!({ "action": "start" })).await.0);
+        let shared = state::get(&ctx, 1).await.unwrap().network.lock().await.active.as_ref().unwrap().shared.clone();
+        let busy = shared.finalizers.acquire_many(MAX_FINALIZERS as u32).await.unwrap();
+        sent(&cdp, "1", "http://a/api");
+        let api = json!({ "status": 200, "statusText": "OK", "headers": { "content-type": "application/json" } });
+        cdp.emit("Network.responseReceived", json!({ "requestId": "1", "response": api }), None);
+        cdp.emit("Network.loadingFinished", json!({ "requestId": "1" }), None);
+        settle().await;
+        let stopping = tokio::spawn({
+            let ctx = ctx.clone();
+            async move { call(&ctx, network_tool().as_ref(), json!({ "action": "stop" })).await }
+        });
+        settle().await;
+        drop(busy);
+        let (error, stopped) = stopping.await.unwrap();
+        assert!(!error, "{stopped}");
+        assert_eq!(stopped["exchanges"][0]["response"]["body"]["text"], json!("{\"ok\":true}"), "{stopped}");
+        let sent = cdp.sent.lock().unwrap();
+        let position = |method: &str| sent.iter().position(|(m, _, _)| m == method).unwrap();
+        assert!(position("Network.getResponseBody") < position("Network.disable"), "{:?}", *sent);
+    }
+
+    /// A start right after cancel keeps capturing: cancel switches the old events off before it returns, so no late
+    /// `Network.disable` from the cancelled capture lands after the new one's `Network.enable`.
+    #[tokio::test]
+    async fn cancel_disables_network_before_returning() {
+        let cdp = FakeCdp::new();
+        let ctx = context(cdp.clone(), vec![]);
+        let network = network_tool();
+        assert!(!call(&ctx, network.as_ref(), json!({ "action": "start" })).await.0);
+        let (error, cancelled) = call(&ctx, network.as_ref(), json!({ "action": "cancel" })).await;
+        assert!(!error, "{cancelled}");
+        assert_eq!(cancelled["cancelled"], json!(true), "{cancelled}");
+        let disabled = |cdp: &FakeCdp| cdp.sent.lock().unwrap().iter().filter(|(m, _, _)| m == "Network.disable").count();
+        assert_eq!(disabled(&cdp), 1, "{:?}", *cdp.sent.lock().unwrap());
+        assert!(!call(&ctx, network.as_ref(), json!({ "action": "start" })).await.0);
+        settle().await;
+        assert_eq!(disabled(&cdp), 1, "{:?}", *cdp.sent.lock().unwrap());
+        sent(&cdp, "1", "http://a/first");
+        cdp.emit("Network.loadingFailed", json!({ "requestId": "1", "errorText": "net::ERR_ABORTED" }), None);
+        settle().await;
+        let (error, stopped) = call(&ctx, network.as_ref(), json!({ "action": "stop" })).await;
+        assert!(!error, "{stopped}");
+        assert_eq!(stopped["exchanges"][0]["request"]["url"], json!("http://a/first"), "{stopped}");
     }
 
     /// A request that starts after the stop must not be part of the result.
@@ -761,5 +846,106 @@ mod tests {
             .expect("the redirect hop");
         assert_eq!(hop["response"]["status"], json!(302), "{stopped}");
         assert!(hop.get("failure").is_none(), "{stopped}");
+    }
+
+    /// Omitting `bodies` preserves None across CaptureDriver so metadata-only drivers (Firefox WebExtension)
+    /// do not capture bodies without explicit `bodies: true`, while explicit `bodies: true` enables capture.
+    #[tokio::test]
+    async fn omitted_bodies_respects_driver_default_while_explicit_opt_in_overrides() {
+        use std::sync::{Arc, Mutex as StdMutex};
+        use browse_core::{
+            Arg, CallOptions, CaptureDriver, ConsoleEvent, DragOutcome, DriverError, DriverResult, Eval, Frame,
+            FrameId, Image, KeyEvent, Modifiers, NavigationId, NetworkEvent, NetworkOptions, NetworkRequest,
+            PageEvent, PointerEvent, PointerStep, Realm, Receiver, RemoteRef, RequestId, Screenshot, Subscription,
+            TabDriver, ToolContext, Viewport, World,
+        };
+        use tokio::sync::{broadcast, mpsc};
+
+        struct MetadataDefaultTab {
+            seen: Arc<StdMutex<Vec<Option<bool>>>>,
+            events: broadcast::Sender<PageEvent>,
+        }
+
+        #[async_trait]
+        impl CaptureDriver for MetadataDefaultTab {
+            fn default_network_bodies(&self) -> bool {
+                false
+            }
+            async fn console(&self) -> DriverResult<Subscription<ConsoleEvent>> {
+                Err(DriverError::Unsupported("console"))
+            }
+            async fn network(&self, opts: NetworkOptions) -> DriverResult<Subscription<NetworkEvent>> {
+                self.seen.lock().unwrap().push(opts.bodies);
+                let (tx, rx) = mpsc::unbounded_channel();
+                let _ = tx.send(NetworkEvent::Request(NetworkRequest {
+                    id: RequestId::from("r1"),
+                    redirect_of: None,
+                    frame: None,
+                    url: "https://example.test/login".into(),
+                    method: "POST".into(),
+                    headers: vec![("Content-Type".into(), "application/x-www-form-urlencoded".into())],
+                    resource_type: "XHR".into(),
+                    post_data: opts.bodies.unwrap_or(false).then(|| "user=a&password=secret".into()),
+                    has_body: opts.bodies.unwrap_or(false),
+                }));
+                let _ = tx.send(NetworkEvent::Finished {
+                    id: RequestId::from("r1"),
+                    body_size: 0,
+                    request_headers: None,
+                    response_headers: None,
+                });
+                Ok(Subscription::new(rx, None, None))
+            }
+            async fn body(&self, _: &RequestId, _: BodyKind) -> DriverResult<Option<Vec<u8>>> {
+                Ok(None)
+            }
+        }
+
+        #[async_trait]
+        impl TabDriver for MetadataDefaultTab {
+            fn events(&self) -> broadcast::Receiver<PageEvent> { self.events.subscribe() }
+            async fn frames(&self) -> DriverResult<Vec<Frame>> { Ok(vec![]) }
+            async fn navigate(&self, _: &str, _: Option<&str>) -> DriverResult<Option<NavigationId>> { Ok(None) }
+            async fn reload(&self, _: bool) -> DriverResult<()> { Ok(()) }
+            async fn traverse_history(&self, _: i32) -> DriverResult<bool> { Ok(false) }
+            async fn evaluate(&self, _: &Realm, _: &str, _: CallOptions) -> Eval { Err(DriverError::Unsupported("eval")) }
+            async fn call(&self, _: &Receiver, _: &str, _: &[Arg], _: CallOptions) -> Eval { Err(DriverError::Unsupported("call")) }
+            async fn release(&self, _: Vec<RemoteRef>) {}
+            async fn adopt(&self, _: &RemoteRef, _: World) -> DriverResult<RemoteRef> { Err(DriverError::Unsupported("adopt")) }
+            async fn frame_element(&self, _: &FrameId) -> DriverResult<RemoteRef> { Err(DriverError::Unsupported("fe")) }
+            async fn content_frame(&self, _: &RemoteRef) -> DriverResult<Option<FrameId>> { Ok(None) }
+            async fn set_files(&self, _: &RemoteRef, _: &[std::path::PathBuf]) -> DriverResult<()> { Ok(()) }
+            async fn pointer(&self, _: PointerEvent) -> DriverResult<()> { Ok(()) }
+            async fn key(&self, _: KeyEvent) -> DriverResult<()> { Ok(()) }
+            async fn insert_text(&self, _: &str) -> DriverResult<()> { Ok(()) }
+            async fn drag(&self, _: (f64, f64), _: (f64, f64), _: &[PointerStep], _: Modifiers) -> DriverResult<DragOutcome> { Ok(DragOutcome::Dropped) }
+            async fn answer_dialog(&self, _: bool, _: Option<&str>) -> DriverResult<()> { Ok(()) }
+            async fn viewport(&self) -> DriverResult<Viewport> { Err(DriverError::Unsupported("vp")) }
+            async fn screenshot(&self, _: Screenshot) -> DriverResult<Image> { Err(DriverError::Unsupported("ss")) }
+            fn capture(&self) -> &dyn CaptureDriver { self }
+        }
+
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let driver: Arc<dyn TabDriver> = Arc::new(MetadataDefaultTab { seen: seen.clone(), events: broadcast::channel(8).0 });
+        let ctx = ToolContext {
+            browser: Arc::new(browse_core::testing::SingleTabBrowser::new(driver)),
+            file_roots: vec![],
+        };
+        let network = network_tool();
+
+        // 1. Omitted `bodies` -> passes None, metadata-only (no request body captured)
+        assert!(!call(&ctx, network.as_ref(), json!({ "action": "start" })).await.0);
+        settle().await;
+        let (err1, out1) = call(&ctx, network.as_ref(), json!({ "action": "stop" })).await;
+        assert!(!err1, "{out1}");
+        assert!(out1["exchanges"][0]["request"].get("body").is_none(), "omitted bodies must stay metadata-only: {out1}");
+
+        // 2. Explicit `bodies: true` -> passes Some(true), captures & redacts form password
+        assert!(!call(&ctx, network.as_ref(), json!({ "action": "start", "bodies": true })).await.0);
+        settle().await;
+        let (err2, out2) = call(&ctx, network.as_ref(), json!({ "action": "stop" })).await;
+        assert!(!err2, "{out2}");
+        assert_eq!(out2["exchanges"][0]["request"]["body"]["text"], json!("user=a&password=[redacted]"));
+        assert_eq!(*seen.lock().unwrap(), vec![None, Some(true)]);
     }
 }

@@ -17,7 +17,7 @@ pub const GLOBAL_FLAGS: &[&str] = &["json", "tab", "output"];
 const PRIMARY: &[&str] = &["url", "text", "value", "expression", "key", "values", "files", "message", "action", "to", "within", "selector"];
 
 pub fn list() -> i32 {
-    for spec in relay::specs(None) {
+    for spec in relay::specs(None, None) {
         let first = spec.description.lines().next().unwrap_or_default();
         let summary = first.split_once(". ").map_or(first, |(sentence, _)| sentence);
         println!("  {:<18} {summary}", spec.name);
@@ -356,7 +356,7 @@ fn parse(spec: &ToolSpec, args: &[String]) -> anyhow::Result<ParseResult> {
 }
 
 pub fn call(name: &str, args: &[String]) -> anyhow::Result<i32> {
-    let specs = relay::specs(None);
+    let specs = relay::cli_specs();
     let Some(spec) = specs.iter().find(|s| s.name == name).or_else(|| specs.iter().find(|s| s.name == name.replace('-', "_"))) else {
         eprintln!("Unknown command or tool: {name}. Run `browse --help`.");
         return Ok(2);

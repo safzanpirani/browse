@@ -3,6 +3,7 @@
 //!   global   @opencode/browse installed globally by npm, bun, pnpm, yarn classic or volta: the npm launcher
 //!            (npm/browse.mjs) runs its platform package's binary, which is this one
 //!   runner   a one-off run that npx, bunx, pnpm dlx or yarn dlx resolves itself
+//!   pacman   an Arch/AUR package (opencode-browse-bin or opencode-browse) at /usr/bin/browse, managed by pacman
 //!   checkout a build in a checkout's cargo target folder
 //!   other    anything else
 //! Each is told apart by where the package that runs this binary lives, as each package manager lays out its global
@@ -21,8 +22,16 @@ pub enum Install {
     Binary(PathBuf),
     Global(Global),
     Runner(Runner),
+    Pacman(Pacman),
     Checkout,
     Other,
+}
+
+/// An Arch/AUR package managed by pacman (for example `opencode-browse-bin` installed at `/usr/bin/browse`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pacman {
+    pub binary: PathBuf,
+    pub package: String,
 }
 
 /// A package runner that resolves @opencode/browse itself on every run.
@@ -114,6 +123,7 @@ impl Install {
             Install::Binary(_) => "binary",
             Install::Global(global) => global.manager.name(),
             Install::Runner(runner) => runner.name(),
+            Install::Pacman(_) => "pacman",
             Install::Checkout => "checkout",
             Install::Other => "other",
         }
@@ -121,14 +131,15 @@ impl Install {
 
     /// The closest install kind extensions before the method field know (binary, npm, npx, checkout, other). Their
     /// update command for `binary` is `browse update`, which updates every global install, so bun, pnpm, yarn and
-    /// volta read as that; their npm command would install a second copy with npm.
+    /// volta read as that; their npm command would install a second copy with npm. Pacman installs don't self-update,
+    /// so they read as `other` (while `method` and `updateCommand` name pacman and its AUR helper command).
     pub fn compatible_name(&self) -> &'static str {
         match self {
             Install::Global(Global { manager: Manager::Npm { .. }, .. }) => "npm",
             Install::Binary(_) | Install::Global(_) => "binary",
             Install::Runner(_) => "npx",
             Install::Checkout => "checkout",
-            Install::Other => "other",
+            Install::Pacman(_) | Install::Other => "other",
         }
     }
 
@@ -141,18 +152,26 @@ impl Install {
         match self {
             Install::Binary(binary) => Some(binary.clone()),
             Install::Global(global) => global.binary(),
+            Install::Pacman(pacman) => Some(pacman.binary.clone()),
             _ => None,
         }
     }
 
+    /// Whether a relay browse started restarts onto a newer build that replaced this install's executable on disk: a
+    /// self-updating install's, or the binary pacman replaces when the package is upgraded (browse never runs pacman).
+    pub fn restarts_onto_new_builds(&self) -> bool {
+        matches!(self, Install::Binary(_) | Install::Global(_) | Install::Pacman(_)) && self.executable().is_some()
+    }
+
     /// The command that updates this install in a terminal for `version`'s channel; for one that can't update, the
-    /// command that switches it to one that can.
+    /// command that switches it to one that can (or updates it via its system package manager).
     pub fn update_command(&self, version: &str, exe: &Path) -> String {
         let tag = dist_tag(version);
         match self {
             Install::Binary(_) => "browse update".into(),
             Install::Global(global) => global.manager.words(tag),
             Install::Runner(runner) => format!("{} install", runner.run(tag)),
+            Install::Pacman(pacman) => format!("yay -Syu {}", pacman.package),
             Install::Checkout => format!("{} update", exe.display()),
             Install::Other => format!("{} install", exe.display()),
         }
@@ -214,6 +233,17 @@ impl Manager {
         }
     }
 
+    /// The same manager with its folder as a plain, not verbatim, Windows path.
+    fn plain(&self) -> Manager {
+        match self {
+            Manager::Npm { prefix } => Manager::Npm { prefix: plain(prefix) },
+            Manager::Bun { root } => Manager::Bun { root: plain(root) },
+            Manager::Pnpm { home } => Manager::Pnpm { home: plain(home) },
+            Manager::Yarn { folder } => Manager::Yarn { folder: plain(folder) },
+            Manager::Volta { home } => Manager::Volta { home: plain(home) },
+        }
+    }
+
     /// The folder it writes to.
     pub fn folder(&self) -> &Path {
         match self {
@@ -254,7 +284,10 @@ impl Global {
     pub fn command(&self, version: &str, registry: Option<&str>) -> Command {
         let spec = format!("{PACKAGE}@{version}");
         let launcher = &self.launcher;
-        match &self.manager {
+        // Package managers get folders without Windows' verbatim prefix: canonicalize adds `\\?\`, and Node's
+        // path handling can't take it (npm's arborist overflows its stack resolving a verbatim --prefix).
+        let manager = self.manager.plain();
+        match &manager {
             Manager::Npm { prefix } => {
                 let mut command = npm_command(launcher.node.as_deref());
                 command.args(["install", "--global", "--prefix"]).arg(prefix).args(["--no-fund", "--no-audit", "--no-update-notifier", &spec]);
@@ -306,6 +339,21 @@ impl Global {
     }
 }
 
+/// `path` without the verbatim prefix `std::fs::canonicalize` gives on Windows: `\\?\C:\x` is `C:\x` and
+/// `\\?\UNC\server\share` is `\\server\share`. Other verbatim forms (`\\?\Volume{..}`) have no plain spelling.
+pub(crate) fn plain(path: &Path) -> PathBuf {
+    let Some(text) = path.to_str() else { return path.to_path_buf() };
+    let Some(rest) = text.strip_prefix(r"\\?\") else { return path.to_path_buf() };
+    let bytes = rest.as_bytes();
+    if bytes.len() > 4 && bytes[..3].eq_ignore_ascii_case(b"UNC") && matches!(bytes[3], b'\\' | b'/') {
+        return PathBuf::from(format!(r"\\{}", &rest[4..]));
+    }
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes.get(2), None | Some(b'\\' | b'/')) {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
 fn exe(name: &str) -> String {
     if cfg!(windows) { format!("{name}.exe") } else { name.into() }
 }
@@ -317,7 +365,7 @@ fn shim(name: &str) -> String {
 
 /// The first candidate that exists, else `fallback` from PATH.
 fn program(candidates: impl IntoIterator<Item = Option<PathBuf>>, fallback: &str) -> PathBuf {
-    candidates.into_iter().flatten().find(|c| c.is_file()).unwrap_or_else(|| PathBuf::from(fallback))
+    candidates.into_iter().flatten().find(|c| c.is_file()).map(|c| plain(&c)).unwrap_or_else(|| PathBuf::from(fallback))
 }
 
 /// `name` beside the node that runs the launcher (corepack's pnpm and yarn shims live there).
@@ -330,10 +378,10 @@ fn run_by_agent(launcher: &Launcher, agent: &str) -> Option<Command> {
     let file = launcher.exec_path.as_ref().filter(|f| launcher.agent() == Some(agent) && f.is_file())?;
     let script = file.extension().is_some_and(|e| e == "js" || e == "cjs" || e == "mjs");
     if !script {
-        return Some(Command::new(file));
+        return Some(Command::new(plain(file)));
     }
-    let mut command = Command::new(launcher.node.as_ref().filter(|n| n.is_file()).map_or_else(|| PathBuf::from("node"), Clone::clone));
-    command.arg(file);
+    let mut command = Command::new(launcher.node.as_ref().filter(|n| n.is_file()).map_or_else(|| PathBuf::from("node"), |n| plain(n)));
+    command.arg(plain(file));
     Some(command)
 }
 
@@ -345,10 +393,10 @@ pub fn npm_command(node: Option<&Path>) -> Command {
     {
         let candidates = [dir.join("node_modules/npm/bin/npm-cli.js"), dir.join("../lib/node_modules/npm/bin/npm-cli.js")];
         if let Some(cli) = candidates.into_iter().find(|c| c.is_file()) {
-            let mut command = Command::new(node);
-            command.arg(cli);
+            let mut command = Command::new(plain(node));
+            command.arg(plain(&cli));
             let path = std::env::var_os("PATH").unwrap_or_default();
-            if let Ok(joined) = std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&path))) {
+            if let Ok(joined) = std::env::join_paths(std::iter::once(plain(dir)).chain(std::env::split_paths(&path))) {
                 command.env("PATH", joined);
             }
             return command;
@@ -392,15 +440,78 @@ fn is_package(package: &Path) -> bool {
 
 /// What kind of install the executable `exe` belongs to; `installed` is the bin folder's executable.
 pub fn detect(exe: &Path, launcher: &Launcher, installed: &Path) -> Install {
+    detect_with_root(exe, launcher, installed, Path::new("/"))
+}
+
+/// Same as `detect`, with an injectable filesystem `root` for pacman/AUR detection (`<root>/usr/bin/browse` and
+/// `<root>/var/lib/pacman/local/opencode-browse-*`).
+pub fn detect_with_root(exe: &Path, launcher: &Launcher, installed: &Path, root: &Path) -> Install {
     let exe = canonical(exe);
+    if let Some(pacman) = pacman_install(&exe, root) {
+        return Install::Pacman(pacman);
+    }
     if installed.is_file() && canonical(installed) == exe {
         return Install::Binary(installed.to_path_buf());
     }
-    if let Some(install) = package_install(&exe, launcher).or_else(|| replaced_package(&exe, launcher)) {
+    if let Some(install) = package_install(&exe, launcher) {
         return install;
     }
     let checkout = exe.ancestors().any(|dir| dir.file_name().is_some_and(|n| n == "target") && dir.parent().is_some_and(|p| p.join("Cargo.toml").is_file()));
     if checkout { Install::Checkout } else { Install::Other }
+}
+
+/// Parses `<pkgname>-<pkgver>-<pkgrel>` from a pacman local DB directory name.
+fn pacman_dir_package(name: &str) -> Option<&str> {
+    let (rest, pkgrel) = name.rsplit_once('-')?;
+    let (pkg, pkgver) = rest.rsplit_once('-')?;
+    if pkg.is_empty() || pkgver.is_empty() || pkgrel.is_empty() {
+        return None;
+    }
+    Some(pkg)
+}
+
+fn is_browse_pacman_package(pkg: &str) -> bool {
+    pkg == "opencode-browse-bin" || pkg == "opencode-browse" || (pkg.starts_with("opencode-browse-") && !pkg.ends_with("-debug"))
+}
+
+/// Returns the pacman package owning `exe` under `root` (`<root>/usr/bin/browse` + a matching entry in
+/// `<root>/var/lib/pacman/local/`), or `None` when `exe` is not managed by pacman.
+pub fn pacman_install(exe: &Path, root: &Path) -> Option<Pacman> {
+    let exe = canonical(exe);
+    let system_bin = root.join("usr").join("bin").join(EXECUTABLE);
+    if canonical(&system_bin) != exe {
+        return None;
+    }
+    let db = root.join("var").join("lib").join("pacman").join("local");
+    let entries = std::fs::read_dir(&db).ok()?;
+    let rel_bin = format!("usr/bin/{EXECUTABLE}");
+    let mut matches: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(pkg) = pacman_dir_package(name).filter(|p| is_browse_pacman_package(p)) else { continue };
+        let files_meta = path.join("files");
+        if files_meta.is_file() {
+            let Ok(text) = std::fs::read_to_string(&files_meta) else { continue };
+            if !text.lines().any(|line| line.trim() == rel_bin) {
+                continue;
+            }
+        }
+        matches.push(pkg.to_owned());
+    }
+    matches.sort_by(|a, b| {
+        let rank = |p: &str| match p {
+            "opencode-browse-bin" => 0,
+            "opencode-browse" => 1,
+            _ => 2,
+        };
+        rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+    });
+    matches.into_iter().next().map(|package| Pacman { binary: exe, package })
 }
 
 /// An install of @opencode/browse whose platform package (`node_modules/@opencode/browse-<target>/bin/`) holds `exe`.
@@ -429,52 +540,6 @@ fn package_install(exe: &Path, launcher: &Launcher) -> Option<Install> {
                 Some(Install::Global(Global { package: entry, platform: platform.clone(), manager: Manager::Pnpm { home }, launcher: launcher.clone() }))
             })
         }),
-    }
-}
-
-/// The platform package of this build (npm/browse.mjs): `browse-<os>-<arch>[-musl]`.
-fn own_platform() -> String {
-    let os = if cfg!(target_os = "macos") { "darwin" } else if cfg!(windows) { "windows" } else { "linux" };
-    let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
-    format!("browse-{os}-{arch}{}", if cfg!(target_env = "musl") { "-musl" } else { "" })
-}
-
-/// A package folder a package manager's update moved aside before deleting it, which a running binary's path keeps
-/// naming: bun renames `node_modules/@opencode/browse-linux-x64` to `node_modules/.old-<hex>`, npm renames a package
-/// to `.<name>-<random>` beside it (`@opencode/.browse-linux-x64-4Vb0GwU6`, or `@opencode/.browse-<random>` with the
-/// platform package nested in it).
-fn moved_aside(exe: &Path) -> bool {
-    exe.ancestors().any(|dir| {
-        let Some(name) = dir.file_name().map(|n| n.to_string_lossy()) else { return false };
-        let bun = named(dir.parent(), "node_modules") && name.strip_prefix(".old-").is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()));
-        let npm = named(dir.parent(), "@opencode") && name.starts_with(".browse");
-        bun || npm
-    })
-}
-
-/// The global install a package manager updated under this running binary. Its update moved the platform package
-/// this binary ran from aside ([moved_aside]) or left it behind (pnpm's previous version in its store, which the
-/// install's link no longer points at), so the path no longer leads to the install; the launcher that ran this
-/// binary (OPENCODE_BROWSER_NPM_LAUNCHER, a stable path) names the live package.
-fn replaced_package(exe: &Path, launcher: &Launcher) -> Option<Install> {
-    if !named(exe.parent(), "bin") || !(moved_aside(exe) || pnpm_store_home(exe).is_some()) {
-        return None;
-    }
-    let package = canonical(launcher.file.as_deref()?).parent()?.parent()?.to_path_buf();
-    if !is_package(&package) {
-        return None;
-    }
-    // bun's rename loses the platform package's name: it is this build's.
-    let platform = exe
-        .ancestors()
-        .filter(|dir| named(dir.parent(), "@opencode"))
-        .filter_map(|dir| dir.file_name()?.to_str())
-        .find(|name| name.starts_with("browse-"))
-        .map_or_else(own_platform, str::to_owned);
-    platform_binary(&package, &platform)?;
-    match classify(&package, platform, launcher) {
-        Install::Global(global) => Some(Install::Global(global)),
-        _ => None,
     }
 }
 
@@ -585,8 +650,8 @@ fn pnpm_globals(home: &Path) -> Vec<PathBuf> {
     found.into_iter().map(|(_, path)| path).collect()
 }
 
-/// This process's install, as found the first time it's asked. It can't change while the process runs, but its path
-/// can stop showing it: a package manager's update moves or leaves behind the files a long-running relay runs from.
+/// This process's install.
+///
 /// The omp fork's builds (a version with `-omp.`) count as checkout builds wherever they sit: the release service and
 /// npm publish upstream's browse, which would replace the fork's features, so a fork build never updates itself, never
 /// checks in and is used where it is.
@@ -594,20 +659,15 @@ pub fn install() -> Install {
     if crate::VERSION.contains("-omp.") {
         return Install::Checkout;
     }
-    static FOUND: std::sync::OnceLock<Install> = std::sync::OnceLock::new();
-    FOUND
-        .get_or_init(|| {
-            let Ok(exe) = crate::relay::current_exe() else { return Install::Other };
-            detect(&exe, &Launcher::from_env(), &crate::relay_api::bin_root().join(EXECUTABLE))
-        })
-        .clone()
+    let Ok(exe) = crate::relay::current_exe() else { return Install::Other };
+    detect(&exe, &Launcher::from_env(), &crate::relay_api::bin_root().join(EXECUTABLE))
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{EXECUTABLE, Global, Install, Launcher, Manager, Runner, detect};
+    use super::{EXECUTABLE, Global, Install, Launcher, Manager, Pacman, Runner, detect, detect_with_root, plain};
 
     const V: &str = "0.1.0";
 
@@ -823,58 +883,6 @@ mod tests {
         assert_eq!(npm.binary(), cfg!(target_os = "linux").then_some(musl));
     }
 
-    /// A running relay's own path after its package manager updated the install under it, as each one leaves it (bun
-    /// and npm move the old folder aside and delete it; pnpm 11 points its link at the new version and leaves the old
-    /// one in its store). The launcher's path still names the install, and its binary is the new one.
-    #[cfg(unix)]
-    #[test]
-    fn finds_the_install_after_an_update_moved_the_running_binary() {
-        let tree = Tree::new("moved-aside");
-        let native = super::own_platform();
-
-        // bun: node_modules/@opencode/<platform> → node_modules/.old-<HEX>, as `bun add -g` did on romulus.
-        let global = "home/.bun/install/global";
-        tree.file(&format!("{global}/package.json"), "{}");
-        let launcher = tree.package(&format!("{global}/node_modules/@opencode/browse"));
-        let fresh = tree.platform(&format!("{global}/node_modules/@opencode/{native}"));
-        let old = tree.platform(&format!("{global}/node_modules/.old-7F238787734E9E6A"));
-        let mut cases = vec![("bun", old, launcher, fresh, "bun", tree.path(&format!("{global}/node_modules/@opencode/browse")))];
-
-        // npm, hoisted: lib/node_modules/@opencode/.<platform>-<random>.
-        let (launcher, fresh, _) = npm(&tree, "hoisted", true);
-        let old = tree.platform(&format!("hoisted/lib/node_modules/@opencode/.{P}-4Vb0GwU6"));
-        cases.push(("npm, hoisted", old, launcher, fresh, "npm", tree.path("hoisted/lib/node_modules/@opencode/browse")));
-        // npm, nested: the whole package moved to @opencode/.browse-<random>, its platform package inside.
-        let (launcher, fresh, _) = npm(&tree, "nested", false);
-        let old = tree.platform(&format!("nested/lib/node_modules/@opencode/.browse-Zx81kQpA/node_modules/@opencode/{P}"));
-        cases.push(("npm, nested", old, launcher, fresh, "npm", tree.path("nested/lib/node_modules/@opencode/browse")));
-
-        // pnpm 11: the install's link moved to 0.2.0; 0.1.0 stays in the store.
-        let links = "pnpm11/store/v11/links/@opencode";
-        let old = tree.platform(&format!("{links}/{P}/{V}/bbb/node_modules/@opencode/{P}"));
-        let package = format!("{links}/browse/0.2.0/ddd/node_modules/@opencode/browse");
-        tree.package(&package);
-        let fresh = tree.platform(&format!("{links}/{P}/0.2.0/eee/node_modules/@opencode/{P}"));
-        tree.link(&format!("{links}/browse/0.2.0/ddd/node_modules/@opencode/{P}"), &format!("../../../../../{P}/0.2.0/eee/node_modules/@opencode/{P}"));
-        tree.link("pnpm11/global/v11/4ab/node_modules/@opencode/browse", "../../../../../store/v11/links/@opencode/browse/0.2.0/ddd/node_modules/@opencode/browse");
-        let launcher = tree.path("pnpm11/global/v11/4ab/node_modules/@opencode/browse/dist/cli.mjs");
-        cases.push(("pnpm 11", old, launcher, fresh, "pnpm", tree.path("pnpm11/global/v11/4ab/node_modules/@opencode/browse")));
-
-        let installed = tree.path("home/.local/bin/browse");
-        for (case, old, launcher, fresh, method, package) in cases {
-            let install = detect(&old, &launched(&launcher), &installed);
-            assert_eq!((install.name(), install.executable().map(|b| std::fs::canonicalize(b).unwrap())), (method, Some(fresh)), "{case}");
-            let Install::Global(global) = &install else { panic!("{case}") };
-            assert_eq!(global.package, package, "{case}");
-            assert!(install.updates_itself(), "{case}");
-            // Without the launcher's word, a moved binary is no install browse can update.
-            assert_eq!(detect(&old, &Launcher::default(), &installed), Install::Other, "{case}");
-        }
-        // A launcher inherited by an unrelated binary still doesn't make it a package's.
-        let (launcher, _, _) = npm(&tree, "other", false);
-        assert_eq!(detect(&tree.file("Downloads/.old-ABCDEF/bin/browse", ""), &launched(&launcher), &installed), Install::Other);
-    }
-
     fn args(command: &std::process::Command) -> Vec<String> {
         command.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
     }
@@ -885,6 +893,60 @@ mod tests {
 
     fn global(manager: Manager, launcher: Launcher) -> Global {
         Global { package: PathBuf::from("/x/@opencode/browse"), platform: P.into(), manager, launcher }
+    }
+
+    #[test]
+    fn plain_strips_windows_verbatim_prefixes() {
+        assert_eq!(plain(Path::new(r"\\?\C:\Users\u\AppData\Roaming\npm")), PathBuf::from(r"C:\Users\u\AppData\Roaming\npm"));
+        assert_eq!(plain(Path::new(r"\\?\c:\Users\u")), PathBuf::from(r"c:\Users\u"));
+        assert_eq!(plain(Path::new(r"\\?\C:/Users/u")), PathBuf::from(r"C:/Users/u"));
+        assert_eq!(plain(Path::new(r"\\?\C:")), PathBuf::from(r"C:"));
+        assert_eq!(plain(Path::new(r"\\?\C:\")), PathBuf::from(r"C:\"));
+        assert_eq!(plain(Path::new(r"\\?\C:foo")), PathBuf::from(r"\\?\C:foo"));
+        assert_eq!(plain(Path::new(r"\\?\1:\foo")), PathBuf::from(r"\\?\1:\foo"));
+        assert_eq!(plain(Path::new(r"\\?\UNC\server\share\npm")), PathBuf::from(r"\\server\share\npm"));
+        assert_eq!(plain(Path::new(r"\\?\unc\server\share\npm")), PathBuf::from(r"\\server\share\npm"));
+        assert_eq!(plain(Path::new(r"\\?\UNC/server/share")), PathBuf::from(r"\\server/share"));
+        assert_eq!(plain(Path::new(r"\\?\UNC\")), PathBuf::from(r"\\?\UNC\"));
+        assert_eq!(plain(Path::new(r"\\?\Volume{1}\npm")), PathBuf::from(r"\\?\Volume{1}\npm"));
+        assert_eq!(plain(Path::new(r"\\?\GLOBALROOT\Device\HarddiskVolume1")), PathBuf::from(r"\\?\GLOBALROOT\Device\HarddiskVolume1"));
+        assert_eq!(plain(Path::new("/usr/local")), PathBuf::from("/usr/local"));
+        assert_eq!(plain(Path::new(r"C:\Users\u\npm")), PathBuf::from(r"C:\Users\u\npm"));
+        assert_eq!(plain(Path::new(r"\\server\share\npm")), PathBuf::from(r"\\server\share\npm"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let raw = Path::new(std::ffi::OsStr::from_bytes(b"\\\\?\\C:\\\xff"));
+            assert_eq!(plain(raw), raw.to_path_buf());
+        }
+    }
+
+    #[test]
+    fn package_managers_get_plain_windows_paths() {
+        let npm = global(Manager::Npm { prefix: r"\\?\C:\Users\u\AppData\Roaming\npm".into() }, Launcher::default());
+        assert_eq!(args(&npm.command("0.2.0", None))[3], r"C:\Users\u\AppData\Roaming\npm");
+
+        let npm_unc = global(Manager::Npm { prefix: r"\\?\UNC\server\share\npm".into() }, Launcher::default());
+        assert_eq!(args(&npm_unc.command("0.2.0", None))[3], r"\\server\share\npm");
+
+        let bun = global(Manager::Bun { root: r"\\?\C:\Users\u\.bun".into() }, Launcher::default());
+        assert_eq!(env(&bun.command("0.2.0", None), "BUN_INSTALL"), Some(PathBuf::from(r"C:\Users\u\.bun")));
+
+        let pnpm = global(Manager::Pnpm { home: r"\\?\C:\Users\u\AppData\Local\pnpm".into() }, Launcher::default());
+        assert_eq!(env(&pnpm.command("0.2.0", None), "PNPM_HOME"), Some(PathBuf::from(r"C:\Users\u\AppData\Local\pnpm")));
+
+        let pnpm_unc = global(Manager::Pnpm { home: r"\\?\UNC\server\share\pnpm".into() }, Launcher::default());
+        let command = pnpm_unc.command("0.2.0", None);
+        let expected_home = PathBuf::from(r"\\server\share\pnpm");
+        assert_eq!(env(&command, "PNPM_HOME"), Some(expected_home.clone()));
+        let path = env(&command, "PATH").unwrap();
+        assert_eq!(std::env::split_paths(&path).take(2).collect::<Vec<_>>(), [expected_home.join("bin"), expected_home]);
+
+        let yarn = global(Manager::Yarn { folder: r"\\?\C:\Users\u\AppData\Local\Yarn\Data\global".into() }, Launcher::default());
+        assert_eq!(args(&yarn.command("0.2.0", None))[4], r"C:\Users\u\AppData\Local\Yarn\Data\global");
+
+        let volta = global(Manager::Volta { home: r"\\?\C:\Users\u\.volta".into() }, Launcher::default());
+        assert_eq!(env(&volta.command("0.2.0", None), "VOLTA_HOME"), Some(PathBuf::from(r"C:\Users\u\.volta")));
     }
 
     #[test]
@@ -904,13 +966,13 @@ mod tests {
         let command = bun(None).command("0.2.0", None);
         assert_eq!(command.get_program(), exe("bun").as_str());
         assert_eq!(args(&command), ["add", "--global", "--no-progress", "@opencode/browse@0.2.0"]);
-        assert_eq!(env(&command, "BUN_INSTALL"), Some(root.clone()));
+        assert_eq!(env(&command, "BUN_INSTALL"), Some(plain(&root)));
         let own = tree.file(&format!(".bun/bin/{}", exe("bun")), "");
-        assert_eq!(bun(None).command("0.2.0", Some("http://r")).get_program(), own.as_os_str());
+        assert_eq!(Path::new(bun(None).command("0.2.0", Some("http://r")).get_program()), plain(&own));
         assert_eq!(args(&bun(None).command("0.2.0", Some("http://r"))).last().unwrap(), "--registry=http://r");
         let ran = tree.file(&format!("opt/bun/{}", exe("bun")), "");
-        assert_eq!(bun(Some(ran.clone())).command("0.2.0", None).get_program(), ran.as_os_str());
-        assert_eq!(bun(Some(tree.path("gone/bun"))).command("0.2.0", None).get_program(), own.as_os_str());
+        assert_eq!(Path::new(bun(Some(ran.clone())).command("0.2.0", None).get_program()), plain(&ran));
+        assert_eq!(Path::new(bun(Some(tree.path("gone/bun"))).command("0.2.0", None).get_program()), plain(&own));
 
         // pnpm: the pnpm that ran the launcher, PNPM_HOME's, corepack's beside node, else PATH; PNPM_HOME and its bin
         // folders on PATH, as pnpm requires.
@@ -920,28 +982,28 @@ mod tests {
         let command = pnpm(Launcher::default()).command("0.2.0", Some("http://r"));
         assert_eq!(command.get_program(), shim("pnpm").as_str());
         assert_eq!(args(&command), ["add", "--global", "@opencode/browse@0.2.0", "--registry=http://r"]);
-        assert_eq!(env(&command, "PNPM_HOME"), Some(home.clone()));
+        assert_eq!(env(&command, "PNPM_HOME"), Some(plain(&home)));
         let path = env(&command, "PATH").unwrap();
-        assert_eq!(std::env::split_paths(&path).take(2).collect::<Vec<_>>(), [home.join("bin"), home.clone()]);
+        assert_eq!(std::env::split_paths(&path).take(2).collect::<Vec<_>>(), [plain(&home).join("bin"), plain(&home)]);
         let corepack = tree.file(&format!("node/bin/{}", shim("pnpm")), "");
         let by_node = Launcher { node: Some(node.clone()), ..Launcher::default() };
-        assert_eq!(pnpm(by_node.clone()).command("0.2.0", None).get_program(), corepack.as_os_str());
+        assert_eq!(Path::new(pnpm(by_node.clone()).command("0.2.0", None).get_program()), plain(&corepack));
         let standalone = tree.file(&format!("pnpm/{}", exe("pnpm")), "");
-        assert_eq!(pnpm(by_node.clone()).command("0.2.0", None).get_program(), standalone.as_os_str());
+        assert_eq!(Path::new(pnpm(by_node.clone()).command("0.2.0", None).get_program()), plain(&standalone));
         let cli = tree.file("pnpm-cli/bin/pnpm.cjs", "");
         let by_pnpm = Launcher { user_agent: Some("pnpm/11.3.0 npm/? node/v22.11.0 linux x64".into()), exec_path: Some(cli.clone()), ..by_node.clone() };
         let command = pnpm(by_pnpm.clone()).command("0.2.0", None);
-        assert_eq!((command.get_program(), args(&command)[0].as_str()), (node.as_os_str(), cli.to_str().unwrap()));
+        assert_eq!((Path::new(command.get_program()), args(&command)[0].as_str()), (plain(&node).as_path(), plain(&cli).to_str().unwrap()));
         // Another package manager's npm_execpath is no pnpm.
         let by_npm = Launcher { user_agent: Some("npm/10.9.0 node/v22.11.0".into()), ..by_pnpm };
-        assert_eq!(pnpm(by_npm).command("0.2.0", None).get_program(), standalone.as_os_str());
+        assert_eq!(Path::new(pnpm(by_npm).command("0.2.0", None).get_program()), plain(&standalone));
 
         // yarn classic: into its global folder.
         let folder = tree.path("home/.config/yarn/global");
         let yarn = global(Manager::Yarn { folder: folder.clone() }, Launcher::default());
         let command = yarn.command("0.2.0", Some("http://r"));
         assert_eq!(command.get_program(), shim("yarn").as_str());
-        assert_eq!(args(&command), ["global", "add", "@opencode/browse@0.2.0", "--global-folder", folder.to_str().unwrap(), "--non-interactive", "--no-progress", "--registry", "http://r"]);
+        assert_eq!(args(&command), ["global", "add", "@opencode/browse@0.2.0", "--global-folder", plain(&folder).to_str().unwrap(), "--non-interactive", "--no-progress", "--registry", "http://r"]);
 
         // volta: VOLTA_HOME's volta.
         let home = tree.path(".volta");
@@ -949,8 +1011,8 @@ mod tests {
         assert_eq!(args(&volta.command("0.2.0", None)), ["install", "@opencode/browse@0.2.0"]);
         assert_eq!(volta.command("0.2.0", None).get_program(), exe("volta").as_str());
         let own = tree.file(&format!(".volta/bin/{}", exe("volta")), "");
-        assert_eq!(volta.command("0.2.0", None).get_program(), own.as_os_str());
-        assert_eq!(env(&volta.command("0.2.0", None), "VOLTA_HOME"), Some(home));
+        assert_eq!(Path::new(volta.command("0.2.0", None).get_program()), plain(&own));
+        assert_eq!(env(&volta.command("0.2.0", None), "VOLTA_HOME"), Some(plain(&home)));
     }
 
     #[test]
@@ -968,6 +1030,7 @@ mod tests {
             (Install::Runner(Runner::Bunx), "bunx", "npx", "bunx @opencode/browse@dev install"),
             (Install::Runner(Runner::PnpmDlx), "pnpm-dlx", "npx", "pnpm dlx @opencode/browse@dev install"),
             (Install::Runner(Runner::YarnDlx), "yarn-dlx", "npx", "yarn dlx @opencode/browse@dev install"),
+            (Install::Pacman(Pacman { binary: "/usr/bin/browse".into(), package: "opencode-browse-bin".into() }), "pacman", "other", "yay -Syu opencode-browse-bin"),
             (Install::Checkout, "checkout", "checkout", "/somewhere/browse update"),
             (Install::Other, "other", "other", "/somewhere/browse install"),
         ];
@@ -976,5 +1039,85 @@ mod tests {
         }
         assert_eq!(Install::Runner(Runner::Npx).update_command("0.2.0", exe), "npx @opencode/browse install");
         assert_eq!(Runner::Bunx.global_words("dev"), "bun add -g @opencode/browse@dev");
+        assert!(!Install::Pacman(Pacman { binary: "/usr/bin/browse".into(), package: "opencode-browse-bin".into() }).updates_itself());
+    }
+
+    #[test]
+    fn detects_pacman_installs_and_ignores_non_arch_usr_bin() {
+        let tree = Tree::new("pacman");
+        let installed = tree.path("home/.local/bin/browse");
+
+        // Arch root with opencode-browse-bin in /var/lib/pacman/local and /usr/bin/browse.
+        let arch = tree.path("arch");
+        let usr_bin = tree.file(&format!("arch/usr/bin/{EXECUTABLE}"), "");
+        std::fs::create_dir_all(tree.path("arch/var/lib/pacman/local/opencode-browse-bin-0.4.0-1")).unwrap();
+        let found = detect_with_root(&usr_bin, &Launcher::default(), &installed, &arch);
+        assert_eq!(found, Install::Pacman(Pacman { binary: usr_bin.clone(), package: "opencode-browse-bin".into() }));
+        assert!(!found.updates_itself());
+        assert_eq!(found.executable(), Some(usr_bin.clone()));
+        assert!(found.restarts_onto_new_builds());
+        assert_eq!(found.name(), "pacman");
+        assert_eq!(found.compatible_name(), "other");
+        assert_eq!(found.update_command("0.4.0", &usr_bin), "yay -Syu opencode-browse-bin");
+
+        // A pacman DB entry with a `files` manifest must list usr/bin/browse; unrelated or debug packages are skipped.
+        let filtered = tree.path("filtered");
+        let filtered_bin = tree.file(&format!("filtered/usr/bin/{EXECUTABLE}"), "");
+        tree.file("filtered/var/lib/pacman/local/opencode-browse-bin-debug-0.4.0-1/files", "%FILES%
+usr/lib/debug/usr/bin/browse.debug
+");
+        tree.file("filtered/var/lib/pacman/local/opencode-browse-docs-0.4.0-1/files", "%FILES%
+usr/share/doc/browse/README.md
+");
+        assert_eq!(detect_with_root(&filtered_bin, &Launcher::default(), &installed, &filtered), Install::Other);
+        tree.file(
+            "filtered/var/lib/pacman/local/opencode-browse-0.4.0-1/files",
+            &format!("%FILES%
+usr/
+usr/bin/
+usr/bin/{EXECUTABLE}
+"),
+        );
+        assert_eq!(
+            detect_with_root(&filtered_bin, &Launcher::default(), &installed, &filtered),
+            Install::Pacman(Pacman { binary: filtered_bin, package: "opencode-browse".into() })
+        );
+
+        // Non-Arch /usr/bin/browse (no pacman local DB) is Install::Other.
+        let debian = tree.path("debian");
+        let debian_bin = tree.file(&format!("debian/usr/bin/{EXECUTABLE}"), "");
+        assert_eq!(detect_with_root(&debian_bin, &Launcher::default(), &installed, &debian), Install::Other);
+
+        // Arch machine with pacman DB, but /usr/bin/browse is NOT owned by an opencode-browse package.
+        let unmanaged = tree.path("unmanaged");
+        let unmanaged_bin = tree.file(&format!("unmanaged/usr/bin/{EXECUTABLE}"), "");
+        std::fs::create_dir_all(tree.path("unmanaged/var/lib/pacman/local/bash-5.2.037-1")).unwrap();
+        assert_eq!(detect_with_root(&unmanaged_bin, &Launcher::default(), &installed, &unmanaged), Install::Other);
+
+        // A separate binary elsewhere on an Arch machine with opencode-browse-bin installed is NOT detected as pacman.
+        let elsewhere = tree.file(&format!("elsewhere/usr/bin/{EXECUTABLE}"), "");
+        assert_eq!(detect_with_root(&elsewhere, &Launcher::default(), &installed, &arch), Install::Other);
+        let home_bin = tree.file(&format!("home/.local/bin/{EXECUTABLE}"), "");
+        assert_eq!(detect_with_root(&home_bin, &Launcher::default(), &home_bin, &arch), Install::Binary(home_bin));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_in_user_bin_to_pacman_binary_stays_pacman() {
+        let tree = Tree::new("pacman-symlink");
+        let arch = tree.path("arch");
+        let usr_bin = tree.file(&format!("arch/usr/bin/{EXECUTABLE}"), "");
+        std::fs::create_dir_all(tree.path("arch/var/lib/pacman/local/opencode-browse-bin-0.4.0-1")).unwrap();
+        let user_bin_rel = format!("home/.local/bin/{EXECUTABLE}");
+        tree.link(&user_bin_rel, usr_bin.to_str().unwrap());
+        let user_bin = tree.path(&user_bin_rel);
+
+        let via_usr = detect_with_root(&usr_bin, &Launcher::default(), &user_bin, &arch);
+        assert_eq!(via_usr, Install::Pacman(Pacman { binary: usr_bin.clone(), package: "opencode-browse-bin".into() }));
+        assert!(!via_usr.updates_itself());
+
+        let via_symlink = detect_with_root(&user_bin, &Launcher::default(), &user_bin, &arch);
+        assert_eq!(via_symlink, Install::Pacman(Pacman { binary: usr_bin, package: "opencode-browse-bin".into() }));
+        assert!(!via_symlink.updates_itself());
     }
 }

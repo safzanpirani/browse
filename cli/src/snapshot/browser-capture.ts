@@ -199,7 +199,8 @@ const captureSnapshotInBrowser = (
       details.push(`${element.options.length} options`)
     }
     if (element instanceof HTMLButtonElement || element instanceof HTMLInputElement || element instanceof HTMLSelectElement || element instanceof HTMLTextAreaElement) {
-      if (element.disabled) details.push("disabled")
+      // :disabled also covers controls disabled by an enclosing <fieldset disabled> (outside its first legend).
+      if (element.matches(":disabled")) details.push("disabled")
     }
     if (element.getAttribute("aria-disabled") === "true" && !details.includes("disabled")) {
       details.push("disabled")
@@ -444,7 +445,14 @@ const captureSnapshotInBrowser = (
     "combobox", "searchbox", "textbox",
     "slider", "spinbutton", "treeitem",
   ])
-  const controlSelector = ["a[href]", "[contenteditable]", ...interactiveTags, ...Array.from(interactiveRoles, (role) => `[role='${role}']`)].join(", ")
+  // contenteditable="false" (mentions and other read-only spans in rich text editors) is not an editing host, so only
+  // the values that turn editing on make an element a control. isContentEditable would also match inherited descendants.
+  const editableSelector = "[contenteditable=''], [contenteditable='true' i], [contenteditable='plaintext-only' i]"
+  const isEditingHost = (element: Element): boolean => {
+    const value = element.getAttribute("contenteditable")?.toLowerCase()
+    return value === "" || value === "true" || value === "plaintext-only"
+  }
+  const controlSelector = ["a[href]", editableSelector, ...interactiveTags, ...Array.from(interactiveRoles, (role) => `[role='${role}']`)].join(", ")
   const extraCandidateTags = new Set(["h1", "h2", "h3", "h4", "h5", "h6", "nav", "p"])
   const extraCandidateRoles = new Set(["heading", "navigation", "alert", "status"])
   const isStructuralElement = (element: Element): boolean => {
@@ -456,7 +464,7 @@ const captureSnapshotInBrowser = (
     const local = element.localName
     if (interactiveTags.has(local)) return true
     if (local === "a" && element.hasAttribute("href")) return true
-    if (element.hasAttribute("contenteditable")) return true
+    if (isEditingHost(element)) return true
     const role = element.getAttribute("role")
     return role !== null && interactiveRoles.has(role)
   }
@@ -465,7 +473,7 @@ const captureSnapshotInBrowser = (
     if (frameTags.has(local)) return true
     if (extraCandidateTags.has(local) || structuralTags.has(local) || interactiveTags.has(local)) return true
     if (local === "a" && element.hasAttribute("href")) return true
-    if (element.hasAttribute("contenteditable")) return true
+    if (isEditingHost(element)) return true
     const role = element.getAttribute("role")
     return role !== null && (extraCandidateRoles.has(role) || structuralRoles.has(role) || interactiveRoles.has(role))
   }
@@ -634,14 +642,18 @@ const captureSnapshotInBrowser = (
   type PendingEntry = BrowserEntry & { readonly interactiveElement?: Element; readonly frameElement?: Element }
   const entries: PendingEntry[] = []
   let truncated = false
-  const add = (entry: PendingEntry): void => {
-    if (entry.depth > settings.depth) return
+  const add = (entry: PendingEntry): boolean => {
+    if (entry.depth > settings.depth) return false
     if (entries.length >= settings.maxCandidates) {
       truncated = true
-      return
+      return false
     }
     entries.push(entry)
+    return true
   }
+  // Elements whose line carries their own text, and the names printed, so the text note counts only what no line shows.
+  const coveringElements = new Set<Element>()
+  const shownNames = new Set<string>()
   const headerSelector = "input, textarea, select, button, [role='searchbox'], [role='combobox'], [role='button'], a[href][aria-label]"
   const headerRoots = autoScopedMain && typeof document.querySelectorAll === "function"
     ? Array.from(document.querySelectorAll("header, [role='banner']")).filter((h) => isVisible(h) && !root.contains?.(h))
@@ -656,7 +668,7 @@ const captureSnapshotInBrowser = (
   let reservedLists = 0
   const scopeNote = (() => {
     // A frame document's notes are discarded, and `within: "body"` would not mean that frame anyway.
-    if (!autoScopedMain || window.top !== window) return undefined
+    if (settings.discardNotes || !autoScopedMain || window.top !== window) return undefined
     const scope = (document.body ?? document.documentElement) as Element | null
     if (!scope) return undefined
     const landmarkSelector = "nav, [role='navigation'], aside, [role='complementary'], [role='search'], [role='region'], form, [role='form'], footer, [role='contentinfo'], search, header, [role='banner']"
@@ -777,6 +789,7 @@ const captureSnapshotInBrowser = (
             const parentKeys = structuralParentKeys(navigation)
             const baseDepth = headingDepth(navigation)
             const count = controls.length
+            coveringElements.add(navigation)
             add({
               depth: baseDepth + parentKeys.length,
               baseDepth,
@@ -793,9 +806,11 @@ const captureSnapshotInBrowser = (
       }
     }
     if (!isVisible(element)) continue
-    const role = roleFor(element)
-    const isHeading = role === "heading"
     const isFrame = frameTags.has(element.localName)
+    // A frame is a frame first: contenteditable or a control role on it must not turn it into an action target and
+    // hide its document from the frame walk.
+    const role = isFrame ? element.localName : roleFor(element)
+    const isHeading = role === "heading"
     // A 1-2px tracking iframe is not worth a line or a document capture; real embeds are larger.
     if (isFrame) {
       const rect = element.getBoundingClientRect()
@@ -812,7 +827,7 @@ const captureSnapshotInBrowser = (
     if (role === "option" && element.querySelector?.("a[href], button")) {
       continue
     }
-    const isInteractive = isInteractiveElement(element)
+    const isInteractive = !isFrame && isInteractiveElement(element)
     const isSafetyText = role === "alert" || role === "status"
     const isParagraph = element.localName === "p"
     const isStructural = isFrame || (!isInteractive && isStructuralElement(element))
@@ -849,7 +864,7 @@ const captureSnapshotInBrowser = (
     const displayName = isFrame ? frameName(element) : isStructural ? structuralName(element, role) : accessibleName(element)
     if (isInteractive && isDuplicateCardLink(element, displayName)) continue
     const identityName = isInteractive ? identityNameFor(element, role) : displayName
-    const isDisabled = ((element as HTMLButtonElement).disabled === true) || element.getAttribute("aria-disabled") === "true"
+    const isDisabled = element.matches(":disabled") || element.getAttribute("aria-disabled") === "true"
     if (isInteractive && isDisabled && !displayName && !element.getAttribute("name") && !isNativeTextControl(element)) continue
     const fallbackName = role === "group" ? "Group"
       : role === "dialog" || role === "alertdialog" ? "Dialog"
@@ -885,7 +900,7 @@ const captureSnapshotInBrowser = (
       const hit = document.elementFromPoint?.(rect.left + rect.width / 2, rect.top + rect.height / 2)
       return hit === element ? undefined : label
     })()
-    add({
+    const added = add({
       depth: baseDepth + parentKeys.length,
       baseDepth,
       ...(isStructural ? { key: structuralKey(element) } : {}),
@@ -912,20 +927,39 @@ const captureSnapshotInBrowser = (
           (role !== "list" || reservedLists++ < Math.max(1, Math.floor(settings.maxItems / 10))),
       }),
     })
+    // The text note is the only reader of this coverage; a child frame's notes are discarded.
+    if (added && displayName && !settings.discardNotes) {
+      shownNames.add(displayName)
+      // Lists, tables, groups and dialogs are named by a label, not by the text inside them.
+      if (!isFrame && (!isStructural || role === "listitem" || role === "row")) coveringElements.add(element)
+      // A control's label text is its name.
+      for (const label of Array.from((element as HTMLInputElement).labels ?? [])) coveringElements.add(label)
+      const rootNode = element.getRootNode() as Document | ShadowRoot
+      for (const id of (element.getAttribute("aria-labelledby") ?? "").split(/\s+/).filter(Boolean)) {
+        const label = rootNode.getElementById?.(id) ?? document.getElementById(id)
+        if (label) coveringElements.add(label)
+      }
+    }
   }
-  const selected: BrowserEntry[] = entries
-    .map((entry, index) => ({ entry, index }))
-    .sort((left, right) => left.entry.priority - right.entry.priority || left.index - right.index)
-    .slice(0, settings.maxItems)
-    .sort((left, right) => left.index - right.index)
-    .map(({ entry: { interactiveElement, frameElement, ...rest } }) => ({
-      ...rest,
-      ...(interactiveElement
-        ? { selector: cssPath(interactiveElement) }
-        : frameElement
-        ? { selector: frameSelector(frameElement), iframe: true }
-        : {}),
-    }))
+  const finish = ({ interactiveElement, frameElement, ...rest }: PendingEntry): BrowserEntry => ({
+    ...rest,
+    ...(interactiveElement
+      ? { selector: cssPath(interactiveElement) }
+      : frameElement
+      ? { selector: frameSelector(frameElement), iframe: true }
+      : {}),
+  })
+  // A find snapshot matches its query over every candidate, in page order, instead of the first maxItems by priority,
+  // which a long page fills before reaching a late match. The caller matches (with a linear-time regex engine, never
+  // the page's), so a match is judged on the line as the snapshot renders it.
+  const selected: BrowserEntry[] = settings.findAll
+    ? entries.map(finish)
+    : entries
+      .map((entry, index) => ({ entry, index }))
+      .sort((left, right) => left.entry.priority - right.entry.priority || left.index - right.index)
+      .slice(0, settings.maxItems)
+      .sort((left, right) => left.index - right.index)
+      .map(({ entry }) => finish(entry))
   const needsSettle = Boolean(
     !settings.rootSelector &&
     typeof MutationObserver !== "undefined" &&
@@ -935,7 +969,83 @@ const captureSnapshotInBrowser = (
       (!selected.some((entry) => Boolean(entry.selector)) && typeof performance !== "undefined" && performance.now() < 2_500)
     ),
   )
-  const notes = [...(rootNote ? [rootNote] : []), ...(scopeNote ? [scopeNote] : [])]
+  // Text in plain divs and spans gets no line. Say how much visible text that leaves out, so a snapshot with no
+  // match for some text isn't read as the page not having it. A truncated or controls-only snapshot already says
+  // it isn't the whole page.
+  const textNote = (() => {
+    if (settings.discardNotes || settings.interactive || truncated || selected.length < entries.length || coveringElements.has(root)) return undefined
+    const skippedTags = new Set(["script", "style", "noscript", "template", "input", "textarea", "select", "svg"])
+    const isInline = (element: Element): boolean => {
+      const display = styleOf(element).display
+      return display.startsWith("inline") || display === "contents"
+    }
+    const blocks = new Map<Element, string[]>()
+    // Candidates come from open shadow roots too, so their text counts as well. Slotted light DOM text is walked once,
+    // in the light DOM, and grouped by where its slot renders it; a slot's fallback is skipped once something is
+    // assigned to it, and a shadow host's light DOM children that aren't slotted aren't rendered at all.
+    const scopes: Array<Element | ShadowRoot> = [root, ...(root.shadowRoot ? [root.shadowRoot] : [])]
+    // The parent across a shadow boundary is the host, and slotted content renders where its slot is.
+    const parentOf = (node: Node): Element | null =>
+      node.parentElement ?? (node.parentNode instanceof ShadowRoot ? node.parentNode.host : null)
+    const flatParentOf = (node: Node): Element | null => (node as Element | Text).assignedSlot ?? parentOf(node)
+    const excluded = (element: Element): boolean => {
+      if (skippedTags.has(element.localName) || coveringElements.has(element)) return true
+      const style = styleOf(element)
+      return (
+        element.hasAttribute("hidden") ||
+        element.getAttribute("aria-hidden") === "true" ||
+        style.display === "none" ||
+        style.visibility === "hidden" ||
+        style.opacity === "0"
+      )
+    }
+    // Slotted text is left out like the slot's shadow ancestors are.
+    const slotShown = (slot: HTMLSlotElement, host: Element): boolean => {
+      for (let element: Element | null = slot; element && element !== host && element !== root; element = flatParentOf(element)) {
+        if (excluded(element)) return false
+      }
+      return true
+    }
+    const filter = {
+      acceptNode(node: Node) {
+        const host = node.parentElement?.shadowRoot ? node.parentElement : undefined
+        const slot = (node as Element | Text).assignedSlot
+        if (host && (!slot || !slotShown(slot, host))) return NodeFilter.FILTER_REJECT
+        if (node instanceof Element) {
+          if (node instanceof HTMLSlotElement && node.assignedNodes().length > 0) return NodeFilter.FILTER_REJECT
+          if (excluded(node)) return NodeFilter.FILTER_REJECT
+          if (node.shadowRoot) scopes.push(node.shadowRoot)
+          return NodeFilter.FILTER_SKIP
+        }
+        return NodeFilter.FILTER_ACCEPT
+      },
+    }
+    for (let index = 0; index < scopes.length; index++) {
+      const walker = document.createTreeWalker(scopes[index]!, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, filter)
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const text = node.textContent ?? ""
+        if (!/[\p{L}\p{N}]/u.test(text)) continue
+        let block = flatParentOf(node)
+        while (block && block !== root && isInline(block)) block = flatParentOf(block)
+        if (!block) continue
+        const parts = blocks.get(block) ?? []
+        parts.push(text)
+        blocks.set(block, parts)
+      }
+    }
+    let count = 0
+    for (const [block, parts] of blocks) {
+      const text = normalize(parts.join(" "))
+      if (!text || shownNames.has(text)) continue
+      // Visually hidden text (a 1px clipped screen reader label) isn't on screen.
+      const rect = block.getBoundingClientRect()
+      if (rect.width < 2 || rect.height < 2) continue
+      count++
+    }
+    if (count === 0) return undefined
+    return `${count} visible text ${count === 1 ? "block is" : "blocks are"} not shown: plain text outside headings, paragraphs and controls (read it with eval and innerText, or a screenshot)`
+  })()
+  const notes = [...(rootNote ? [rootNote] : []), ...(scopeNote ? [scopeNote] : []), ...(textNote ? [textNote] : [])]
   return {
     entries: selected,
     truncated: truncated || selected.length < entries.length,

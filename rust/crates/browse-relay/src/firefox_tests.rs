@@ -8,7 +8,7 @@ pub(crate) struct Scratch(pub(crate) PathBuf);
 
 impl Scratch {
     pub(crate) fn new(name: &str) -> Scratch {
-        let dir = std::env::temp_dir().join(format!("browse-firefox-{name}-{}", crate::util::random_hex(6)));
+        let dir = std::env::temp_dir().join(format!("browse-firefox-{name}-{}", browse_core::rand::random_hex(6)));
         std::fs::create_dir_all(&dir).unwrap();
         Scratch(std::fs::canonicalize(&dir).unwrap())
     }
@@ -108,7 +108,7 @@ fn selection_follows_its_order() {
         other => panic!("{other:?}"),
     }
 
-    let record = RecordedFirefox { app: "firefox".into(), exe: "/x".into(), profile: work.clone(), dedicated: false, headless: false, name: None, prefs_added: true };
+    let record = RecordedFirefox { app: "firefox".into(), exe: "/x".into(), profile: work.clone(), endpoint: None, dedicated: false, headless: false, name: None, prefs_added: true };
     let zen = RecordedFirefox { app: "zen".into(), profile: legacy.clone(), ..record.clone() };
     let recorded = select_profile(AppKind::Firefox, None, &[zen.clone(), record.clone()], all(), &s.0, |_| ProfileState::NotRunning).unwrap();
     assert_eq!((recorded.dir.clone(), recorded.how), (work.clone(), Chosen::Recorded));
@@ -242,8 +242,15 @@ fn state_reads_the_lock_first_then_the_bidi_server_file() {
     let holder = Holder::start(&profile);
     let pid = holder.child.id();
     assert_eq!(state(&profile), ProfileState::RunningNoBidi { pid: Some(pid) });
-    std::fs::write(profile.join("WebDriverBiDiServer.json"), r#"{"ws_host":"127.0.0.1","ws_port":4444}"#).unwrap();
-    assert_eq!(state(&profile), ProfileState::Listening { url: "ws://127.0.0.1:4444/session".into(), pid: Some(pid) });
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_port = dead.local_addr().unwrap().port();
+    drop(dead);
+    std::fs::write(profile.join("WebDriverBiDiServer.json"), format!(r#"{{"ws_host":"127.0.0.1","ws_port":{dead_port}}}"#)).unwrap();
+    assert_eq!(state(&profile), ProfileState::RunningNoBidi { pid: Some(pid) }, "a server file left by an earlier run, its port dead");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::fs::write(profile.join("WebDriverBiDiServer.json"), format!(r#"{{"ws_host":"127.0.0.1","ws_port":{port}}}"#)).unwrap();
+    assert_eq!(state(&profile), ProfileState::Listening { url: format!("ws://127.0.0.1:{port}/session"), pid: Some(pid) });
     assert!(ensure_real_profile_prefs(&profile).is_err(), "prefs.js isn't written while the browser runs");
     holder.release();
     assert_eq!(state(&profile), ProfileState::NotRunning, "the lock went with its holder; the file stayed");
@@ -293,9 +300,19 @@ fn prefs_are_added_once_and_removed_cleanly() {
     assert!(remove_browse_prefs(&profile).unwrap());
     assert_eq!(std::fs::read_to_string(profile.join("prefs.js")).unwrap(), "user_pref(\"x\", 1);\n");
 
-    // A profile that sets the pref itself is left as it is.
-    std::fs::write(profile.join("prefs.js"), "user_pref(\"remote.prefs.recommended\", true);\n").unwrap();
+    // A profile that turns the pref off already is left as it is.
+    std::fs::write(profile.join("prefs.js"), "user_pref(\"remote.prefs.recommended\", false);\n").unwrap();
     assert!(!ensure_real_profile_prefs(&profile).unwrap());
+
+    // One that turns Firefox's recommended prefs on gets browse's line after its own (the last line wins), once.
+    std::fs::write(profile.join("prefs.js"), "user_pref(\"remote.prefs.recommended\", true);\nuser_pref(\"x\", 1);\n").unwrap();
+    assert!(ensure_real_profile_prefs(&profile).unwrap());
+    let text = std::fs::read_to_string(profile.join("prefs.js")).unwrap();
+    assert!(text.starts_with("user_pref(\"remote.prefs.recommended\", true);\nuser_pref(\"x\", 1);\n"), "{text}");
+    assert!(text.ends_with("user_pref(\"remote.prefs.recommended\", false);\n"), "{text}");
+    assert_eq!(text.matches("remote.prefs.recommended").count(), 2);
+    assert!(!ensure_real_profile_prefs(&profile).unwrap(), "idempotent once browse's line is last");
+    assert_eq!(std::fs::read_to_string(profile.join("prefs.js")).unwrap().matches("remote.prefs.recommended").count(), 2);
 
     let restores = mkdir(&s.0.join("restores"));
     std::fs::write(restores.join("prefs.js"), "user_pref(\"browser.startup.page\", 3);\n").unwrap();
@@ -357,7 +374,7 @@ fn recorded_profiles_round_trip() {
     let s = Scratch::new("recorded");
     let paths = Paths::rooted(s.0.clone());
     assert!(read_recorded(&paths).is_empty());
-    let one = RecordedFirefox { app: "firefox".into(), exe: "/x/firefox".into(), profile: s.0.join("a"), dedicated: false, headless: false, name: Some("Firefox".into()), prefs_added: true };
+    let one = RecordedFirefox { app: "firefox".into(), exe: "/x/firefox".into(), profile: s.0.join("a"), endpoint: None, dedicated: false, headless: false, name: Some("Firefox".into()), prefs_added: true };
     let two = RecordedFirefox { app: "zen".into(), profile: s.0.join("b"), dedicated: true, headless: true, prefs_added: false, name: None, ..one.clone() };
     record(&paths, one.clone()).unwrap();
     record(&paths, two.clone()).unwrap();
@@ -371,6 +388,28 @@ fn recorded_profiles_round_trip() {
     assert!(!recorded_path(&paths).exists(), "the last one removes the file");
     assert_eq!(dedicated_profile(&paths, AppKind::Zen), s.0.join("profiles/zen"));
     assert_eq!(driver_key(Path::new("/p/x")), "driver:bidi:/p/x");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let url = format!("ws://127.0.0.1:{port}/session");
+    assert!(live_endpoint(&url));
+    assert!(!live_endpoint("ws://example.com:4444/session"));
+    let app_only = RecordedFirefox {
+        app: "firefox".into(),
+        exe: "/Applications/Firefox.app".into(),
+        profile: PathBuf::new(),
+        endpoint: Some(url.clone()),
+        dedicated: false,
+        headless: false,
+        name: Some("Firefox".into()),
+        prefs_added: false,
+    };
+    assert_eq!(app_only.driver_key(), "driver:bidi:app:firefox");
+    record(&paths, app_only.clone()).unwrap();
+    assert_eq!(read_recorded(&paths), std::slice::from_ref(&app_only));
+    assert_eq!(forget_key(&paths, &app_only.driver_key()).unwrap(), Some(app_only));
+    drop(listener);
+    assert!(!live_endpoint(&url));
 }
 
 #[test]
@@ -386,7 +425,7 @@ fn the_next_step_hint_names_firefox_only_when_it_is_installed() {
     assert_eq!(next_step_hint(Some(&discovery), &[], &[]).unwrap(), " Or run `browse firefox` to connect Firefox.");
     discovery.app_dirs.clear();
     let profile = mkdir(&s.0.join("p"));
-    let recorded = [RecordedFirefox { app: "firefox".into(), exe: "/x".into(), profile, dedicated: false, headless: false, name: None, prefs_added: false }];
+    let recorded = [RecordedFirefox { app: "firefox".into(), exe: "/x".into(), profile, endpoint: None, dedicated: false, headless: false, name: None, prefs_added: false }];
     assert_eq!(next_step_hint(Some(&discovery), &recorded, &[]), None, "a recorded profile that isn't running needs nothing");
 }
 
@@ -395,11 +434,13 @@ fn the_next_step_hint_names_firefox_only_when_it_is_installed() {
 fn the_next_step_hint_says_what_a_recorded_profile_needs() {
     let s = Scratch::new("hint-running");
     let profile = mkdir(&s.0.join("p"));
-    let recorded = [RecordedFirefox { app: "zen".into(), exe: "/x".into(), profile: profile.clone(), dedicated: false, headless: false, name: None, prefs_added: false }];
+    let recorded = [RecordedFirefox { app: "zen".into(), exe: "/x".into(), profile: profile.clone(), endpoint: None, dedicated: false, headless: false, name: None, prefs_added: false }];
     let holder = Holder::start(&profile);
     let hint = next_step_hint(None, &recorded, &[]).unwrap();
     assert!(hint.contains("Zen is open without remote control") && hint.contains("--relaunch") && hint.contains("--dedicated"), "{hint}");
-    std::fs::write(profile.join("WebDriverBiDiServer.json"), r#"{"ws_host":"127.0.0.1","ws_port":4444}"#).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::fs::write(profile.join("WebDriverBiDiServer.json"), format!(r#"{{"ws_host":"127.0.0.1","ws_port":{port}}}"#)).unwrap();
     assert_eq!(next_step_hint(None, &recorded, &[]), None);
     let hint = next_step_hint(None, &recorded, &[driver_key(&profile)]).unwrap();
     assert!(hint.contains("another WebDriver BiDi client"), "{hint}");

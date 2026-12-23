@@ -26,11 +26,28 @@ use crate::pairing::{self, Transcript};
 use crate::protocol::{self, EVENT_METHODS, EXTENSION_PROTOCOL_VERSION, MIN_EXTENSION_PROTOCOL_VERSION};
 use crate::relay::Relay;
 use crate::rlog;
-use crate::util::{b64url, random_bytes, secrets_equal, str_field};
+use browse_core::rand::{b64url, random_bytes};
+use crate::protocol::str_field;
+use crate::secrets::secrets_equal;
 
 pub const MAX_PRE_AUTH_BYTES: usize = 64 * 1024;
 pub const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 pub const UNPAIRED_PRESENCE_TTL: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    Chromium,
+    FirefoxWebExt,
+}
+
+impl Route {
+    pub fn path(self) -> &'static str {
+        match self {
+            Route::Chromium => protocol::EXTENSION_ROUTE,
+            Route::FirefoxWebExt => protocol::FIREFOX_EXTENSION_ROUTE,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -71,6 +88,7 @@ struct Handshake {
     relay: Arc<Relay>,
     peer: SocketAddr,
     origin: Option<String>,
+    route: Route,
     challenge: Option<Challenge>,
     out: mpsc::UnboundedSender<Message>,
 }
@@ -165,6 +183,9 @@ impl Handshake {
             Some("legacy") => Mode::Legacy,
             _ => Mode::Old,
         };
+        if self.route == Route::FirefoxWebExt && matches!(mode, Mode::Legacy | Mode::Old) {
+            return close(4002, "Unsupported pairing mode");
+        }
         let key = str_field(params, "profileId").map(str::to_string);
         let valid_key = key.as_deref().is_some_and(|k| (1..=64).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
         if mode != Mode::Old && !valid_key {
@@ -188,9 +209,10 @@ impl Handshake {
                 let Some(token) = pairing::browser_token(paths, &challenge.key) else {
                     return self.refuse("not paired", mode, "Not paired: run `pair` on the relay's computer and enter the code");
                 };
-                let proof = pairing::pairing_proof(&token, "relay", port, &relay_nonce, &extension_nonce);
+                let route = self.route.path();
+                let proof = pairing::pairing_proof_for(&token, "relay", port, route, &relay_nonce, &extension_nonce);
                 self.send(json!({ "method": "auth.challenge", "params": { "nonce": relay_nonce, "proof": proof, "protocol": protocol } }));
-                challenge.expected = Some(pairing::pairing_proof(&token, "extension", port, &extension_nonce, &relay_nonce));
+                challenge.expected = Some(pairing::pairing_proof_for(&token, "extension", port, route, &extension_nonce, &relay_nonce));
             }
             Mode::Old => {
                 let Some(code) = pairing::legacy_pairing_code(paths) else {
@@ -231,11 +253,12 @@ impl Handshake {
         let challenge = self.challenge.as_mut().expect("a code challenge is pending");
         let (secret, transcript) = challenge.code.take().expect("checked by the caller");
         let proof = (message["method"] == "auth.code").then(|| str_field(&message["params"], "proof")).flatten();
+        let route = self.route.path();
         let found = proof.and_then(|proof| {
             pairing::pending_code_keys(&paths)
                 .into_iter()
                 .map(|key| {
-                    let session = pairing::pairing_session_key(&key, &secret, &transcript);
+                    let session = pairing::pairing_session_key_for(&key, &secret, &transcript, route);
                     (key, session)
                 })
                 .find(|(_, session)| secrets_equal(&pairing::session_proof(session, "extension"), Some(proof)))
@@ -246,20 +269,33 @@ impl Handshake {
             rlog!("extension.rejected", reason = "wrong pairing code", exhausted = exhausted, profile = self.profile_name());
             return close(4006, if exhausted { "Too many wrong codes: run `pair` for a new one" } else { "Pairing failed: that code is wrong, used or expired" });
         };
-        let receipt = pairing::consume_pairing_code(&paths, &code_key);
+        let receipt = match pairing::consume_pairing_code(&paths, &code_key) {
+            Ok(receipt) => receipt,
+            Err(pairing::ConsumeCodeError::Absent) => {
+                self.refused();
+                rlog!("extension.rejected", reason = "pairing code already used or expired", profile = self.profile_name());
+                return close(4006, "Pairing failed: that code is wrong, used or expired");
+            }
+            Err(pairing::ConsumeCodeError::Io(e)) => {
+                rlog!("extension.error", reason = "pairing code persistence failed", error = e.to_string());
+                return close(1011, format!("Could not consume pairing code: {e}"));
+            }
+        };
         let challenge = self.challenge.as_mut().expect("still pending");
-        let token = pairing::issue_browser_token(&paths, &challenge.key, None, receipt).map_err(|e| Closing(1011, format!("Could not store the token: {e}")))?;
+        let driver = (self.route == Route::FirefoxWebExt).then_some("firefox-webext");
+        let token = pairing::issue_browser_token_for_driver(&paths, &challenge.key, None, receipt, driver).map_err(|e| Closing(1011, format!("Could not store the token: {e}")))?;
         rlog!("extension.paired", profile = str_field(&challenge.hello["params"], "profileName"));
         let wrapped = pairing::wrap_token(&session, &token);
         let proof = pairing::session_proof(&session, "relay");
-        challenge.expected = Some(pairing::pairing_proof(&token, "extension", transcript.port, &challenge.extension_nonce, &challenge.relay_nonce));
+        challenge.expected = Some(pairing::pairing_proof_for(&token, "extension", transcript.port, route, &challenge.extension_nonce, &challenge.relay_nonce));
         self.send(json!({ "method": "auth.token", "params": { "proof": proof, "wrapped": wrapped } }));
         Ok(())
     }
 
     /// `computer`: the name of the computer the browser runs on, and whether it is only its address. `brand`: what the
-    /// relay makes of the browser the hello names (`local_brand`).
-    fn accept(&self, hello: &Value, key: String, computer: (String, bool), brand: Brand) -> Arc<Link> {
+    /// relay makes of the browser the hello names (`local_brand`). `profile`: the name of its profile on this computer,
+    /// when the user turned on the Labs feature (`local_profile`).
+    fn accept(&self, hello: &Value, key: String, computer: (String, bool), brand: Brand, profile: Option<String>) -> Arc<Link> {
         let relay = &self.relay;
         let params = &hello["params"];
         let local = crate::origins::is_local_peer(&self.peer);
@@ -267,7 +303,11 @@ impl Handshake {
         let said = str_field(params, "browser").map(str::trim).filter(|b| !b.is_empty()).unwrap_or("Browser");
         let previous = relay.st().known.get(&key).map(|known| known.name.clone());
         let browser = browser_label(&brand, said, previous.as_deref(), &computer.0);
-        let (name, fallback) = if named.is_empty() { (format!("{browser} on {}", computer.0), computer.1) } else { (named, false) };
+        let (name, fallback) = match (named.is_empty(), profile) {
+            (false, _) => (named, false),
+            (true, Some(profile)) => (profile_label(browser, &profile), false),
+            (true, None) => (format!("{browser} on {}", computer.0), computer.1),
+        };
         let capabilities: HashSet<String> = params["capabilities"]
             .as_array()
             .map(|list| list.iter().filter_map(Value::as_str).filter(|c| c.len() <= 64).map(str::to_string).collect())
@@ -296,8 +336,9 @@ impl Handshake {
             (link, replaced)
         };
         if let Some(replaced) = replaced {
-            replaced.close(4001, "Extension replaced");
+            // Its tabs go before its socket's loop wakes, so that loop can't race this into link_closed.
             relay.link_closed(&replaced, "Extension replaced");
+            replaced.close(4001, "Extension replaced");
         }
         relay.st().links.push(link.clone());
         rlog!(
@@ -309,14 +350,12 @@ impl Handshake {
             protocol = link.protocol.version,
             generation = link.generation,
         );
-        pairing::touch_browser_pairing(&relay.paths, &key, &link.id, &link.name);
-        relay.browsers_changed();
         link
     }
 }
 
-/// Serves one extension WebSocket until it closes.
-pub async fn run<S>(relay: Arc<Relay>, ws: WebSocketStream<S>, peer: SocketAddr, origin: Option<String>)
+/// Serves one extension WebSocket on `route` until it closes (or hands off to `FfExtTransport`).
+pub async fn run<S>(relay: Arc<Relay>, ws: WebSocketStream<S>, peer: SocketAddr, origin: Option<String>, route: Route)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -325,14 +364,15 @@ where
     let writer = tokio::spawn(async move {
         while let Some(message) = outgoing.recv().await {
             let closing = matches!(message, Message::Close(_));
-            if sink.send(message).await.is_err() || closing {
+            let sent = tokio::time::timeout(Duration::from_secs(2), sink.send(message)).await;
+            if !matches!(sent, Ok(Ok(()))) || closing {
                 break;
             }
         }
-        let _ = sink.close().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), sink.close()).await;
     });
     let mut lookup = Some(tokio::spawn(computer_name(peer)));
-    let mut handshake = Handshake { relay: relay.clone(), peer, origin, challenge: None, out: out.clone() };
+    let mut handshake = Handshake { relay: relay.clone(), peer, origin, route, challenge: None, out: out.clone() };
     let mut link: Option<Arc<Link>> = None;
     let deadline = tokio::time::sleep(PRE_AUTH_TIMEOUT);
     tokio::pin!(deadline);
@@ -350,6 +390,10 @@ where
             }
             _ = &mut stopped => {
                 let _ = out.send(close_frame(1001, "Relay closed"));
+                break;
+            }
+            _ = async { link.as_ref().expect("checked").closing.notified().await }, if link.is_some() => {
+                close_reason = "closed by the relay".into();
                 break;
             }
         };
@@ -376,8 +420,30 @@ where
                             Some(lookup) => lookup.await.unwrap_or_else(|_| (peer.ip().to_string(), true)),
                             None => (peer.ip().to_string(), true),
                         };
+                        if route == Route::FirefoxWebExt {
+                            let params = &hello["params"];
+                            let named: String = str_field(params, "name").map(str::trim).unwrap_or("").chars().take(60).collect();
+                            let said = str_field(params, "browser").map(str::trim).filter(|b| !b.is_empty()).unwrap_or("Firefox");
+                            let name = if named.is_empty() { format!("{said} on {}", computer.0) } else { named };
+                            let local = crate::origins::is_local_peer(&peer);
+                            drop(handshake);
+                            let transport = browse_ffext::FfExtTransport::from_split(out, stream, writer);
+                            if let Err(err) = crate::ffext::register(&relay, transport.clone(), &hello, key, name, local).await {
+                                rlog!("extension.rejected", reason = err.to_string());
+                                transport.close(1011, &err.to_string());
+                            }
+                            return;
+                        }
                         let brand = local_brand(&relay, &peer, &hello).await;
-                        link = Some(handshake.accept(&hello, key, computer, brand));
+                        let profile = local_profile(&relay, &peer, &hello).await;
+                        let accepted = handshake.accept(&hello, key.clone(), computer, brand, profile);
+                        let paths = relay.paths.clone();
+                        let id = accepted.id.clone();
+                        let name = accepted.name.clone();
+                        link = Some(accepted);
+                        // File sync (FlushFileBuffers on Windows) runs off the async worker thread.
+                        let _ = tokio::task::spawn_blocking(move || pairing::touch_browser_pairing(&paths, &key, &id, &name)).await;
+                        relay.browsers_changed();
                     }
                     Err(Closing(code, reason)) => {
                         let _ = out.send(close_frame(code, &reason));
@@ -424,10 +490,10 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_millis(1500);
 /// else the address, flagged as a fallback.
 async fn computer_name(peer: SocketAddr) -> (String, bool) {
     if crate::origins::is_local_peer(&peer) {
-        return (crate::util::short_hostname(), false);
+        return (crate::host::short_hostname(), false);
     }
     let ip = peer.ip().to_canonical();
-    let lookup = tokio::task::spawn_blocking(move || crate::util::reverse_lookup(ip));
+    let lookup = tokio::task::spawn_blocking(move || crate::host::reverse_lookup(ip));
     match tokio::time::timeout(LOOKUP_TIMEOUT, lookup).await {
         Ok(Ok(Some(host))) => match host.trim_end_matches('.').split('.').next().filter(|s| !s.is_empty()) {
             Some(short) => (short.to_string(), false),
@@ -481,6 +547,41 @@ pub(crate) fn helium_among(installed: &[String]) -> Brand {
     if installed.iter().all(|name| name == "Helium" || OWN_BRAND.contains(&name.as_str())) { Brand::Is("Helium".into()) } else { Brand::Unsure }
 }
 
+/// The Labs feature that names a local browser after its profile; the extension says in its hello that it's on.
+pub(crate) const PROFILE_NAMES_LAB: &str = "profileNames";
+
+/// For a browser on this computer with no name of its own, and the Labs feature on: the name of its profile ("Work"),
+/// found by the browse key the hello carries. None when it can't be found in time, and the usual name applies.
+pub(crate) async fn local_profile(relay: &Relay, peer: &SocketAddr, hello: &Value) -> Option<String> {
+    let params = &hello["params"];
+    let named = str_field(params, "name").is_some_and(|name| !name.trim().is_empty());
+    let on = params["labs"][PROFILE_NAMES_LAB].as_str() == Some("on");
+    if named || !on || !crate::origins::is_local_peer(peer) {
+        return None;
+    }
+    let key = str_field(params, "profileId")?.to_string();
+    let lookup = relay.profile_names.clone()?;
+    match tokio::time::timeout(LOOKUP_TIMEOUT, tokio::task::spawn_blocking(move || lookup(&key))).await {
+        Ok(Ok(Some(profile))) => {
+            let profile: String = profile.chars().filter(|c| !c.is_control()).collect::<String>().trim().chars().take(40).collect();
+            (!profile.is_empty()).then_some(profile)
+        }
+        Ok(Ok(None)) => {
+            rlog!("extension.profile_not_found");
+            None
+        }
+        _ => {
+            rlog!("extension.profile_lookup_failed");
+            None
+        }
+    }
+}
+
+/// "Chrome – Work": a local browser named after its profile.
+pub(crate) fn profile_label(browser: &str, profile: &str) -> String {
+    format!("{browser} – {profile}")
+}
+
 /// The browser half of "<browser> on <computer>": `previous` is the name this browser's key already has.
 pub(crate) fn browser_label<'a>(brand: &'a Brand, hello: &'a str, previous: Option<&str>, computer: &str) -> &'a str {
     match brand {
@@ -493,4 +594,45 @@ pub(crate) fn browser_label<'a>(brand: &'a Brand, hello: &'a str, previous: Opti
 
 fn close_frame(code: u16, reason: &str) -> Message {
     Message::Close(Some(CloseFrame { code: CloseCode::from(code), reason: reason.to_string().into() }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{local_profile, profile_label};
+    use crate::paths::Paths;
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn only_a_local_unnamed_hello_with_the_lab_on_is_named_after_its_profile() {
+        let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-profile-{}", browse_core::rand::random_hex(6))));
+        let relay = crate::relay::Relay::new(crate::relay::RelayConfig {
+            paths: paths.clone(),
+            configured_port: 0,
+            port: 0,
+            host: "127.0.0.1".into(),
+            version: "0".into(),
+            build_id: String::new(),
+            auto_update: None,
+            firefox: None,
+            installed: None,
+            profile_names: Some(Arc::new(|key: &str| (key == "key-work").then(|| " Work\n".to_string()))),
+        })
+        .unwrap();
+        let local: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let remote: std::net::SocketAddr = "192.0.2.1:1".parse().unwrap();
+        let hello = |extra: Value| {
+            let mut params = json!({ "browser": "Chrome", "profileId": "key-work", "labs": { "profileNames": "on" } });
+            params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            json!({ "method": "hello", "params": params })
+        };
+        assert_eq!(local_profile(&relay, &local, &hello(json!({}))).await.as_deref(), Some("Work"));
+        assert_eq!(local_profile(&relay, &local, &hello(json!({ "labs": {} }))).await, None, "the lab is off");
+        assert_eq!(local_profile(&relay, &local, &hello(json!({ "name": "Mine" }))).await, None, "its own name");
+        assert_eq!(local_profile(&relay, &remote, &hello(json!({}))).await, None, "another computer");
+        assert_eq!(local_profile(&relay, &local, &hello(json!({ "profileId": "other" }))).await, None, "not found");
+        assert_eq!(profile_label("Chrome", "Work"), "Chrome – Work");
+        assert_eq!(relay.st().identify(&paths, "k", &profile_label("Chrome", "Work"), false).0, "chrome-work");
+        let _ = std::fs::remove_dir_all(&paths.data);
+    }
 }

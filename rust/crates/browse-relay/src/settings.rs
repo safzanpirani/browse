@@ -6,8 +6,26 @@ use serde_json::{Map, Value, json};
 pub const AGENT_KEYS: [&str; 7] = ["window", "grouping", "groupCollapse", "idleMinutes", "humanInput", "muteTabs", "handoffNotifications"];
 
 /// Labs features: off unless the user turns them on in the extension's options page (the `labs` of its `settings`
-/// event). Their tools are left out of tool lists, and refuse, while off in every connected browser.
-pub const LABS: [&str; 1] = ["pdf"];
+/// event). Their tools are left out of tool lists, and refuse, while off in every connected browser. `staleSnapshot`
+/// has no tool or argument: with it on, a page tool that refuses a stale ref also returns a fresh snapshot.
+pub const LABS: [&str; 5] = ["pdf", "hold", "staleSnapshot", "restrictTabs", "inputFrame"];
+
+/// Labs features that add an argument to a tool rather than a tool: (tool, argument, lab). Tool lists leave the
+/// argument out while the lab is off in every connected browser, and the tool refuses it.
+pub const LAB_ARGS: [(&str, &str, &str); 7] = [
+    ("click", "hold", "hold"),
+    ("click", "frame", "inputFrame"),
+    ("fill", "frame", "inputFrame"),
+    ("type", "frame", "inputFrame"),
+    ("press", "frame", "inputFrame"),
+    ("select", "frame", "inputFrame"),
+    ("hover", "frame", "inputFrame"),
+];
+
+/// Labs features that add an `action` to a tool: (tool, action, lab). Tool lists leave the action out of the enum, and
+/// the tool description's paragraph that starts with it, while the lab is off in every connected browser; the tool
+/// refuses it.
+pub const LAB_ACTIONS: [(&str, &str, &str); 1] = [("tabs", "restrict", "restrictTabs")];
 
 pub struct Spec {
     pub label: &'static str,
@@ -153,6 +171,12 @@ pub fn to_extension(changes: &[(String, String)]) -> Value {
 
 fn lookup<'a>(settings: &'a [(String, String)], key: &str) -> &'a str {
     settings.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str()).unwrap_or("")
+}
+
+/// Idle timeout parsed from canonical settings (`"never"` / `0` -> `None`).
+pub fn idle_ttl(stored: &[(String, String)]) -> Option<std::time::Duration> {
+    let minutes = lookup(stored, "idleMinutes").parse::<u64>().ok()?;
+    (minutes > 0).then(|| std::time::Duration::from_secs(minutes.saturating_mul(60)))
 }
 
 pub fn report(stored: &[(String, String)]) -> Value {

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use browse_cdp::{Cdp, CdpError, CdpEvent};
-use browse_core::{Browser, HandoffResult, TabDriver, TabId, TabInfo, TabOptions, TabState, ToolContext};
+use browse_core::{TabDriver, ToolContext};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
@@ -15,6 +15,7 @@ pub(crate) struct FakeCdp {
     events: Mutex<Option<broadcast::Sender<CdpEvent>>>,
     pub sent: Mutex<Vec<(String, Value, Option<String>)>>,
     pub replies: Mutex<HashMap<String, Value>>,
+    pub errors: Mutex<HashMap<String, CdpError>>,
 }
 
 impl FakeCdp {
@@ -51,6 +52,9 @@ impl Cdp for FakeCdp {
         if self.events.lock().unwrap().is_none() {
             return Err(CdpError::TargetClosed);
         }
+        if let Some(error) = self.errors.lock().unwrap().remove(method) {
+            return Err(error);
+        }
         Ok(self.replies.lock().unwrap().get(method).cloned().unwrap_or_else(|| json!({})))
     }
 
@@ -62,44 +66,6 @@ impl Cdp for FakeCdp {
     }
 }
 
-pub(crate) struct FakeBrowser {
-    driver: Arc<dyn TabDriver>,
-    state: Arc<TabState>,
-    labs: bool,
-}
-
-#[async_trait]
-impl Browser for FakeBrowser {
-    async fn open_tab(&self, _: Option<&str>, _: &TabOptions) -> anyhow::Result<TabInfo> {
-        anyhow::bail!("not in tests")
-    }
-    async fn tabs(&self) -> anyhow::Result<Vec<TabInfo>> {
-        Ok(vec![tab()])
-    }
-    async fn close_tab(&self, _: TabId) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn tab_driver(&self, _: TabId) -> anyhow::Result<Arc<dyn TabDriver>> {
-        Ok(self.driver.clone())
-    }
-    async fn state(&self, _: TabId) -> anyhow::Result<Arc<TabState>> {
-        Ok(self.state.clone())
-    }
-    async fn handoff(&self, _: TabId, _: &str) -> anyhow::Result<HandoffResult> {
-        anyhow::bail!("not in tests")
-    }
-    async fn read_only(&self, _: TabId) -> bool {
-        false
-    }
-    async fn lab_enabled(&self, _: TabId, _: &str) -> bool {
-        self.labs
-    }
-}
-
-fn tab() -> TabInfo {
-    TabInfo { tab: 1, url: String::new(), title: String::new(), lent: false, opener: None, chosen: None, last_used: None, busy: false, handoff: None, options: TabOptions::default() }
-}
-
 pub(crate) fn context(cdp: Arc<FakeCdp>, roots: Vec<std::path::PathBuf>) -> ToolContext {
     context_with_labs(cdp, roots, false)
 }
@@ -107,7 +73,10 @@ pub(crate) fn context(cdp: Arc<FakeCdp>, roots: Vec<std::path::PathBuf>) -> Tool
 /// A context whose browser has every Labs feature on (`labs`) or off.
 pub(crate) fn context_with_labs(cdp: Arc<FakeCdp>, roots: Vec<std::path::PathBuf>, labs: bool) -> ToolContext {
     let driver: Arc<dyn TabDriver> = browse_cdp::CdpTabDriver::new(cdp);
-    ToolContext { browser: Arc::new(FakeBrowser { driver, state: Arc::new(TabState::default()), labs }), file_roots: roots, in_script: false }
+    ToolContext {
+        browser: Arc::new(browse_core::testing::SingleTabBrowser::new(driver).with_labs(labs)),
+        file_roots: roots,
+    }
 }
 
 /// Calls a tool in the fake's one tab (`tab` 1 unless the arguments name one; `"tab": null` leaves it out).

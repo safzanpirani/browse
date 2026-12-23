@@ -22,6 +22,9 @@ pub struct RunningCall {
 pub struct PersistedTab {
     /// The relay's id for the tab, which agents hold.
     pub tab: i64,
+    /// The browser's own Chrome tab id, so colliding ids across multiple browsers restore to their original relay id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_tab: Option<i64>,
     pub target_id: String,
     pub browser_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -49,7 +52,7 @@ pub fn load(path: &std::path::Path) -> Vec<PersistedTab> {
     match serde_json::from_slice::<Registry>(&text) {
         Ok(registry) if registry.version == 1 => registry.tabs,
         _ => {
-            let aside = path.with_extension(format!("json.corrupt-{}", crate::util::now_ms()));
+            let aside = path.with_extension(format!("json.corrupt-{}", browse_core::time::now_ms()));
             let _ = std::fs::rename(path, &aside);
             crate::rlog!("tabs.registry.corrupt", moved = aside.display().to_string());
             Vec::new()
@@ -74,10 +77,11 @@ mod tests {
 
     #[test]
     fn registry_round_trips() {
-        let dir = std::env::temp_dir().join(format!("browse-relay-registry-{}", crate::util::random_hex(6)));
+        let dir = std::env::temp_dir().join(format!("browse-relay-registry-{}", browse_core::rand::random_hex(6)));
         let path = dir.join("tabs.json");
         let entry = PersistedTab {
             tab: 7,
+            local_tab: Some(7),
             target_id: "T7".into(),
             browser_key: "k1".into(),
             opener: Some(3),

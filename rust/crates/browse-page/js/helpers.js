@@ -4,6 +4,40 @@
 (() => {
   const createNaming = __NAMING__
   const capture = __CAPTURE__
+  // The DOM epoch for the snapshot settle: domQuiet counts mutations while it waits, then keeps counting (the tail)
+  // until the next capture reads the epoch, so a change between the two shows as a different epoch.
+  const dom = { epoch: 0, tail: null, timer: 0 }
+  const domEpoch = () => {
+    if (dom.tail) {
+      if (dom.tail.takeRecords().length) dom.epoch++
+      dom.tail.disconnect()
+      dom.tail = null
+      clearTimeout(dom.timer)
+    }
+    return dom.epoch
+  }
+  const armDomTail = () => {
+    if (dom.tail) {
+      if (dom.tail.takeRecords().length) dom.epoch++
+      clearTimeout(dom.timer)
+      dom.timer = setTimeout(domEpoch, 5000)
+      return
+    }
+    if (typeof MutationObserver !== "function") return
+    const observer = new MutationObserver(() => { dom.epoch++ })
+    observer.observe(document, { childList: true, subtree: true, attributes: true, characterData: true })
+    dom.tail = observer
+    dom.timer = setTimeout(domEpoch, 5000)
+  }
+  const withEpoch = (epoch, result) => {
+    if (result && typeof result === "object") {
+      result.epoch = epoch
+      // Keep observing mutations between a needsSettle capture and the follow-up domQuiet call so content rendered
+      // in that gap is never missed by the epoch check.
+      if (result.needsSettle) armDomTail()
+    }
+    return result
+  }
   const quoted = (value) => {
     const short = value.length > 80 ? `${value.slice(0, 80)}...` : value
     return `"${short.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
@@ -15,13 +49,21 @@
     const style = getComputedStyle(element)
     return style.display === "none" || style.visibility === "hidden"
   }
-  const nextFrame = () => new Promise((resolve) => {
+  // Input types a click activates (submits, toggles or opens a picker): never clicked just to focus them.
+  const clickActivatedInputTypes = new Set(["button", "submit", "reset", "image", "checkbox", "radio", "file", "color", "range"])
+  const nextFrame = (timeout = 120) => new Promise((resolve) => {
     // A hidden tab may never run animation frames; a timer keeps the check from hanging.
-    let done = false
-    const finish = () => { if (!done) { done = true; resolve() } }
-    requestAnimationFrame(finish)
-    setTimeout(finish, 120)
+    let frame
+    const timer = setTimeout(() => {
+      globalThis.cancelAnimationFrame?.(frame)
+      resolve(false)
+    }, timeout)
+    frame = requestAnimationFrame(() => { clearTimeout(timer); resolve(true) })
   })
+  // Unthrottled macrotask turn for hidden tabs (where Chrome pauses rAF and clamps setTimeout to ~1 Hz).
+  const nextTask = () => typeof MessageChannel === "function"
+    ? new Promise((resolve) => { const ch = new MessageChannel(); ch.port1.onmessage = () => resolve(); ch.port2.postMessage(null) })
+    : Promise.resolve()
   // The text a selector value asks for: a quoted string, /regex/flags (its literal characters), or bare text.
   const selectorText = (value) => {
     const raw = value.trim()
@@ -71,9 +113,82 @@
     }
     return Math.min(...previous) + Math.abs(have.length - want.length) / 100
   }
+  // How much of the element shows in the top-level viewport, or null when the observer doesn't answer in time.
+  const viewportRatio = (element) => new Promise((resolve) => {
+    const observer = new IntersectionObserver((entries) => {
+      observer.disconnect()
+      resolve(entries[0].intersectionRatio)
+    })
+    observer.observe(element)
+    setTimeout(() => {
+      observer.disconnect()
+      resolve(null)
+    }, 120)
+  })
+  const CLIP_OVERFLOW = /^(auto|scroll|hidden|clip)$/
+  // Synchronous full-visibility check used when the tab is hidden (IntersectionObserver stalls on background tabs).
+  const isFullyVisibleInViewport = (element) => {
+    if (window !== window.top) return false
+    const vw = document.documentElement.clientWidth || innerWidth
+    const vh = document.documentElement.clientHeight || innerHeight
+    const rect = element.getBoundingClientRect()
+    if (rect.width <= 0 && rect.height <= 0) return false
+    if (rect.top < -0.5 || rect.left < -0.5 || rect.bottom > vh + 0.5 || rect.right > vw + 0.5) return false
+    const rootClipsBody = getComputedStyle(document.documentElement).overflowY !== "visible"
+    let cur = element
+    while (cur) {
+      if (getComputedStyle(cur).position === "fixed") break
+      const root = cur.getRootNode?.()
+      const parent = cur.parentElement || (root && root.nodeType === 11 ? root.host : null)
+      if (!parent || parent === document.documentElement) break
+      if (parent !== document.body || rootClipsBody) {
+        const style = getComputedStyle(parent)
+        const clipX = CLIP_OVERFLOW.test(style.overflowX) || CLIP_OVERFLOW.test(style.overflow)
+        const clipY = CLIP_OVERFLOW.test(style.overflowY) || CLIP_OVERFLOW.test(style.overflow)
+        if (clipX || clipY) {
+          const cr = parent.getBoundingClientRect()
+          if (clipX) {
+            const left = cr.left + parent.clientLeft
+            const right = left + parent.clientWidth
+            if (rect.left < left - 0.5 || rect.right > right + 0.5) return false
+          }
+          if (clipY) {
+            const top = cr.top + parent.clientTop
+            const bottom = top + parent.clientHeight
+            if (rect.top < top - 0.5 || rect.bottom > bottom + 0.5) return false
+          }
+        }
+      }
+      cur = parent
+    }
+    return true
+  }
   const rectOf = (element) => {
     const r = element.getBoundingClientRect()
     return { x: r.left, y: r.top, width: r.width, height: r.height }
+  }
+  // Rows of lookalike refs (one "Delete" button per row): for each element, the highest ancestor below body that holds
+  // it and no other lookalike, with its text. A list drawn by index keeps its row elements and writes the next item into
+  // them, so the button reads the same while its row now reads as another row did. Rows with very long text are skipped
+  // (the lookalikes sit far apart).
+  const ROW_TEXT_MAX = 2000
+  const rowText = (row) => (row.textContent || "").replace(/\s+/g, " ").trim()
+  const lookalikeRows = (elements) => {
+    const counts = new Map()
+    for (const element of elements) {
+      for (let parent = element.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+        counts.set(parent, (counts.get(parent) ?? 0) + 1)
+      }
+    }
+    return elements.map((element) => {
+      let row = null
+      for (let parent = element.parentElement; parent && parent !== document.body && counts.get(parent) === 1; parent = parent.parentElement) {
+        row = parent
+      }
+      if (!row) return null
+      const text = rowText(row)
+      return text.length > ROW_TEXT_MAX ? null : { row: new WeakRef(row), text }
+    })
   }
 
   return {
@@ -81,17 +196,17 @@
 
     // Compact snapshot capture (today's snapshot()).
     capture(settings) {
-      return capture(settings)
+      return withEpoch(domEpoch(), capture(settings))
     },
     captureWithin(element, settings) {
-      return capture(element, settings)
+      return withEpoch(domEpoch(), capture(element, settings))
     },
     // A within root given as a snapshot ref, resolved as actions resolve it (selector chains through shadow roots
     // included). { refStatus } when it doesn't resolve to one element.
     captureRef(id, role, name, selector, settings) {
       const found = this.refResolve(id, role, name, selector)
       if (typeof found === "string") return { refStatus: found }
-      return capture(found, settings)
+      return withEpoch(domEpoch(), capture(found, settings))
     },
     // A within root given as a Playwright selector: the only match, else the first visible one with a note, as the
     // CSS path in capture does. null when nothing matches.
@@ -100,7 +215,7 @@
       if (matches.length === 0) return null
       const visible = (element) => element.checkVisibility?.({ visibilityProperty: true }) ?? true
       const root = matches.length === 1 ? matches[0] : (matches.find(visible) ?? matches[0])
-      const result = capture(root, settings)
+      const result = withEpoch(domEpoch(), capture(root, settings))
       if (matches.length > 1) {
         const which = visible(root) ? "the first visible one" : "the first (none is visible)"
         result.notes = [`within "${selector}" matched ${matches.length} elements; showing ${which}`, ...(result.notes || [])]
@@ -192,16 +307,55 @@
       return { naming, sameRole, matches }
     },
     // Remembers the element behind each ref of a snapshot (weakly, in this world only, invisible to the page), so a
-    // ref keeps meaning that element even when a lookalike is inserted before it.
-    rememberRefs(refs) {
-      this.refElements = new Map()
+    // ref keeps meaning that element even when a lookalike is inserted before it. With merge (a find snapshot, which
+    // shows part of the page), the refs it didn't show keep the elements they meant, never looked up again.
+    rememberRefs(refs, merge) {
+      const kept = new Map()
+      const keptRows = new Map()
+      for (const [id, ref] of merge ? this.refElements ?? [] : []) {
+        // Keep disconnected WeakRefs too so refResolve still sees the original element was replaced.
+        if (!ref.deref()) continue
+        kept.set(id, ref)
+        if (this.refRows?.has(id)) keptRows.set(id, this.refRows.get(id))
+      }
+      this.refElements = kept
+      this.refRows = keptRows
+      // This snapshot's refs that share a role and name with another of its refs, by role and name.
+      const lookalikes = new Map()
       for (const ref of refs) {
+        this.refElements.delete(ref.id)
+        this.refRows.delete(ref.id)
         try {
           const { matches } = this.refMatches(ref.role, ref.name, ref.selector)
-          if (matches.length === 1) this.refElements.set(ref.id, new WeakRef(matches[0]))
+          if (matches.length !== 1) continue
+          this.refElements.set(ref.id, new WeakRef(matches[0]))
+          if (ref.role == null) continue
+          const key = `${ref.role}\n${ref.name ?? ""}`
+          if (!lookalikes.has(key)) lookalikes.set(key, [])
+          lookalikes.get(key).push({ id: ref.id, element: matches[0] })
         } catch {}
       }
+      for (const group of lookalikes.values()) {
+        if (group.length < 2) continue
+        const rows = lookalikeRows(group.map((item) => item.element))
+        // Shared by the group's rows: what each row read at the snapshot.
+        const texts = new Set(rows.filter(Boolean).map((row) => row.text))
+        group.forEach((item, index) => {
+          if (rows[index]) this.refRows.set(item.id, { ...rows[index], texts })
+        })
+      }
       return this.refElements.size
+    },
+    // True when the page reused the remembered element of a lookalike ref for another item: the element left its row,
+    // or its row now reads as another row of the group read at the snapshot (the items shifted, as in a list drawn by
+    // index after a delete). Other edits inside the row (a progress label, a timer) don't count.
+    refMoved(id, element) {
+      const entry = this.refRows?.get(id)
+      if (!entry) return false
+      const row = entry.row.deref()
+      if (!row || !row.isConnected || !row.contains(element)) return true
+      const text = rowText(row)
+      return text !== entry.text && entry.texts.has(text)
     },
     // The element, "hidden" (a match exists but is hidden), "none", or "multiple:<count>:<preview>\n<preview>" when
     // browse can't tell which element the ref meant. The remembered element wins while it is in the page; only when
@@ -212,6 +366,7 @@
       if (remembered && remembered.isConnected) {
         if (role == null) return remembered
         if (naming.roleFor(remembered) !== role || (name != null && naming.identityNameFor(remembered, role) !== name)) return "none"
+        if (this.refMoved(id, remembered)) return "none"
         return hiddenFromAria(remembered) ? "hidden" : remembered
       }
       const { sameRole, matches } = this.refMatches(role, name, selector)
@@ -241,6 +396,10 @@
     },
     refStale(id, role, name, selector) {
       const naming = createNaming()
+      const remembered = this.refElements?.get(id)?.deref()
+      if (remembered && remembered.isConnected && this.refMoved(id, remembered)) {
+        return `ref ${id} is stale: ${role} ${quoted(name ?? "")} is still on the page, but the page reused its row for another item; call snapshot again`
+      }
       const bySelector = selector.includes(" >> ") ? this.queryAll(selector) : Array.from(document.querySelectorAll(selector))
       const was = `${role} ${quoted(name ?? "")}`
       const current = bySelector.length === 1 ? bySelector[0] : undefined
@@ -411,6 +570,34 @@
     isFrameOwner(element) {
       return element instanceof HTMLIFrameElement || element instanceof HTMLFrameElement
     },
+    // A selector for an <iframe> or <frame> in hints, checked to match only it the way browse's selectors read it: by
+    // id, title or name, else its position among the page's frames of that kind. null when none can be trusted.
+    frameSelector(element) {
+      const tag = element.localName
+      // A bare "frame" piece means "enter the frame" in a chain: never suggest one.
+      const base = tag === "frame" ? "css=frame" : tag
+      const only = (selector) => {
+        try {
+          const matches = this.queryAll(selector)
+          return matches.length === 1 && matches[0] === element
+        } catch {
+          return false
+        }
+      }
+      const candidates = []
+      if (element.id && /^[A-Za-z_][\w-]*$/.test(element.id)) candidates.push(`${tag}#${element.id}`)
+      for (const attribute of ["title", "name"]) {
+        const value = element.getAttribute(attribute)
+        if (value) candidates.push(`${tag}[${attribute}=${JSON.stringify(value)}]`)
+      }
+      let all = []
+      try {
+        all = this.queryAll(base)
+      } catch {}
+      const index = all.indexOf(element)
+      if (index >= 0) candidates.push(all.length === 1 ? base : `${base} >> nth=${index}`)
+      return candidates.find(only) ?? null
+    },
 
     // Actionability. "ok", "notconnected", or the first missing state: "visible", "enabled", "editable", "stable".
     async checkStates(element, states) {
@@ -425,17 +612,31 @@
         const target = this.inj.retarget(element, "no-follow-label")
         if (!target) return "notconnected"
         let last = rectOf(target)
-        for (let count = 0; count < 2; count++) {
-          await nextFrame()
+        if (document.visibilityState === "visible") {
+          for (let count = 0; count < 2; count++) {
+            await nextFrame()
+            if (!target.isConnected) return "notconnected"
+            const now = rectOf(target)
+            if (now.x !== last.x || now.y !== last.y || now.width !== last.width || now.height !== last.height) return "stable"
+            last = now
+          }
+        } else {
+          // Chrome pauses rAF and clamps setTimeout to ~1 Hz on hidden tabs; yield one unthrottled task instead.
+          await nextTask()
           if (!target.isConnected) return "notconnected"
           const now = rectOf(target)
           if (now.x !== last.x || now.y !== last.y || now.width !== last.width || now.height !== last.height) return "stable"
-          last = now
         }
       }
       return "ok"
     },
-    scrollIntoView(element) {
+    // Centers the element unless it is already fully in view (clipping scroll containers and iframes included).
+    async scrollIntoView(element) {
+      if (document.visibilityState === "visible") {
+        if ((await viewportRatio(element)) === 1) return
+      } else if (isFullyVisibleInViewport(element)) {
+        return
+      }
       element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" })
     },
     // A point inside the element in this frame's viewport coordinates, or null when it has no box in the viewport.
@@ -453,11 +654,11 @@
         const right = Math.min(rect.right, viewport.width)
         const bottom = Math.min(rect.bottom, viewport.height)
         if (right - left >= 1 && bottom - top >= 1) {
-          return { x: (left + right) / 2, y: (top + bottom) / 2, inViewport: true, viewport }
+          return { x: (left + right) / 2, y: (top + bottom) / 2, width: right - left, height: bottom - top, inViewport: true, viewport }
         }
       }
       const rect = rects[0]
-      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, inViewport: false, viewport }
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, width: rect.width, height: rect.height, inViewport: false, viewport }
     },
     rect(element) {
       return rectOf(element)
@@ -476,13 +677,18 @@
       if (label && label.control && (label.control === target || label.control === element)) return "done"
       return result.hitTargetDescription
     },
-    // Where an iframe's document starts, in its parent's viewport.
+    // Where the iframe's content box starts in this document's viewport, and how much a CSS transform on the iframe
+    // (or its ancestors) scales its content: a point at (x, y) in the frame is at (x * scaleX, y * scaleY) from there.
     frameOffset(element) {
       const rect = element.getBoundingClientRect()
       const style = getComputedStyle(element)
+      const scaleX = element.offsetWidth > 0 && rect.width > 0 ? rect.width / element.offsetWidth : 1
+      const scaleY = element.offsetHeight > 0 && rect.height > 0 ? rect.height / element.offsetHeight : 1
       return {
-        x: rect.left + element.clientLeft + parseFloat(style.paddingLeft || "0"),
-        y: rect.top + element.clientTop + parseFloat(style.paddingTop || "0"),
+        x: rect.left + (element.clientLeft + parseFloat(style.paddingLeft || "0")) * scaleX,
+        y: rect.top + (element.clientTop + parseFloat(style.paddingTop || "0")) * scaleY,
+        scaleX,
+        scaleY,
       }
     },
     viewport() {
@@ -525,11 +731,29 @@
         }
       } catch {}
     },
+    // Whether a person would click the element to type into it: text fields, textareas and contenteditable. A click
+    // on a button, link, checkbox or select activates it, so press/type focus those without one.
+    isTextEntry(element) {
+      const target = this.inj.retarget(element, "follow-label") || element
+      if (target instanceof HTMLTextAreaElement) return true
+      if (target instanceof HTMLInputElement) return !clickActivatedInputTypes.has(target.type.toLowerCase())
+      return target.isContentEditable === true
+    },
     // Whether a fill result may show the value: not for passwords and one-time codes.
     isSecret(element) {
       const target = this.inj.retarget(element, "follow-label") || element
       if (!(target instanceof HTMLInputElement)) return false
       return target.type.toLowerCase() === "password" || /one-time-code|password/.test(target.autocomplete || "")
+    },
+    // Whether human-mode fill should type key-by-key instead of insertText: login, credential, email and OTP fields.
+    isLoginField(element) {
+      const target = this.inj.retarget(element, "follow-label") || element
+      if (!(target instanceof HTMLInputElement)) return false
+      const type = target.type.toLowerCase()
+      if (type === "password" || type === "email") return true
+      if (type !== "" && type !== "text" && type !== "tel" && type !== "search" && type !== "url" && type !== "number") return false
+      const auto = (target.autocomplete || "").toLowerCase()
+      return /\b(username|email|one-time-code|current-password|new-password)\b/.test(auto) || auto.includes("password")
     },
     optionLabels(element) {
       const select = this.inj.retarget(element, "follow-label")
@@ -619,9 +843,11 @@
       for (const id of ids) this.uploads?.delete(id)
     },
     // The focused element, through shadow roots; true when it is `element` (or inside it, for a label's control).
-    isFocused(element) {
+    isFocused(element, requireDocumentFocus = false) {
       let active = document.activeElement
       while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement
+      // A frame can retain its active element after the browser has moved focus elsewhere.
+      if (requireDocumentFocus) return active === element && document.hasFocus()
       return !!active && (active === element || element.contains(active))
     },
     activeElementIsEditable() {
@@ -678,6 +904,12 @@
     },
 
     // Page state.
+    async nextFrame(timeout) {
+      // A background tab can miss frames even on a visible workspace.
+      const visible = document.visibilityState === "visible"
+      if (await nextFrame(timeout)) return true
+      return visible && document.visibilityState === "visible" ? false : "hidden"
+    },
     // status and redirects come from the navigation timing entry (redirectCount only counts same-origin redirects);
     // Chrome's error page reports the HTTP status or net error it shows.
     frameInfo() {
@@ -721,6 +953,41 @@
         }
         if (document.body) observer.observe(document.body, { childList: true, subtree: true, attributes: true })
         else done()
+      })
+    },
+
+    // Resolves with { epoch } once the document (text included) has not changed for `quietMs`, or after `maxMs` at
+    // most. It keeps counting changes until the next capture, which reports the epoch it ran at.
+    domQuiet(quietMs, maxMs) {
+      if (document.visibilityState !== "visible") {
+        // On a hidden tab without focus emulation, Chrome throttles setTimeout to ~1 Hz. Arm the tail observer and
+        // let the Rust settle loop wait out quietMs using an unthrottled sleep instead.
+        armDomTail()
+        return Promise.resolve({ epoch: dom.epoch, hidden: true, scripts: Boolean(document.scripts?.length) })
+      }
+      domEpoch()
+      return new Promise((resolve) => {
+        let finished = false
+        const observer = new MutationObserver(() => {
+          dom.epoch++
+          if (finished) return
+          clearTimeout(quietTimer)
+          quietTimer = setTimeout(done, quietMs)
+        })
+        let quietTimer = setTimeout(done, quietMs)
+        const maxTimer = setTimeout(done, maxMs)
+        function done() {
+          if (finished) return
+          finished = true
+          clearTimeout(quietTimer)
+          clearTimeout(maxTimer)
+          if (observer.takeRecords().length) dom.epoch++
+          domEpoch()
+          dom.tail = observer
+          dom.timer = setTimeout(domEpoch, 5000)
+          resolve({ epoch: dom.epoch })
+        }
+        observer.observe(document, { childList: true, subtree: true, attributes: true, characterData: true })
       })
     },
 

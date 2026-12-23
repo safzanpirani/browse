@@ -3,9 +3,9 @@
 
 use async_trait::async_trait;
 use base64::Engine;
+use browse_core::image::image_size;
 use browse_core::{
-    CallOptions, Content, Evaluated, ImageFormat, Receiver, Rect, Returns, Screenshot, ScreenshotArea, TabDriver,
-    TabId, Tool, ToolContext, ToolOutput, ToolSpec,
+    Content, DriverError, ImageFormat, Rect, Screenshot, ScreenshotArea, TabDriver, TabId, Tool, ToolContext, ToolOutput, ToolSpec,
 };
 use serde_json::{Value, json};
 
@@ -13,8 +13,6 @@ use crate::page;
 use crate::pixeldiff::{self, decode_png, encode_png};
 use std::sync::Arc;
 use std::time::Duration;
-
-use browse_page::{Element, TabPage};
 
 use crate::{arg_bool, arg_f64, arg_int, arg_str, bail_user, files, labels, respond, tab_schema, target_tab};
 
@@ -47,8 +45,6 @@ const MAX_INLINE_SIDE: f64 = 8_000.0;
 const MAX_SAVED_SIDE: f64 = 16_384.0;
 
 
-pub(crate) use browse_core::image::image_size;
-
 fn region(args: &Value) -> anyhow::Result<Region> {
     let full_page = arg_bool(args, "fullPage")?.unwrap_or(false);
     let reference = arg_str(args, "ref")?;
@@ -74,47 +70,6 @@ fn region(args: &Value) -> anyhow::Result<Region> {
         (false, false, Some((x, y, w, h))) => Ok(Region::Clip(x, y, w, h)),
         _ => bail_user!("use only one of fullPage, ref/selector and clip"),
     }
-}
-
-/// The element's box in main-frame viewport CSS pixels, through any iframes, the way the page tools compute points.
-async fn element_rect(page: &Arc<TabPage>, element: &Element) -> anyhow::Result<(f64, f64, f64, f64)> {
-    let main = page.main_frame();
-    if element.frame != main {
-        // Inside an iframe only what its own viewport shows is painted.
-        let _ = page.call_element(element, "scrollIntoView", vec![], true).await;
-    }
-    let rect_value = match page
-        .call_driver(
-            &Receiver::Ref(element.handle.clone()),
-            "function () { const r = this.getBoundingClientRect(); return [r.left, r.top, r.width, r.height] }",
-            &[],
-            CallOptions { returns: Returns::Json, await_promise: false, user_activation: false },
-        )
-        .await?
-    {
-        Ok(Evaluated::Json(value)) => value,
-        Ok(_) => Value::Null,
-        Err(details) => anyhow::bail!("{}", details.message),
-    };
-    let rect: Vec<f64> = serde_json::from_value(rect_value).unwrap_or_default();
-    let [mut x, mut y, width, height] = rect[..] else { bail_user!("the element has no box") };
-    if width <= 0.0 || height <= 0.0 {
-        bail_user!("the element has no visible size");
-    }
-    let mut frame = element.frame.clone();
-    let mut depth = 0;
-    while frame != main {
-        let owner = page.frame_owner(&frame).await?;
-        let offset = page.call_element(&owner, "frameOffset", vec![], false).await?;
-        x += offset["x"].as_f64().unwrap_or(0.0);
-        y += offset["y"].as_f64().unwrap_or(0.0);
-        frame = owner.frame.clone();
-        depth += 1;
-        if depth > 16 {
-            bail_user!("iframes nested too deeply");
-        }
-    }
-    Ok((x, y, width, height))
 }
 
 fn outside(viewport: &page::Viewport, (x, y, width, height): (f64, f64, f64, f64)) -> bool {
@@ -155,14 +110,14 @@ async fn resolve(ctx: &ToolContext, args: &Value, region: Region) -> anyhow::Res
             let timeout = Duration::from_millis(arg_int(args, "timeoutMs", 0, 60_000)?.unwrap_or(5_000) as u64);
             let (page, element, _) =
                 browse_page::resolve_element(ctx, target_tab(args)?, reference.as_deref(), selector.as_deref(), timeout).await?;
-            let mut rect = element_rect(&page, &element).await?;
+            let mut rect = page.element_rect_in_page(&element).await?;
             let viewport = page::viewport(page.driver().as_ref()).await?;
             if outside(&viewport, rect)
                 && rect.2 <= viewport.width
                 && rect.3 <= viewport.height
-                && page.call_element(&element, "scrollIntoView", vec![], false).await.is_ok()
+                && page.scroll_element_into_view(&element).await.is_ok()
             {
-                rect = element_rect(&page, &element).await?;
+                rect = page.element_rect_in_page(&element).await?;
             }
             let (x, y, w, h) = rect;
             Ok((page.tab(), page.driver().clone(), Region::Clip(x, y, w, h)))
@@ -172,6 +127,13 @@ async fn resolve(ctx: &ToolContext, args: &Value, region: Region) -> anyhow::Res
             Ok((tab, ctx.browser.tab_driver(tab).await?, region))
         }
     }
+}
+
+fn screenshot_error(error: DriverError, wayland: bool) -> anyhow::Error {
+    if wayland && matches!(error, DriverError::Timeout(_)) {
+        return anyhow::anyhow!("Screenshot {error}. {}", browse_page::WAYLAND_FRAME_HINT);
+    }
+    error.into()
 }
 
 /// Captures `region`. Clips inside the viewport are taken as they are on screen; only full pages and clips that reach
@@ -255,7 +217,7 @@ async fn capture(
         },
         scale: clip_scale,
     };
-    let image = driver.screenshot(shot).await?;
+    let image = driver.screenshot(shot).await.map_err(|error| screenshot_error(error, browse_page::wayland_session()))?;
     if let Some(driver_note) = image.note {
         note = Some(note.map_or(driver_note.clone(), |existing| format!("{existing}; {driver_note}")));
     }
@@ -315,7 +277,7 @@ impl Tool for ScreenshotTool {
                     "scale": { "type": "string", "enum": ["css", "device"], "description": "css (default): one image pixel per CSS pixel. device: full device resolution (e.g. 2x on Retina)." },
                     "labels": { "type": "boolean", "description": "Number visible interactive elements on a viewport PNG and list them." },
                     "maxLabels": { "type": "integer", "minimum": 1, "maximum": 300, "description": "Most elements to label (default 80)." },
-                    "path": { "type": "string", "description": "Save here instead of returning the image: absolute inside the file roots (in a private folder you own, not directly in a shared temp folder), or relative (saved in a private folder in the first root). Replaces an existing file." }
+                    "path": { "type": "string", "description": "Save here instead of returning the image: absolute inside the file roots (in a private folder you own, not directly in a shared temp folder; no group/world-writable folders on the way, and a group/world-writable root needs the sticky bit), or relative (saved in a private folder in the first root). Replaces an existing file." }
                 },
                 "required": ["tab"],
                 "additionalProperties": false
@@ -345,20 +307,38 @@ impl Tool for ScreenshotTool {
                 if with_labels && (format != Format::Png || !matches!(region, Region::Viewport)) {
                     bail_user!("labels work on viewport PNG screenshots only");
                 }
-                let path = arg_str(&args, "path")?.map(|raw| files::output_path(&ctx.file_roots, raw, "screenshot path")).transpose()?;
+                let path = match arg_str(&args, "path")?.map(str::to_string) {
+                    Some(raw) => {
+                        let roots = ctx.file_roots.clone();
+                        Some(
+                            tokio::task::spawn_blocking(move || files::output_path(&roots, &raw, "screenshot path"))
+                                .await
+                                .map_err(|e| anyhow::anyhow!("screenshot path check failed: {e}"))??,
+                        )
+                    }
+                    None => None,
+                };
                 let (_tab, driver, region) = resolve(&ctx, &args, region).await?;
-                let mut found = None;
-                if with_labels {
-                    let max = arg_int(&args, "maxLabels", 1, 300)?.unwrap_or(80) as u32;
-                    let value = page::evaluate(driver.as_ref(), &labels::script(max)).await?;
-                    found = Some(serde_json::from_value::<labels::Found>(value)?.labels);
-                }
+                let max_labels = if with_labels { Some(arg_int(&args, "maxLabels", 1, 300)?.unwrap_or(80) as u32) } else { None };
                 let max_side = if path.is_some() { MAX_SAVED_SIDE } else { MAX_INLINE_SIDE };
-                let mut shot = capture(driver.as_ref(), &region, format, quality, css_scale, max_side).await?;
-                if let Some(found) = &found {
-                    let mut image = decode_png(&shot.bytes)?;
-                    labels::draw(&mut image, found, shot.scale);
-                    shot.bytes = encode_png(&image)?;
+                // The label query only reads the page, so it runs alongside the capture instead of before it.
+                let find_labels = async {
+                    let Some(max) = max_labels else { return anyhow::Ok(None) };
+                    let value = page::evaluate(driver.as_ref(), &labels::script(max)).await?;
+                    Ok(Some(serde_json::from_value::<labels::Found>(value)?.labels))
+                };
+                let (found, mut shot) =
+                    tokio::try_join!(find_labels, capture(driver.as_ref(), &region, format, quality, css_scale, max_side))?;
+                if let Some(found_labels) = found.clone() {
+                    let bytes = std::mem::take(&mut shot.bytes);
+                    let scale = shot.scale;
+                    shot.bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+                        let mut image = decode_png(&bytes)?;
+                        labels::draw(&mut image, &found_labels, scale);
+                        encode_png(&image)
+                    })
+                    .await
+                    .map_err(|e| anyhow::anyhow!("screenshot labeling failed: {e}"))??;
                 }
                 let mut summary = json!({
                     "width": shot.width,
@@ -380,19 +360,29 @@ impl Tool for ScreenshotTool {
                 }
                 match path {
                     Some(path) => {
-                        files::write(&ctx.file_roots, &path, &shot.bytes, "screenshot path")?;
+                        let roots = ctx.file_roots.clone();
+                        let len = shot.bytes.len();
+                        let write_path = path.clone();
+                        let bytes = shot.bytes;
+                        tokio::task::spawn_blocking(move || files::write(&roots, &write_path, &bytes, "screenshot path"))
+                            .await
+                            .map_err(|e| anyhow::anyhow!("screenshot write failed: {e}"))??;
                         summary["path"] = json!(path);
-                        summary["bytes"] = json!(shot.bytes.len());
+                        summary["bytes"] = json!(len);
                         crate::json_output(&summary)
                     }
-                    None => Ok(ToolOutput {
-                        content: vec![
-                            image_content(&shot.bytes, shot.format.mime()),
-                            Content::Text { text: serde_json::to_string(&summary)? },
-                        ],
-                        is_error: false,
-                        structured_content: None,
-                    }),
+                    None => {
+                        let mime = shot.format.mime();
+                        let bytes = shot.bytes;
+                        let content = tokio::task::spawn_blocking(move || image_content(&bytes, mime))
+                            .await
+                            .map_err(|e| anyhow::anyhow!("screenshot encode failed: {e}"))?;
+                        Ok(ToolOutput {
+                            content: vec![content, Content::Text { text: serde_json::to_string(&summary)? }],
+                            is_error: false,
+                            structured_content: None,
+                        })
+                    }
                 }
             }
             .await,
@@ -444,67 +434,77 @@ impl Tool for ScreenshotDiffTool {
         respond(
             async {
                 target_tab(&args)?;
-                let Some(baseline) = arg_str(&args, "baseline")? else { bail_user!("baseline is required") };
-                let operation = "screenshot_diff baseline";
-                let bytes = files::read(&ctx.file_roots, baseline, operation, pixeldiff::MAX_IMAGE_BYTES)
-                    .map_err(|error| match error.downcast::<crate::UserError>() {
-                        Ok(user) if user.0.contains("larger than") => {
-                            anyhow::Error::new(crate::UserError("the baseline must be a PNG no larger than 32 MiB".into()))
-                        }
-                        Ok(user) => anyhow::Error::new(user),
-                        Err(error) => error,
-                    })?;
-                if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-                    bail_user!(
-                        "the baseline must be a PNG (screenshot_diff compares PNG screenshots); {baseline} is not one. Save baselines with screenshot format png."
-                    );
-                }
+                let Some(baseline) = arg_str(&args, "baseline")?.map(str::to_string) else { bail_user!("baseline is required") };
                 let threshold = arg_f64(&args, "threshold")?.unwrap_or(0.1);
                 let css_scale = !matches!(arg_str(&args, "scale")?, Some("device"));
-                let diff_path =
-                    arg_str(&args, "diffPath")?.map(|raw| files::output_path(&ctx.file_roots, raw, "diffPath")).transpose()?;
-                let current_path = arg_str(&args, "currentPath")?
-                    .map(|raw| files::output_path(&ctx.file_roots, raw, "currentPath"))
-                    .transpose()?;
+                let diff_raw = arg_str(&args, "diffPath")?.map(str::to_string);
+                let current_raw = arg_str(&args, "currentPath")?.map(str::to_string);
                 let region = region(&args)?;
-                let before = decode_png(&bytes)?;
+                let roots = ctx.file_roots.clone();
+                let (before, diff_path, current_path) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                    let operation = "screenshot_diff baseline";
+                    let bytes = files::read(&roots, &baseline, operation, pixeldiff::MAX_IMAGE_BYTES)
+                        .map_err(|error| match error.downcast::<crate::UserError>() {
+                            Ok(user) if user.0.contains("larger than") => {
+                                anyhow::Error::new(crate::UserError("the baseline must be a PNG no larger than 32 MiB".into()))
+                            }
+                            Ok(user) => anyhow::Error::new(user),
+                            Err(error) => error,
+                        })?;
+                    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                        bail_user!(
+                            "the baseline must be a PNG (screenshot_diff compares PNG screenshots); {baseline} is not one. Save baselines with screenshot format png."
+                        );
+                    }
+                    let diff_path = diff_raw.as_deref().map(|raw| files::output_path(&roots, raw, "diffPath")).transpose()?;
+                    let current_path = current_raw.as_deref().map(|raw| files::output_path(&roots, raw, "currentPath")).transpose()?;
+                    let before = decode_png(&bytes)?;
+                    Ok((before, diff_path, current_path))
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("screenshot_diff baseline read failed: {e}"))??;
                 let (_, driver, region) = resolve(&ctx, &args, region).await?;
                 let shot = capture(driver.as_ref(), &region, Format::Png, None, css_scale, MAX_SAVED_SIDE).await?;
-                if let Some(path) = &current_path {
-                    files::write(&ctx.file_roots, path, &shot.bytes, "currentPath")?;
-                }
-                let after = decode_png(&shot.bytes)?;
-                let diff = pixeldiff::diff(&before, &after, threshold)?;
-                let total = before.width as u64 * before.height as u64;
-                let mut result = json!({
-                    "matches": diff.changed_pixels == 0,
-                    "width": before.width,
-                    "height": before.height,
-                    "changedPixels": diff.changed_pixels,
-                    "totalPixels": total,
-                    "changedRatio": diff.changed_pixels as f64 / total as f64,
-                    "threshold": threshold,
-                });
-                if let Some(path) = &current_path {
-                    result["currentPath"] = json!(path);
-                }
-                match diff_path {
-                    Some(path) => {
-                        files::write(&ctx.file_roots, &path, &encode_png(&diff.image)?, "diffPath")?;
-                        result["diffPath"] = json!(path);
-                        crate::json_output(&result)
+                let roots = ctx.file_roots.clone();
+                tokio::task::spawn_blocking(move || -> anyhow::Result<ToolOutput> {
+                    if let Some(path) = &current_path {
+                        files::write(&roots, path, &shot.bytes, "currentPath")?;
                     }
-                    None if diff.changed_pixels > 0 && before.width.max(before.height) as f64 > MAX_INLINE_SIDE => {
-                        result["note"] = json!("the diff image is larger than 8000 px per side; pass diffPath to save it");
-                        crate::json_output(&result)
+                    let after = decode_png(&shot.bytes)?;
+                    let diff = pixeldiff::diff(&before, &after, threshold)?;
+                    let total = before.width as u64 * before.height as u64;
+                    let mut result = json!({
+                        "matches": diff.changed_pixels == 0,
+                        "width": before.width,
+                        "height": before.height,
+                        "changedPixels": diff.changed_pixels,
+                        "totalPixels": total,
+                        "changedRatio": diff.changed_pixels as f64 / total as f64,
+                        "threshold": threshold,
+                    });
+                    if let Some(path) = &current_path {
+                        result["currentPath"] = json!(path);
                     }
-                    None if diff.changed_pixels > 0 => Ok(ToolOutput {
-                        content: vec![Content::Text { text: serde_json::to_string(&result)? }, image_content(&encode_png(&diff.image)?, "image/png")],
-                        is_error: false,
-                        structured_content: None,
-                    }),
-                    None => crate::json_output(&result),
-                }
+                    match diff_path {
+                        Some(path) => {
+                            files::write(&roots, &path, &encode_png(&diff.image)?, "diffPath")?;
+                            result["diffPath"] = json!(path);
+                            crate::json_output(&result)
+                        }
+                        None if diff.changed_pixels > 0 && before.width.max(before.height) as f64 > MAX_INLINE_SIDE => {
+                            result["note"] = json!("the diff image is larger than 8000 px per side; pass diffPath to save it");
+                            crate::json_output(&result)
+                        }
+                        None if diff.changed_pixels > 0 => Ok(ToolOutput {
+                            content: vec![Content::Text { text: serde_json::to_string(&result)? }, image_content(&encode_png(&diff.image)?, "image/png")],
+                            is_error: false,
+                            structured_content: None,
+                        }),
+                        None => crate::json_output(&result),
+                    }
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("screenshot_diff failed: {e}"))?
             }
             .await,
         )
@@ -517,6 +517,28 @@ mod tests {
     use super::*;
     use crate::testing::FakeCdp;
     use base64::Engine;
+
+    #[test]
+    fn only_wayland_screenshot_timeouts_suggest_a_visible_workspace() {
+        let timeout = || DriverError::Timeout(Duration::from_secs(60));
+        assert_eq!(screenshot_error(timeout(), false).to_string(), "timed out after 60000 ms");
+        let hinted = screenshot_error(timeout(), true).to_string();
+        assert!(hinted.contains("timed out after 60000 ms"));
+        assert!(hinted.contains(browse_page::WAYLAND_FRAME_HINT));
+        let other = screenshot_error(DriverError::Protocol("Chrome returned no image".into()), true);
+        assert_eq!(other.to_string(), "Chrome returned no image");
+    }
+
+    #[tokio::test]
+    async fn capture_reports_driver_timeouts_with_the_session_hint() {
+        let cdp = fake();
+        layout(&cdp, 0.0, 0.0, 800.0, 600.0, 800.0, 600.0);
+        cdp.errors.lock().unwrap().insert("Page.captureScreenshot".into(), browse_cdp::CdpError::Timeout(60_000));
+        let error = capture(driver_of(&cdp).as_ref(), &Region::Viewport, Format::Png, None, true, MAX_SAVED_SIDE)
+            .await.err().expect("the driver timed out").to_string();
+        assert!(error.contains("timed out after 60000 ms"), "{error}");
+        assert_eq!(error.contains(browse_page::WAYLAND_FRAME_HINT), browse_page::wayland_session());
+    }
 
     fn driver_of(cdp: &std::sync::Arc<FakeCdp>) -> std::sync::Arc<browse_cdp::CdpTabDriver> {
         browse_cdp::CdpTabDriver::new(cdp.clone())
@@ -655,6 +677,8 @@ mod tests {
         let shot = shoot(&cdp, Region::Clip(700.4, 550.0, 100.0, 50.0), true, MAX_SAVED_SIDE).await;
         assert_eq!(((shot.width, shot.height), origin(&shot)), ((100, 50), (700, 550)));
         assert_no_clips(&cdp);
+        let (params, _) = cdp.calls("Page.captureScreenshot").pop().unwrap();
+        assert_eq!((params["optimizeForSpeed"].clone(), params.get("quality")), (json!(true), None), "{params}");
     }
 
     #[tokio::test]
@@ -675,6 +699,7 @@ mod tests {
             assert_eq!(shot.bytes, bytes);
             let (params, _) = cdp.calls("Page.captureScreenshot").pop().unwrap();
             assert_eq!((params["format"].clone(), params["quality"].clone()), (json!(format.name()), json!(60)), "{params}");
+            assert_eq!(params.get("optimizeForSpeed"), None, "{params}");
         }
         assert_eq!(cdp.calls("Page.captureScreenshot").len(), 2);
         assert_no_clips(&cdp);
