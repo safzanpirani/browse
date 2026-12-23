@@ -2,7 +2,7 @@
 //! content nested under its iframe line, diff and delta against the previous snapshot, find with context, and
 //! Playwright's AI-mode aria snapshot.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -70,7 +70,10 @@ pub struct Capture {
     /// The DOM epoch (`helpers.domQuiet`) the capture ran at.
     #[serde(default)]
     pub epoch: Option<u64>,
-    /// Selector to still-live ref in an automatic main-frame capture.
+    /// Names this capture to the page, which kept the elements it saw.
+    #[serde(default)]
+    pub capture: u64,
+    /// The refs that still mean the very element, in the same item, at a selector of this capture.
     #[serde(default)]
     pub current_refs: HashMap<String, String>,
 }
@@ -84,6 +87,9 @@ pub struct RenderedEntry {
     pub identity_name: Option<String>,
     pub ref_id: Option<String>,
     pub frame_key: Option<String>,
+    /// The capture that saw it, and the ref it already has.
+    pub capture: u64,
+    pub current_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -100,16 +106,9 @@ pub struct Options {
     pub timeout_ms: u64,
     pub frames: bool,
     pub aria: bool,
-    /// Taken by browse itself for another tool's result, not asked for: it never binds a ref the agent already has to
-    /// another element, keeps the baseline of `diff`/`delta`, and compares with what was shown last.
-    pub unasked: Option<Unasked>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Unasked {
-    Usual,
-    /// After a stale ref: lookalike elements get new refs, since the old ones may each mean another element by now.
-    NewRefsForLookalikes,
+    /// Taken by browse itself for another tool's result, not asked for: it keeps the refs the agent has and the baseline
+    /// of `diff`/`delta`, and compares with what was shown last.
+    pub unasked: bool,
 }
 
 impl Options {
@@ -128,7 +127,7 @@ impl Options {
             timeout_ms: args.get("timeout").and_then(Value::as_u64).unwrap_or(DEFAULT_TIMEOUT_MS).max(100),
             frames: args.get("frames").and_then(Value::as_bool).unwrap_or(true),
             aria: args.get("mode").and_then(Value::as_str) == Some("aria"),
-            unasked: None,
+            unasked: false,
         }
     }
 }
@@ -148,6 +147,8 @@ struct Settings {
     /// Every candidate in page order instead of the first maxItems, for find to match over.
     find_all: bool,
     unasked: bool,
+    /// The ref registry's token.
+    registry: String,
     /// A child frame needs the plain-text note only when it has no outline entries.
     discard_notes: bool,
 }
@@ -171,9 +172,7 @@ impl Settings {
         if self.find_all {
             value["findAll"] = json!(true);
         }
-        if self.unasked {
-            value["unasked"] = json!(true);
-        }
+        value["registry"] = json!(self.registry);
         if self.discard_notes {
             value["discardNotes"] = json!(true);
         }
@@ -194,7 +193,8 @@ impl Settings {
             root_name: None,
             report_root_fallback: false,
             find_all: self.find_all,
-            unasked: false,
+            unasked: self.unasked,
+            registry: self.registry.clone(),
             discard_notes: true,
         }
     }
@@ -265,15 +265,11 @@ fn render_capture(capture: &Capture) -> RenderedCapture {
             identity_name: entry.identity_name.clone(),
             ref_id: None,
             frame_key: None,
+            capture: capture.capture,
+            current_ref: entry.selector.as_ref().and_then(|selector| capture.current_refs.get(selector).cloned()),
         })
         .collect();
     RenderedCapture { entries, depths }
-}
-
-pub fn ref_identity(entry: &RenderedEntry) -> Option<String> {
-    let selector = entry.selector.as_ref()?;
-    let role = entry.role.as_ref()?;
-    Some(json!([selector, role, entry.identity_name, entry.frame_key]).to_string())
 }
 
 fn hide_values(entries: &mut [RenderedEntry]) {
@@ -714,18 +710,13 @@ async fn capture_main(
         let start_frame_generation = page.frame(&frame).map(|f| f.generation);
         let result = with_deadline(deadline, async {
             let value = match (&scope.ref_root, &scope.settings_root) {
-                (Some(id), Some((selector, role, name))) => {
-                    let checked_role = role.as_deref().filter(|r| target::aria_role(r)).map(str::to_string);
-                    let checked_name = if checked_role.is_some() { name.clone() } else { None };
+                (Some(id), Some(_)) => {
                     let mut unrooted = settings.clone();
                     unrooted.root_selector = None;
                     unrooted.root_role = None;
                     unrooted.root_name = None;
-                    let value = page
-                        .call_value(&frame, "captureRef", vec![v(id), v(checked_role), v(checked_name), v(selector), v(unrooted.to_json())], selector.contains(" >> "))
-                        .await?;
+                    let value = page.call_value(&frame, "captureRef", vec![v(id), v(unrooted.to_json())], false).await?;
                     match value["refStatus"].as_str() {
-                        Some(status) if status.starts_with("multiple:") => bail!("within {id} now matches several elements; call snapshot again for fresh refs"),
                         Some("hidden") => bail!("within {id}: the element is hidden"),
                         Some(_) => bail!("within {id} no longer matches an element (the page removed or re-rendered it); call snapshot again"),
                         None => value,
@@ -852,7 +843,8 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         root_name,
         report_root_fallback: scope.report_fallback,
         find_all: find.is_some(),
-        unasked: options.unasked.is_some(),
+        unasked: options.unasked,
+        registry: tab_state.refs.lock().unwrap().token.clone(),
         // The document asked for, a `within` frame included, keeps its notes.
         discard_notes: false,
     };
@@ -1001,70 +993,29 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
             entries.push(RenderedEntry { prefix: frame_skip_note(omitted, "maxItems reached"), ..Default::default() });
         }
 
-        // Refs carry over from the latest snapshot of this tab even if its options differed; diffing uses the
-        // separate baseline, which find snapshots do not replace.
-        let latest_previous = refs.latest.as_ref().filter(|p| p.tab == page.tab() && p.document == document).cloned();
+        // A diff compares with its own baseline, which find snapshots do not replace.
         let baseline_previous = refs.baseline.as_ref().filter(|p| p.tab == page.tab() && p.document == document).cloned();
-        let shown = refs.shown.as_ref().filter(|p| options.unasked.is_some() && p.tab == page.tab() && p.document == document && p.signature == signature).cloned();
-        let compatible_previous = shown.or_else(|| baseline_previous.clone().filter(|p| p.signature == signature));
+        let shown = refs.shown.as_ref().filter(|p| options.unasked && p.tab == page.tab() && p.document == document && p.signature == signature).cloned();
+        let compatible_previous = shown.or_else(|| baseline_previous.filter(|p| p.signature == signature));
         let mut next_ref = refs.next_ref.max(1);
-        // The latest snapshot first, then the baseline: a find snapshot shows only part of the page, and an element
-        // it left out keeps the ref the full snapshot gave it.
-        let mut reusable: HashMap<String, VecDeque<String>> = HashMap::new();
-        let mut seen_ids = std::collections::HashSet::new();
-        for previous in [&latest_previous, &baseline_previous].into_iter().flatten() {
-            for entry in &previous.entries {
-                if let (Some(id), Some(key)) = (&entry.ref_id, ref_identity(entry))
-                    && seen_ids.insert(id.clone())
-                {
-                    reusable.entry(key).or_default().push_back(id.clone());
-                }
-            }
-        }
-        // Of several same-named controls (a Delete per row) one came or went: which old ref is which is unknown, so
-        // a snapshot nobody asked for gives them new ones.
-        let count = |list: &[RenderedEntry]| {
-            let mut counts = HashMap::<String, usize>::new();
-            list.iter().filter_map(lookalike).for_each(|key| *counts.entry(key).or_default() += 1);
-            counts
-        };
-        let mut renew = std::collections::HashSet::new();
-        if let (Some(unasked), Some(previous)) = (options.unasked, &latest_previous) {
-            let before = count(&previous.entries);
-            for entry in &entries {
-                let Some(selector) = &entry.selector else { continue };
-                let previous_id = ref_identity(entry).and_then(|key| reusable.get(&key)?.front());
-                if previous_id != capture.current_refs.get(selector) && let Some(key) = lookalike(entry) {
-                    renew.insert(key);
-                }
-            }
-            for (key, now) in count(&entries) {
-                let before = before.get(&key).copied().unwrap_or(0);
-                if before.max(now) > 1 && (before != now || unasked == Unasked::NewRefsForLookalikes) {
-                    renew.insert(key);
-                }
-            }
-        }
         // Each line's ref as a full snapshot would give it, so find matches the line as it renders (ref=e5 included).
         let mut fresh: Vec<Option<u64>> = Vec::with_capacity(entries.len());
         let rendered: Vec<RenderedEntry> = entries
             .into_iter()
-            .map(|entry| match ref_identity(&entry) {
-                None => {
+            .map(|mut entry| {
+                if entry.selector.is_none() || entry.role.is_none() {
                     fresh.push(None);
-                    entry
+                    return entry;
                 }
-                Some(key) => {
-                    let renewed = lookalike(&entry).is_some_and(|key| renew.contains(&key));
-                    let reused = reusable.get_mut(&key).and_then(VecDeque::pop_front).filter(|_| !renewed);
-                    fresh.push(reused.is_none().then_some(next_ref));
-                    let id = reused.unwrap_or_else(|| {
-                        let id = format!("e{next_ref}");
-                        next_ref += 1;
-                        id
-                    });
-                    RenderedEntry { ref_id: Some(id), ..entry }
-                }
+                // The page says which ref already means this very element; every other one gets a number never used before.
+                let current = entry.current_ref.take();
+                fresh.push(current.is_none().then_some(next_ref));
+                let id = current.unwrap_or_else(|| {
+                    let id = format!("e{next_ref}");
+                    next_ref += 1;
+                    id
+                });
+                RenderedEntry { ref_id: Some(id), ..entry }
             })
             .collect();
         let lines: Vec<String> = rendered.iter().map(|e| format_line(e, e.ref_id.as_deref())).collect();
@@ -1087,16 +1038,13 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         let mut remember: HashMap<String, Vec<Value>> = HashMap::new();
         // A find or within snapshot shows part of the page: refs from an earlier snapshot of the same document stay
         // usable, and stay bound to the elements they meant (the page merges this snapshot's refs into those it remembers).
-        let partial = find.is_some() || scope.signature["kind"] != "page" || options.unasked.is_some();
+        let partial = find.is_some() || scope.signature["kind"] != "page" || options.unasked;
         let merge = partial && refs.tab == Some(page.tab()) && refs.document == Some(document);
         if !merge {
             refs.selectors.clear();
         }
         for entry in &rendered {
             let (Some(id), Some(selector), Some(role)) = (&entry.ref_id, &entry.selector, &entry.role) else { continue };
-            if merge && options.unasked.is_some() && refs.selectors.contains_key(id) {
-                continue;
-            }
             let owner = match &entry.frame_key {
                 Some(key) => frame_objects.get(key).cloned(),
                 None => root_owner.clone(),
@@ -1105,27 +1053,32 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
             let checked_role = target::aria_role(role).then(|| role.clone());
             let checked_name = if checked_role.is_some() { entry.identity_name.clone() } else { None };
             let frame = owner.as_ref().map(|(frame, _)| frame.clone()).unwrap_or_else(|| main_frame.clone());
-            remember.entry(frame).or_default().push(json!({ "id": id, "role": checked_role, "name": checked_name, "selector": selector }));
+            remember.entry(frame).or_default().push(json!({ "id": id, "role": checked_role, "name": checked_name, "selector": selector, "capture": entry.capture }));
             refs.selectors.insert(id.clone(), RefTarget { selector: selector.clone(), role: role.clone(), name: entry.identity_name.clone(), frame: owner });
         }
         refs.tab = Some(page.tab());
         refs.document = Some(document);
-        if options.unasked.is_none() {
+        if !options.unasked {
             refs.aria = None;
         }
-        let use_diff = options.diff || (options.delta && compatible_previous.is_some());
-        // Every snapshot feeds ref reuse; only non-find snapshots become the diff/delta baseline.
+        // Lines that didn't change show no ref, so when controls got new refs (their row changed) the agent needs the lines.
+        let renewed = compatible_previous.as_ref().is_some_and(|previous| {
+            let ids: std::collections::HashSet<_> = rendered.iter().filter_map(|e| e.ref_id.as_ref()).collect();
+            let lost: std::collections::HashSet<_> = previous.entries.iter().filter(|e| e.ref_id.as_ref().is_some_and(|id| !ids.contains(id))).filter_map(lookalike).collect();
+            rendered.iter().zip(&fresh).any(|(entry, fresh)| fresh.is_some() && lookalike(entry).is_some_and(|key| lost.contains(&key)))
+        });
+        let use_diff = options.diff || (options.delta && compatible_previous.is_some() && !renewed);
+        // Only non-find snapshots become the diff/delta baseline.
         let latest = Baseline { tab: page.tab(), document, signature, entries: rendered.clone(), notes: capture.notes.clone() };
-        refs.latest = Some(latest.clone());
         refs.shown = find.is_none().then(|| latest.clone());
-        if !settings.expand_navigation && options.unasked.is_none() {
+        if !settings.expand_navigation && !options.unasked {
             refs.baseline = Some(latest);
         }
         (rendered, lines, found, compatible_previous, use_diff, remember, merge)
     };
     for (frame, list) in remember {
-        let injected = list.iter().any(|r| r["selector"].as_str().map(|s| s.contains(" >> ")).unwrap_or(false));
-        let _ = tokio::time::timeout(Duration::from_secs(2), page.call_value(&frame, "rememberRefs", vec![v(list), v(merge)], injected)).await;
+        // A ref the page didn't get to keep is refused when it is used.
+        let _ = tokio::time::timeout(Duration::from_secs(2), page.call_value(&frame, "rememberRefs", vec![v(list), v(merge)], false)).await;
     }
 
     if !use_diff {
@@ -1152,7 +1105,7 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         hide_values(&mut previous_entries);
     }
     let mut lines: Vec<String> = capture.notes.clone();
-    if options.unasked.is_some() && lines == previous_notes {
+    if options.unasked && lines == previous_notes {
         lines.clear();
     }
     let (changes, added, removed, unchanged) = diff_lines(&previous_entries, &rendered);
@@ -1541,6 +1494,7 @@ mod tests {
             report_root_fallback: false,
             find_all: true,
             unasked: false,
+            registry: String::new(),
             discard_notes: false,
         };
         let json = settings.to_json();
@@ -1699,7 +1653,7 @@ mod tests {
 
     async fn run_test_capture_in(page: &Arc<TabPage>, frame: &str, follows_main: bool, deadline: Instant, settle: bool) -> Result<Capture> {
         let scope = Scope { frame: frame.into(), follows_main, settings_root: None, report_fallback: false, signature: Value::Null, owner_generation: 0, ref_root: None };
-        let settings = Settings { compact: true, expand_navigation: false, depth: 10, interactive: false, max_candidates: 1000, max_items: 200, root_selector: None, root_role: None, root_name: None, report_root_fallback: false, find_all: false, unasked: false, discard_notes: false };
+        let settings = Settings { compact: true, expand_navigation: false, depth: 10, interactive: false, max_candidates: 1000, max_items: 200, root_selector: None, root_role: None, root_name: None, report_root_fallback: false, find_all: false, unasked: false, registry: String::new(), discard_notes: false };
         let captured_frame = std::sync::Mutex::new(frame.to_string());
         capture_main(page, &scope, &captured_frame, &settings, deadline, false, settle).await
     }

@@ -26,7 +26,7 @@ pub const CAPABILITY_TAB_PAGES: &str = "tab-pages";
 /// The extension answers `net.quiet`: whether an agent tab's network went quiet in the 5 s after its document committed.
 pub const CAPABILITY_NET_QUIET: &str = "net-quiet";
 /// The Firefox WebExtension packages browse's isolated-world helpers + InjectedScript locally at this version.
-pub const CAPABILITY_FFEXT_HELPERS: &str = "ffext-helpers-v1";
+pub const CAPABILITY_FFEXT_HELPERS: &str = "ffext-helpers-v2";
 /// Explicit user-initiated disconnect (`browse disconnect`), distinct from transient drops.
 pub const CLOSE_USER_DISCONNECT: u16 = 4007;
 pub const PAIRING_SCHEME: &str = "opencode-browser-pairing-v3";

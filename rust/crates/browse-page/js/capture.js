@@ -1065,10 +1065,14 @@ return ((rootOrSettings, locatorSettings, naming) => {
       }
     }
   }
-  const finish = ({ interactiveElement, frameElement, ...rest }) => ({
-    ...rest,
-    ...interactiveElement ? { selector: cssPath(interactiveElement) } : frameElement ? { selector: frameSelector(frameElement), iframe: !0 } : {}
-  }), selected = settings.findAll ? entries.map(finish) : entries.map((entry, index) => ({ entry, index })).sort((left, right) => left.entry.priority - right.entry.priority || left.index - right.index).slice(0, settings.maxItems).sort((left, right) => left.index - right.index).map(({ entry }) => finish(entry)), needsSettle = Boolean(!settings.rootSelector && typeof MutationObserver < "u" && document.body && (Boolean(document.querySelector?.("[aria-busy='true'], .skeleton:not(.no-skeleton)")) || !selected.some((entry) => Boolean(entry.selector)) && typeof performance < "u" && performance.now() < 2500)), textNote = (() => {
+  const finish = ({ interactiveElement, frameElement, ...rest }) => {
+    const element = interactiveElement ?? frameElement;
+    if (!element)
+      return rest;
+    const selector = interactiveElement ? cssPath(interactiveElement) : frameSelector(element);
+    settings.seen?.push({ key: selector, role: rest.selectorRole ?? rest.role, name: rest.identityName, element });
+    return { ...rest, selector, ...interactiveElement ? {} : { iframe: !0 } };
+  }, selected = settings.findAll ? entries.map(finish) : entries.map((entry, index) => ({ entry, index })).sort((left, right) => left.entry.priority - right.entry.priority || left.index - right.index).slice(0, settings.maxItems).sort((left, right) => left.index - right.index).map(({ entry }) => finish(entry)), needsSettle = Boolean(!settings.rootSelector && typeof MutationObserver < "u" && document.body && (Boolean(document.querySelector?.("[aria-busy='true'], .skeleton:not(.no-skeleton)")) || !selected.some((entry) => Boolean(entry.selector)) && typeof performance < "u" && performance.now() < 2500)), textNote = (() => {
     if (settings.discardNotes && selected.length > 0 || settings.interactive || truncated || selected.length < entries.length || coveringElements.has(root))
       return;
     const skippedTags = new Set(["script", "style", "noscript", "template", "input", "textarea", "select", "svg"]), isInline = (element) => {

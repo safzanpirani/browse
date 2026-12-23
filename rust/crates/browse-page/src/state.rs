@@ -38,19 +38,38 @@ pub struct AriaRefs {
     pub ids: std::collections::HashSet<String>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct RefRegistry {
     pub tab: Option<TabId>,
     pub document: Option<u64>,
     pub selectors: HashMap<String, RefTarget>,
-    pub latest: Option<Baseline>,
     pub baseline: Option<Baseline>,
     /// What the agent saw last, snapshots browse added to another tool's result included.
     pub shown: Option<Baseline>,
     pub next_ref: u64,
+    /// Names this registry to the page, which keeps the refs' elements: after a relay restart the numbers start again.
+    pub token: String,
     pub frame_keys: HashMap<String, String>,
     pub next_frame_key: u64,
     pub aria: Option<AriaRefs>,
+}
+
+impl Default for RefRegistry {
+    fn default() -> Self {
+        use std::hash::{BuildHasher, Hasher};
+        RefRegistry {
+            tab: None,
+            document: None,
+            selectors: HashMap::new(),
+            baseline: None,
+            shown: None,
+            next_ref: 1,
+            token: format!("{:x}", std::hash::RandomState::new().build_hasher().finish()),
+            frame_keys: HashMap::new(),
+            next_frame_key: 0,
+            aria: None,
+        }
+    }
 }
 
 impl RefRegistry {
@@ -75,13 +94,15 @@ pub struct PageTab {
     tab: TabId,
     slot: Mutex<Option<Arc<Slot>>>,
     pub refs: Mutex<RefRegistry>,
+    /// Frames whose page checks a ref's element as the press arrives (`target::arm`).
+    pub armed: Mutex<Vec<String>>,
 }
 
 pub async fn tab(ctx: &ToolContext, tab: TabId) -> Result<Arc<PageTab>> {
     let state = ctx.state(tab).await?;
     Ok(state
         .get_or_insert(|| {
-            Arc::new(PageTab { tab, slot: Mutex::new(None), refs: Mutex::new(RefRegistry::default()) })
+            Arc::new(PageTab { tab, slot: Mutex::new(None), refs: Mutex::new(RefRegistry::default()), armed: Mutex::default() })
         })
         .await)
 }
@@ -176,7 +197,7 @@ mod tests {
     async fn a_new_tab_reads_the_platform_without_the_helpers() {
         let cdp = Arc::new(BlankTab { sent: Mutex::new(Vec::new()), events: broadcast::channel(16).0 });
         let ctx = ToolContext { browser: Arc::new(SingleTabBrowser::new(CdpTabDriver::new(cdp.clone()))), file_roots: Vec::new() };
-        let tab = PageTab { tab: 1, slot: Mutex::new(None), refs: Mutex::new(RefRegistry::default()) };
+        let tab = PageTab { tab: 1, slot: Mutex::new(None), refs: Mutex::new(RefRegistry::default()), armed: Mutex::default() };
         assert_eq!(tab.page(&ctx).await.unwrap().platform().as_deref(), Some("MacIntel"));
         let scripts: Vec<String> = cdp
             .sent

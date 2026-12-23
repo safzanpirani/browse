@@ -4,14 +4,16 @@
 
 use std::time::Duration;
 
-use browse_core::{TabId, ToolContext};
+use browse_core::{TabId, ToolContext, ToolOutput};
 use serde_json::{Map, Value, json};
 
-use crate::snapshot::{self, Unasked};
+use crate::snapshot;
 use crate::tools::{Ctx, open_tab};
 
-/// How long the outline may take; a page that can't be read in time keeps the result without it.
-const TIMEOUT: Duration = Duration::from_secs(3);
+/// What an action's result may take longer for the page in it.
+const AFTER_ACTION: Duration = Duration::from_millis(300);
+/// The same for a new document, whose first read sets up browse's scripts, and for an error.
+const ONCE: Duration = Duration::from_secs(1);
 /// More than this is cut at a line end: enough for a form or a results list, not for a whole article.
 const MAX_CHARS: usize = 3_000;
 
@@ -28,31 +30,39 @@ fn may_show(tab: &browse_core::TabInfo) -> bool {
     !tab.lent && tab.handoff.is_none() && !tab.options.read_only && tab.options.allowed_origins.is_none()
 }
 
-// Leave room to return the completed action before its outer timeout fires.
-async fn optional(work: impl Future<Output = Option<String>>) -> Option<String> {
-    let budget = CALL_DEADLINE.try_with(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now())
-        .saturating_sub(Duration::from_millis(100)).min(TIMEOUT)).unwrap_or(TIMEOUT);
-    if budget.is_zero() {
-        return None;
+/// `work` within `limit`, and within what the call has left to return a finished action. Err when it took longer.
+async fn within<T>(limit: Duration, work: impl Future<Output = Option<T>>) -> Result<Option<T>, ()> {
+    let left = CALL_DEADLINE.try_with(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()).saturating_sub(Duration::from_millis(100))).unwrap_or(limit);
+    if left.is_zero() {
+        return Err(());
     }
-    tokio::time::timeout(budget, work).await.ok().flatten()
+    tokio::time::timeout(limit.min(left), work).await.map_err(|_| ())
 }
 
 /// Adds `page` to an action's result: what changed on the page since the agent last saw it, or its outline when there is
-/// nothing to compare with (a new document). Not in a script (it asks for what it needs), while a dialog pauses the
-/// page, or when nothing changed.
+/// nothing to compare with (a new document) or controls got new refs. Not in a script (it asks for what it needs), while
+/// a dialog pauses the page, or when nothing changed.
 pub(crate) async fn add_page(c: &Ctx, result: &mut Map<String, Value>) {
+    let limit = if result.contains_key("navigated") { ONCE } else { AFTER_ACTION };
     if browse_core::is_in_script() || c.page.dialog().is_some() || c.page.pending_navigation().is_some() {
         return;
     }
-    if let Some(text) = optional(async {
+    let read = within(limit, async {
         if !permitted(&c.ctx, c.page.tab()).await {
             return None;
         }
-        snapshot::snapshot(&c.page, &c.tab_state, &options(true, Unasked::Usual)).await.ok()
-    }).await && !unchanged(&text)
-    {
-        result.insert("page".into(), json!(cut(&text)));
+        snapshot::snapshot(&c.page, &c.tab_state, &options(true)).await.ok()
+    });
+    match read.await {
+        Ok(Some(text)) if !unchanged(&text) => {
+            result.insert("page".into(), json!(cut(&text)));
+        }
+        Ok(_) => {}
+        Err(()) => {
+            // Nothing was shown, so the next comparison starts from the last snapshot the agent did see.
+            c.tab_state.refs.lock().unwrap().shown = None;
+            result.insert("page".into(), json!("still changing or slow to read; call snapshot to see it"));
+        }
     }
 }
 
@@ -64,9 +74,20 @@ fn unchanged(text: &str) -> bool {
 /// Whether seeing the page helps after this error: its target wasn't found, wasn't unique or couldn't be used, or it
 /// waited for something the page never showed.
 pub fn helps_with(error: &str) -> bool {
-    ["No element matches", "it must match one", "to be visible", "is not visible", "is disabled", "is not editable", "Can't reach", "no visible box", "timed out after", "Timed out after", "is stale", "Unknown snapshot ref"]
+    ["No element matches", "it must match one", "to be visible", "is not visible", "is disabled", "is not editable", "Can't reach", "no visible box", "timed out after", "Timed out after", "is stale", "refs are stale", "Unknown snapshot ref"]
         .iter()
         .any(|part| error.contains(part))
+}
+
+/// A failed call's message, with the page as it is now when that helps with the next try.
+pub(crate) async fn error_output(ctx: &ToolContext, tab: Option<&Value>, args: &Value, error: anyhow::Error) -> ToolOutput {
+    let fresh = crate::stale::fresh_snapshot(ctx, args, &error).await;
+    let message = crate::page::call_error(ctx, tab, error).await;
+    let now = match fresh {
+        Some(fresh) => Some(fresh),
+        None => after_error(ctx, browse_core::require_tab(args).ok(), &message).await,
+    };
+    ToolOutput::error(message + now.as_deref().unwrap_or(""))
 }
 
 /// The text added to an error that names a target ([helps_with]): the page as it is now, with refs to retry with.
@@ -75,13 +96,12 @@ pub async fn after_error(ctx: &ToolContext, tab: Option<TabId>, error: &str) -> 
     if browse_core::is_in_script() || !helps_with(error) {
         return None;
     }
-    let text = tokio::time::timeout(TIMEOUT + Duration::from_secs(1), async {
+    let text = within(ONCE, async {
         if !permitted(ctx, tab).await {
             return None;
         }
         let c = open_tab(ctx, tab).await.ok()?;
-        let options = options(false, if error.contains("is stale") || error.contains("Unknown snapshot ref") { Unasked::NewRefsForLookalikes } else { Unasked::Usual });
-        snapshot::snapshot(&c.page, &c.tab_state, &options).await.ok()
+        snapshot::snapshot(&c.page, &c.tab_state, &options(false)).await.ok()
     })
     .await
     .ok()
@@ -89,10 +109,10 @@ pub async fn after_error(ctx: &ToolContext, tab: Option<TabId>, error: &str) -> 
     (!text.trim().is_empty()).then(|| format!("\n\nThe page now (use these refs or names; no snapshot call needed):\n{}", cut(&text)))
 }
 
-pub(crate) fn options(delta: bool, unasked: Unasked) -> snapshot::Options {
+pub(crate) fn options(delta: bool) -> snapshot::Options {
     // A frame can be a different signed-in site. Reading it requires an explicit snapshot.
-    let args = json!({ "delta": delta, "frames": false, "timeout": TIMEOUT.as_millis() as u64 });
-    snapshot::Options { unasked: Some(unasked), ..snapshot::Options::from_args(&args) }
+    let args = json!({ "delta": delta, "frames": false, "timeout": ONCE.as_millis() as u64 });
+    snapshot::Options { unasked: true, ..snapshot::Options::from_args(&args) }
 }
 
 fn cut(text: &str) -> String {
@@ -112,8 +132,8 @@ mod tests {
     #[tokio::test]
     async fn the_optional_read_cannot_spend_the_last_of_the_action_budget() {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
-        let result = CALL_DEADLINE.scope(deadline, optional(async { panic!("started a read without enough time") })).await;
-        assert_eq!(result, None);
+        let result = CALL_DEADLINE.scope(deadline, within(AFTER_ACTION, async { panic!("started a read without enough time") })).await;
+        assert_eq!(result, Err::<Option<()>, ()>(()));
     }
 
     #[test]
@@ -123,6 +143,9 @@ mod tests {
         tab.lent = true;
         assert!(!may_show(&tab));
         tab.lent = false;
+        tab.options.read_only = true;
+        assert!(!may_show(&tab));
+        tab.options.read_only = false;
         tab.options.allowed_origins = Some(vec!["example.org".into()]);
         tab.url = "https://other.test/".into();
         assert!(!may_show(&tab));

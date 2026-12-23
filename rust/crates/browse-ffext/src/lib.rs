@@ -32,7 +32,7 @@ pub(crate) const HELPER_BUNDLE_UNSUPPORTED: &str =
     "the helper bundle version of this Firefox add-on (update or reload the add-on)";
 
 /// Expected packaged helper bundle version advertised by the Firefox extension.
-pub const EXPECTED_HELPERS_VERSION: &str = "ffext-helpers-v1";
+pub const EXPECTED_HELPERS_VERSION: &str = "ffext-helpers-v2";
 
 pub struct FfExtBrowserDriver {
     info: DriverInfo,

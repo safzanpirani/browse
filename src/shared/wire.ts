@@ -21,7 +21,7 @@ export const extensionCapabilityTabPages = "tab-pages"
 /** The extension answers `net.quiet`: whether an agent tab's network went quiet in the 5 s after its document committed. */
 export const extensionCapabilityNetQuiet = "net-quiet"
 /** The Firefox WebExtension packages browse's isolated-world helpers + InjectedScript locally at this version. */
-export const extensionCapabilityFfextHelpers = "ffext-helpers-v1"
+export const extensionCapabilityFfextHelpers = "ffext-helpers-v2"
 export const firefoxHelperBundleVersion = extensionCapabilityFfextHelpers
 
 /** The relay's default port (rust/crates/browse-relay/src/protocol.rs DEFAULT_PORT). */

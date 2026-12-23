@@ -128,23 +128,23 @@ async fn a_match_in_an_iframe_survives_a_small_max_items() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_find_snapshot_leaves_earlier_refs_on_their_elements() {
     let h = harness!(false);
-    let url = h.server.page("/lookalike", r#"<!doctype html><title>Store</title><h1>Store</h1><a href="/help">Help</a><div id="list"><button onclick="document.title='original'">Buy</button></div>"#);
+    let url = h.server.page("/lookalike", r#"<!doctype html><title>Store</title><h1>Store</h1><a href="/help">Help</a><div id="list"><button onclick="document.title='original'">View</button></div>"#);
     h.ok("navigate", json!({ "url": url })).await;
     let full = h.ok("snapshot", json!({})).await;
-    let buy = ref_of(&full, "button \"Buy\"");
-    h.ok("eval", json!({ "expression": "document.getElementById('list').insertAdjacentHTML('afterbegin', '<button onclick=\"document.title=\\'lookalike\\'\">Buy</button>'), 1" })).await;
+    let view = ref_of(&full, "button \"View\"");
+    h.ok("eval", json!({ "expression": "document.getElementById('list').insertAdjacentHTML('afterbegin', '<button onclick=\"document.title=\\'lookalike\\'\">View</button>'), 1" })).await;
     // It shows (and gives the page) a ref of its own, but not the button's.
     let found = h.ok("snapshot", json!({ "find": "Help", "context": 0 })).await;
     assert!(found.contains("link \"Help\" [ref=") && !found.contains("button"), "{found}");
-    h.json("click", json!({ "ref": buy })).await;
+    h.json("click", json!({ "ref": view })).await;
     let title = h.ok("eval", json!({ "expression": "document.title" })).await;
-    assert!(title.contains("original"), "{buy} now clicks {title}");
+    assert!(title.contains("original"), "{view} now clicks {title}");
 }
 
-/// If an earlier ref's element was removed and two lookalikes exist, an unrelated find snapshot keeps the disconnected
-/// WeakRef so refResolve still rejects the ambiguous replacement instead of clicking the first lookalike.
+/// If an earlier ref's element was removed and lookalikes took its place, the ref stays refused after an unrelated find
+/// snapshot too, instead of clicking a lookalike.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_find_snapshot_keeps_replacement_ambiguity_for_removed_refs() {
+async fn a_find_snapshot_keeps_removed_refs_refused() {
     let h = harness!(false);
     let url = h.server.page(
         "/replaced",
@@ -174,7 +174,7 @@ async fn a_find_snapshot_keeps_replacement_ambiguity_for_removed_refs() {
     let found = h.ok("snapshot", json!({ "find": "Help", "context": 0 })).await;
     assert!(found.contains(r#"link "Help" [ref="#), "{found}");
     let err = h.err("click", json!({ "ref": buy })).await;
-    assert!(err.contains("now matches 2 elements"), "expected ambiguity error: {err}");
+    assert!(err.contains("stale") && err.contains("is gone"), "{err}");
     let title = h.ok("eval", json!({ "expression": "document.title" })).await;
     assert!(!title.contains("wrong"), "clicked a lookalike after find: title={title}");
 }
@@ -220,7 +220,7 @@ async fn a_row_reused_for_another_item_makes_its_ref_stale() {
     h.json("click", json!({ "ref": deletes[0] })).await;
     assert_eq!(h.ok("eval", json!({ "expression": "document.title" })).await, "\"Rows B C\"");
     let err = h.err("click", json!({ "ref": deletes[1] })).await;
-    assert!(err.contains("stale") && err.contains("reused its row"), "{err}");
+    assert!(err.contains("stale") && err.contains("text around it changed"), "{err}");
     // The page that comes with the error names both rows anew: no old ref may now mean another row.
     let now = err.split("The page now").nth(1).expect("the page with the error");
     assert!(now.matches("button \"Delete\"").count() == 2 && deletes.iter().all(|old| !now.contains(&format!("[ref={old}]"))), "{err}");
@@ -257,6 +257,6 @@ async fn a_reordered_list_does_not_advertise_the_old_first_ref_for_a_different_r
     let now = ref_of(error.split_once("The page now").unwrap().1, "button \"Delete\"");
     h.ok("click", json!({"ref": now})).await;
     assert_eq!(h.ok("eval", json!({"expression": "document.title"})).await, "\"B\"");
-    h.ok("click", json!({"ref": first})).await;
-    assert_eq!(h.ok("eval", json!({"expression": "document.title"})).await, "\"A\"");
+    let error = h.err("click", json!({"ref": first})).await;
+    assert!(error.contains("its place among its neighbours changed"), "{error}");
 }

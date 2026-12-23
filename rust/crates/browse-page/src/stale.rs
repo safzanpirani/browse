@@ -26,7 +26,7 @@ pub(crate) async fn fresh_snapshot(ctx: &ToolContext, args: &Value, error: &anyh
     if !ctx.browser.lab_enabled(tab, LAB).await || !crate::outline::permitted(ctx, tab).await {
         return None;
     }
-    let options = crate::outline::options(false, snapshot::Unasked::NewRefsForLookalikes);
+    let options = crate::outline::options(false);
     let text = tokio::time::timeout(SNAPSHOT_TIMEOUT + Duration::from_secs(1), async {
         let c = open(ctx, args).await.ok()?;
         snapshot::snapshot(&c.page, &c.tab_state, &options).await.ok()

@@ -67,12 +67,7 @@ impl Tool for PageTool {
         .await
         {
             Ok(Ok(output)) => Ok(output),
-            Ok(Err(error)) => {
-                let fresh = crate::stale::fresh_snapshot(&hint_ctx, &call_args, &error).await;
-                let message = page::call_error(&hint_ctx, tab.as_ref(), error).await;
-                let now = if fresh.is_none() { crate::outline::after_error(&hint_ctx, browse_core::require_tab(&call_args).ok(), &message).await } else { fresh };
-                Ok(ToolOutput::error(message + now.as_deref().unwrap_or("")))
-            }
+            Ok(Err(error)) => Ok(crate::outline::error_output(&hint_ctx, tab.as_ref(), &call_args, error).await),
             Err(_) => Ok(ToolOutput::error(page::overall_timeout(&hint_ctx, tab.as_ref(), self.name, limit).await)),
         }
     }
@@ -197,6 +192,7 @@ where
     let outcome = {
         let mut input = Input::new(&c.page, human).await;
         let outcome = action(c, &mut input, &mut base).await;
+        let outcome = target::disarm(&c.page, &c.tab_state, outcome).await;
         if outcome.as_ref().err().map(|e| e.downcast_ref::<Interrupted>().is_none()).unwrap_or(false) {
             input.reset().await;
         }
@@ -680,6 +676,7 @@ async fn focus_target(
     let finish = async {
         if input.human() && c.page.call_element(&resolved.element, "isTextEntry", vec![], true).await?.as_bool() == Some(true) {
             if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() == Some(true) {
+                target::arm(&c.page, &c.tab_state, [&spec], false).await?;
                 return Ok(Some(target_label(&spec, &resolved.label)));
             }
             let (resolved, at) = actions::approach(&c.page, &c.tab_state, input, &spec, pointer_options(args, true)).await?;
@@ -708,6 +705,7 @@ async fn focus_target(
         if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true) {
             bail!("{} did not take focus (it may be disabled, hidden or not focusable), so no keys were sent", label);
         }
+        target::arm(&c.page, &c.tab_state, [&spec], false).await?;
         Ok(Some(label))
     };
     if arm_after_resolve {
@@ -1045,6 +1043,7 @@ async fn drag(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                 }
                 None => to_point.unwrap(),
             };
+            target::arm(&c.page, &c.tab_state, from_spec.iter().chain(&to_spec), true).await?;
             let outcome = input.drag(from, to, steps).await?;
             if outcome == DragOutcome::Dropped {
                 out.insert("html5".into(), json!(true));

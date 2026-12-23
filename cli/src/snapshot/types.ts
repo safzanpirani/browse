@@ -129,6 +129,8 @@ export type SnapshotCaptureSettings = {
    * reads. The document a snapshot targets, a `within` frame included, keeps its notes.
    */
   readonly discardNotes?: boolean
+  /** Filled with the element behind each entry that has a selector, for a caller in the page (js/helpers.js). */
+  readonly seen?: { key: string; role: string; name?: string; element: Element }[]
 }
 
 export type SnapshotCaptureResult = {

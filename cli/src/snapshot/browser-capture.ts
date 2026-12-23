@@ -941,14 +941,14 @@ const captureSnapshotInBrowser = (
       }
     }
   }
-  const finish = ({ interactiveElement, frameElement, ...rest }: PendingEntry): BrowserEntry => ({
-    ...rest,
-    ...(interactiveElement
-      ? { selector: cssPath(interactiveElement) }
-      : frameElement
-      ? { selector: frameSelector(frameElement), iframe: true }
-      : {}),
-  })
+  const finish = ({ interactiveElement, frameElement, ...rest }: PendingEntry): BrowserEntry => {
+    const element = interactiveElement ?? frameElement
+    if (!element) return rest
+    const selector = interactiveElement ? cssPath(interactiveElement) : frameSelector(element)
+    // The caller keeps the element itself for the entry's ref.
+    settings.seen?.push({ key: selector, role: rest.selectorRole ?? rest.role, name: rest.identityName, element })
+    return { ...rest, selector, ...(interactiveElement ? {} : { iframe: true }) }
+  }
   // A find snapshot matches its query over every candidate, in page order, instead of the first maxItems by priority,
   // which a long page fills before reaching a late match. The caller matches (with a linear-time regex engine, never
   // the page's), so a match is judged on the line as the snapshot renders it.

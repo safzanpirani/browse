@@ -50,8 +50,8 @@ use crate::page::{Element, ElementOr, TabPage, v};
 use crate::state::PageTab;
 
 /// How long an action waits for a ref that no longer matches its element before failing: long enough for a brief
-/// "Saving…" label or a re-mount, far shorter than the action timeout.
-const STALE_GRACE: Duration = Duration::from_millis(3_000);
+/// "Saving…" label, far shorter than the action timeout.
+const STALE_GRACE: Duration = Duration::from_millis(1_000);
 const POLL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone)]
@@ -231,30 +231,16 @@ async fn resolve_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, options
         }
         None => page.main_frame(),
     };
-    let role = aria_role(&target.role).then(|| target.role.clone());
-    let name = if role.is_some() { target.name.clone() } else { None };
-    let injected = target.selector.contains(" >> ");
     let started = Instant::now();
     let mut first_miss: Option<Instant> = None;
     let mut hidden;
     loop {
         page.ensure_no_dialog()?;
         let result = page
-            .call_element_result(&frame, "refResolve", vec![v(&normalized), v(&role), v(&name), v(&target.selector)], injected)
+            .call_element_result(&frame, "refResolve", vec![v(&normalized)], false)
             .await?;
         match result {
             ElementOr::Element(element) => return Ok(element),
-            ElementOr::Status(status) if status.starts_with("multiple:") => {
-                let rest = &status["multiple:".len()..];
-                let (count, previews) = rest.split_once(':').unwrap_or((rest, ""));
-                let shown: Vec<String> = previews.lines().map(|line| format!("  {line}")).collect();
-                bail!(
-                    "Ref {id} ({} {:?}) now matches {count} elements, so browse can't tell which one it was; call snapshot again for fresh refs, or use a more specific selector:\n{}",
-                    target.role,
-                    target.name.clone().unwrap_or_default(),
-                    shown.join("\n")
-                );
-            }
             ElementOr::Status(status) if status == "hidden" => {
                 hidden = true;
                 first_miss = None;
@@ -264,7 +250,7 @@ async fn resolve_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, options
                 let first = *first_miss.get_or_insert_with(Instant::now);
                 if options.act && first.elapsed() >= STALE_GRACE {
                     let message = page
-                        .call_value(&frame, "refStale", vec![v(&normalized), v(&target.role), v(&target.name), v(&target.selector)], injected)
+                        .call_value(&frame, "refStale", vec![v(&normalized), v(&target.role), v(&target.name)], false)
                         .await?;
                     return Err(stale(message.as_str().unwrap_or("the ref is stale; call snapshot again")));
                 }
@@ -275,12 +261,54 @@ async fn resolve_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, options
                 return Err(missing(format!("Ref {id} ({} {:?}) is hidden (waited {} ms for it to become visible)", target.role, target.name.clone().unwrap_or_default(), options.timeout.as_millis())));
             }
             let message = page
-                .call_value(&frame, "refStale", vec![v(&normalized), v(&target.role), v(&target.name), v(&target.selector)], injected)
+                .call_value(&frame, "refStale", vec![v(&normalized), v(&target.role), v(&target.name)], false)
                 .await?;
             return Err(stale(message.as_str().unwrap_or("the ref is stale; call snapshot again")));
         }
         tokio::time::sleep(POLL).await;
     }
+}
+
+/// Has the page check, as the press arrives, that these refs still mean the elements they were given for ([disarm] ends
+/// it): a list can shift between browse's last look and the press. Fails when one already doesn't. Selectors mean
+/// whatever they match, so they aren't checked. `once`: only the first press counts (a drag moves its own row).
+pub async fn arm<'a>(page: &Arc<TabPage>, tab_state: &PageTab, specs: impl IntoIterator<Item = &'a Spec>, once: bool) -> Result<()> {
+    let mut frames: Vec<(String, Vec<String>)> = Vec::new();
+    for spec in specs {
+        let Spec::Ref(id) = spec else { continue };
+        let id = id.strip_prefix('@').unwrap_or(id);
+        let frame = match tab_state.refs.lock().unwrap().selectors.get(id) {
+            Some(target) => target.frame.as_ref().map(|(frame, _)| frame.clone()).unwrap_or_else(|| page.main_frame()),
+            None => continue,
+        };
+        match frames.iter_mut().find(|(f, _)| *f == frame) {
+            Some((_, ids)) => ids.push(id.to_string()),
+            None => frames.push((frame, vec![id.to_string()])),
+        }
+    }
+    for (frame, ids) in frames {
+        if let Some(reason) = page.call_value(&frame, "refArm", vec![v(&ids), v(once)], false).await?.as_str() {
+            return Err(stale(format!("ref {} is stale: it {reason}; call snapshot again", ids.join(", "))));
+        }
+        tab_state.armed.lock().unwrap().push(frame);
+    }
+    Ok(())
+}
+
+/// Ends [arm] after an action; one that went through fails when the page stopped its press.
+pub async fn disarm(page: &Arc<TabPage>, tab_state: &PageTab, outcome: Result<()>) -> Result<()> {
+    let frames = std::mem::take(&mut *tab_state.armed.lock().unwrap());
+    for frame in frames {
+        // A paused or leaving page can't answer; its check ends by itself after three seconds.
+        if page.dialog().is_some() || page.pending_navigation().is_some() {
+            break;
+        }
+        let answer = tokio::time::timeout(Duration::from_millis(300), page.call_value(&frame, "refDisarm", vec![], false)).await;
+        if let (Ok(Ok(Value::String(reason))), true) = (answer, outcome.is_ok()) {
+            return Err(stale(format!("the page changed as browse pressed, so nothing was pressed: the ref is stale, its element {reason}; call snapshot again")));
+        }
+    }
+    outcome
 }
 
 async fn resolve_aria_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, seq: u32, playwright_ref: &str, options: ResolveOptions) -> Result<Element> {
@@ -307,7 +335,7 @@ async fn resolve_aria_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, se
             ElementOr::Status(_) => {}
         }
         if Instant::now() >= deadline {
-            return Err(stale(format!("Aria ref {id} no longer matches an element (the page re-rendered it); call snapshot again")));
+            return Err(stale(format!("Aria ref {id} no longer matches an element (the page re-rendered it, or the item around it changed); call snapshot without mode for current refs")));
         }
         tokio::time::sleep(POLL).await;
     }

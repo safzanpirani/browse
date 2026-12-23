@@ -167,28 +167,103 @@
     const r = element.getBoundingClientRect()
     return { x: r.left, y: r.top, width: r.width, height: r.height }
   }
-  // Rows of lookalike refs (one "Delete" button per row): for each element, the highest ancestor below body that holds
-  // it and no other lookalike, with its text. A list drawn by index keeps its row elements and writes the next item into
-  // them, so the button reads the same while its row now reads as another row did. Rows with very long text are skipped
-  // (the lookalikes sit far apart).
-  const ROW_TEXT_MAX = 2000
-  const rowText = (row) => (row.textContent || "").replace(/\s+/g, " ").trim()
-  const lookalikeRows = (elements) => {
+  // What a ref means: one node, with the item around it. A list drawn by index keeps its nodes and writes the next item
+  // into them, and a detail pane keeps its one Delete button while another record loads, so the node alone doesn't say
+  // which item a control acts on. A ref is refused once anything recorded here changed (`changed`).
+  const TEXT_MAX = 5000
+  const SKIP_TEXT = new Set(["script", "style", "noscript", "template", "textarea"])
+  // Controls that delete, send, pay or decide: any change of the text around them counts, also around a nameless button.
+  const NAMELESS = new Set(["button", "link", "menuitem"])
+  const GRAVE = /\b(?:delete|remove|discard|erase|destroy|trash|archive|clear|reset|revoke|cancel|end|stop|terminate|kill|unsubscribe|unfollow|unlink|disconnect|leave|block|ban|kick|report|send|submit|post|publish|reply|forward|share|invite|call|pay|buy|order|checkout|check out|purchase|subscribe|donate|transfer|withdraw|refund|confirm|approve|accept|agree|decline|reject|merge|deploy|sign|yes|ok|okay)\b|[✕✖✗×🗑]/iu
+  const ITEMS = "dialog, [role=dialog], [role=alertdialog], form, tr, [role=row], li, [role=listitem], article, [role=article], section, aside, main, [role=main]"
+  const HEADINGS = "h1, h2, h3, h4, h5, h6, [role=heading]"
+  const parentOf = (element) => element.parentElement ?? element.getRootNode().host ?? null
+  const holds = (outer, element) => {
+    for (let at = element; at; at = parentOf(at)) if (at === outer) return true
+    return false
+  }
+  // An element's own text, open shadow roots included and what the user types left out; cut after TEXT_MAX.
+  const itemText = (element) => {
+    let text = ""
+    const walk = (node) => {
+      if (text.length > TEXT_MAX) return
+      if (node.nodeType === 3) text += node.data + " "
+      else if (node.nodeType === 11 || (node.nodeType === 1 && !SKIP_TEXT.has(node.localName) && !node.isContentEditable)) {
+        if (node.shadowRoot) walk(node.shadowRoot)
+        for (const child of node.childNodes) walk(child)
+      }
+    }
+    walk(element)
+    return text.replace(/\s+/g, " ").trim()
+  }
+  // Ages, durations and percentages tick without the item changing; amounts, dates and clock times don't.
+  const steady = (text) => text.replace(/\b\d+(?:\.\d+)?\s?(?:%|(?:ms|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?)\b)/g, "#")
+  const placeOf = (element) => Array.prototype.indexOf.call(element.parentNode?.children ?? [], element)
+  const marksOf = (row) => Array.from(row.querySelectorAll("[href], [src], [id]")).slice(0, 12).map((n) => n.getAttribute("href") || n.getAttribute("src") || n.id).join("\n")
+  const headingOf = (row) => {
+    for (let at = row; at; at = parentOf(at)) {
+      const found = at.querySelectorAll(HEADINGS)
+      if (found.length > 0) return Array.from(found).slice(0, 5).map(itemText).join("\n")
+    }
+    return ""
+  }
+  // For each lookalike, the highest ancestor that holds it and no other: its row. Lookalikes that share their parent
+  // get that parent.
+  const rowsOf = (elements) => {
     const counts = new Map()
     for (const element of elements) {
-      for (let parent = element.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
-        counts.set(parent, (counts.get(parent) ?? 0) + 1)
-      }
+      for (let at = parentOf(element); at && at !== document.body; at = parentOf(at)) counts.set(at, (counts.get(at) ?? 0) + 1)
     }
     return elements.map((element) => {
       let row = null
-      for (let parent = element.parentElement; parent && parent !== document.body && counts.get(parent) === 1; parent = parent.parentElement) {
-        row = parent
+      for (let at = parentOf(element); at && at !== document.body && counts.get(at) === 1; at = parentOf(at)) {
+        if (row && itemText(at).length > TEXT_MAX) break
+        row = at
       }
-      if (!row) return null
-      const text = rowText(row)
-      return text.length > ROW_TEXT_MAX ? null : { row: new WeakRef(row), text }
+      return row ?? parentOf(element)
     })
+  }
+  // The item a single control acts on: the closest container that says more than the control does.
+  const itemOf = (element) => {
+    const own = itemText(element)
+    let row = null
+    for (let at = parentOf(element); at && at !== document.body; at = parentOf(at)) {
+      const text = itemText(at)
+      if (row && text.length > TEXT_MAX) break
+      row = at
+      if (at.matches(ITEMS) && text !== own) break
+    }
+    return row ?? parentOf(element)
+  }
+  const around = (target, element, row) => ({
+    text: itemText(row),
+    place: target.twin ? placeOf(row) : 0,
+    spot: target.exact ? placeOf(element) : 0,
+    marks: target.twin ? marksOf(row) : "",
+    heading: target.exact && !target.twin ? headingOf(row) : "",
+  })
+
+  // What each element of a snapshot is recorded as, by its key: [{ key, role, name, element }].
+  const targetsOf = (seen, truncated) => {
+    const targets = new Map()
+    for (const group of Map.groupBy(seen, (item) => `${item.role}\n${item.name ?? ""}`).values()) {
+      const twin = group.length > 1
+      const { role, name } = group[0]
+      const exact = name ? GRAVE.test(name) : NAMELESS.has(role)
+      const rows = twin ? rowsOf(group.map((item) => item.element)) : [exact || truncated ? itemOf(group[0].element) : null]
+      const made = group.map((item, index) => {
+        const target = { element: new WeakRef(item.element), twin, exact, exactText: exact, row: rows[index] && new WeakRef(rows[index]) }
+        if (rows[index]) Object.assign(target, around(target, item.element, rows[index]))
+        targets.set(item.key, target)
+        return target
+      })
+      if (!twin || exact) continue
+      // Rows that differ only in what ticks ("3 min ago") are told apart by exactly that.
+      const counts = new Map()
+      for (const { text } of made) counts.set(steady(text), (counts.get(steady(text)) ?? 0) + 1)
+      for (const target of made) target.exactText = counts.get(steady(target.text)) > 1
+    }
+    return targets
   }
 
   return {
@@ -196,31 +271,17 @@
 
     // Compact snapshot capture (today's snapshot()).
     capture(settings) {
-      const result = withEpoch(domEpoch(), capture(settings))
-      if (settings.unasked && this.refIds) {
-        // A positional selector can still match after two rows swap. Only advertise a saved
-        // ref at that position if it still names this very node and its original row.
-        result.currentRefs = Object.create(null)
-        for (const { selector } of result.entries) {
-          if (!selector || (selector.includes(" >> ") && !this.inj)) continue
-          const element = this.first(selector)
-          const id = this.refIds.get(element)
-          if (id && this.refElements.get(id)?.deref() === element && !this.refMoved(id, element)) {
-            result.currentRefs[selector] = id
-          }
-        }
-      }
-      return result
+      return this.captured(settings, undefined)
     },
     captureWithin(element, settings) {
-      return withEpoch(domEpoch(), capture(element, settings))
+      return this.captured(settings, element)
     },
     // A within root given as a snapshot ref, resolved as actions resolve it (selector chains through shadow roots
     // included). { refStatus } when it doesn't resolve to one element.
-    captureRef(id, role, name, selector, settings) {
-      const found = this.refResolve(id, role, name, selector)
+    captureRef(id, settings) {
+      const found = this.refResolve(id)
       if (typeof found === "string") return { refStatus: found }
-      return withEpoch(domEpoch(), capture(found, settings))
+      return this.captured(settings, found)
     },
     // A within root given as a Playwright selector: the only match, else the first visible one with a note, as the
     // CSS path in capture does. null when nothing matches.
@@ -229,10 +290,37 @@
       if (matches.length === 0) return null
       const visible = (element) => element.checkVisibility?.({ visibilityProperty: true }) ?? true
       const root = matches.length === 1 ? matches[0] : (matches.find(visible) ?? matches[0])
-      const result = withEpoch(domEpoch(), capture(root, settings))
+      const result = this.captured(settings, root)
       if (matches.length > 1) {
         const which = visible(root) ? "the first visible one" : "the first (none is visible)"
         result.notes = [`within "${selector}" matched ${matches.length} elements; showing ${which}`, ...(result.notes || [])]
+      }
+      return result
+    },
+
+    // Runs a capture and keeps, for the refs it may get, the very nodes it saw with the item around each: looking them up
+    // again when the refs are handed out could find another row. `currentRefs` names the refs that still mean their node.
+    captured(settings, root) {
+      if (!this.refs || this.registry !== settings.registry) {
+        // Another relay's numbers: the ones it gives out again mean other elements.
+        this.registry = settings.registry
+        this.refs = new Map()
+        this.refIds = new WeakMap()
+        this.captures = new Map()
+      }
+      const seen = []
+      const own = { ...settings, seen }
+      const result = withEpoch(domEpoch(), root ? capture(root, own) : capture(own))
+      const naming = createNaming()
+      const targets = targetsOf(seen, result.truncated)
+      this.captureId = (this.captureId ?? 0) + 1
+      this.captures.set(this.captureId, targets)
+      this.captures.delete(this.captureId - 6)
+      result.capture = this.captureId
+      result.currentRefs = {}
+      for (const { key: selector, element } of seen) {
+        const id = this.refIds.get(element)
+        if (id && this.refs.has(id) && this.changed(this.refs.get(id), naming) === null) result.currentRefs[selector] = id
       }
       return result
     },
@@ -266,11 +354,10 @@
       const target = nearMissTarget(last.name, last.body)
       if (!target) return null
       const naming = createNaming()
-      const refs = new Map()
-      for (const [id, ref] of this.refElements ?? []) {
-        const element = ref.deref()
-        if (element && element.isConnected) refs.set(element, id)
-      }
+      const refs = { get: (element) => {
+        const id = this.refIds?.get(element)
+        return id && this.refs.has(id) && this.changed(this.refs.get(id), naming) === null ? id : null
+      } }
       const describe = (element, role, distance) => ({ role, name: naming.identityNameFor(element, role) || "", ref: refs.get(element) ?? null, distance })
       const want = target.name == null ? null : textKey(target.name)
       const rank = (list) => list
@@ -309,119 +396,127 @@
       return { role: target.role, items: rank(close) }
     },
 
-    // Snapshot refs: the elements matching the ref's selector that still have its role and exact name and are not
-    // hidden from assistive technology.
-    refMatches(role, name, selector) {
-      const naming = createNaming()
-      const bySelector = selector.includes(" >> ") ? this.queryAll(selector) : Array.from(document.querySelectorAll(selector))
-      const sameRole = role == null ? bySelector : bySelector.filter((element) => naming.roleFor(element) === role)
-      const matches = role == null
-        ? sameRole
-        : sameRole.filter((element) => !hiddenFromAria(element) && (name == null || naming.identityNameFor(element, role) === name))
-      return { naming, sameRole, matches }
-    },
-    // Remembers the element behind each ref of a snapshot (weakly, in this world only, invisible to the page), so a
-    // ref keeps meaning that element even when a lookalike is inserted before it. With merge (a find snapshot, which
-    // shows part of the page), the refs it didn't show keep the elements they meant, never looked up again.
+    // Binds the refs of a capture to the nodes it saw. A ref is given once: it never moves to another node, and one whose
+    // item changed gets a successor with a new number, so an old one in anybody's hands is refused. With merge (a
+    // snapshot that shows part of the page) the refs it didn't show stay.
     rememberRefs(refs, merge) {
-      // Keep the WeakRef even after GC: an old ID must not fall back to the one remaining twin.
-      if (!merge || !this.refElements) {
-        this.refElements = new Map()
-        this.refIds = new WeakMap()
-        this.refRows = new Map()
+      const before = this.refs ?? new Map()
+      if (!merge) this.refs = new Map()
+      for (const { id, capture, selector, role, name } of refs) {
+        const target = this.captures?.get(capture)?.get(selector)
+        const element = target?.element.deref()
+        if (!element) continue
+        const known = this.refIds.get(element) === id ? before.get(id) : undefined
+        this.refs.set(id, known ?? { ...target, role, name: role == null ? null : name ?? "", own: role == null ? steady(itemText(element)) : "" })
+        this.refIds.set(element, id)
       }
-      // This snapshot's refs that share a role and name with another of its refs, by role and name.
-      const lookalikes = new Map()
-      for (const ref of refs) {
-        this.refElements.delete(ref.id)
-        this.refRows.delete(ref.id)
-        try {
-          const { matches } = this.refMatches(ref.role, ref.name, ref.selector)
-          if (matches.length !== 1) continue
-          this.refElements.set(ref.id, new WeakRef(matches[0]))
-          this.refIds.set(matches[0], ref.id)
-          if (ref.role == null) continue
-          const key = `${ref.role}\n${ref.name ?? ""}`
-          if (!lookalikes.has(key)) lookalikes.set(key, [])
-          lookalikes.get(key).push({ id: ref.id, element: matches[0] })
-        } catch {}
-      }
-      for (const group of lookalikes.values()) {
-        if (group.length < 2) continue
-        const rows = lookalikeRows(group.map((item) => item.element))
-        // Shared by the group's rows: what each row read at the snapshot.
-        const texts = new Set(rows.filter(Boolean).map((row) => row.text))
-        group.forEach((item, index) => {
-          if (rows[index]) this.refRows.set(item.id, { ...rows[index], texts })
-        })
-      }
-      return this.refElements.size
+      return this.refs.size
     },
-    // True when the page reused the remembered element of a lookalike ref for another item: the element left its row,
-    // or its row now reads as another row of the group read at the snapshot (the items shifted, as in a list drawn by
-    // index after a delete). Other edits inside the row (a progress label, a timer) don't count.
-    refMoved(id, element) {
-      const entry = this.refRows?.get(id)
-      if (!entry) return false
-      const row = entry.row.deref()
-      if (!row || !row.isConnected || !row.contains(element)) return true
-      const text = rowText(row)
-      return text !== entry.text && entry.texts.has(text)
+    // How a ref's target differs from what the ref was given for; null when it is the same. `after` holds what the
+    // agent's own press just did to the item (a label that reads "Deleting…").
+    changed(target, naming, after) {
+      const element = target.element.deref()
+      if (!element?.isConnected) return "is gone; the page removed or re-rendered it"
+      if (target.role != null) {
+        const role = naming.roleFor(element)
+        const name = naming.identityNameFor(element, role) || ""
+        if (role !== target.role) return `is now ${role} ${quoted(name)}`
+        if (name !== target.name && name !== after?.name) return `now reads ${quoted(name)}`
+      } else if (steady(itemText(element)) !== target.own && !after) return "reads differently now"
+      if (!target.row) return null
+      const row = target.row.deref()
+      if (!row?.isConnected || !holds(row, element)) return "is still on the page, but it left its row"
+      const now = around(target, element, row)
+      const same = (key) => now[key] === target[key] || now[key] === after?.[key]
+      if (!same("text") && (target.exactText || steady(now.text) !== steady(target.text))) return "is still on the page, but the text around it changed, so it may belong to another item now"
+      if (!same("heading") || !same("marks")) return "is still on the page, but the page around it shows another item now"
+      if (!same("place") || !same("spot")) return "is still on the page, but its place among its neighbours changed"
+      return null
     },
-    // A remembered node that was replaced is stale even if its selector now has one match.
-    refResolve(id, role, name, selector) {
+    // The node of a ref, "hidden", or "none" when it isn't the one the ref was given for.
+    refResolve(id) {
+      const target = this.refs?.get(id)
+      if (!target || this.changed(target, createNaming()) !== null) return "none"
+      const element = target.element.deref()
+      return target.role != null && hiddenFromAria(element) ? "hidden" : element
+    },
+    refStale(id, role, name) {
+      const target = this.refs?.get(id)
+      const change = target ? this.changed(target, createNaming()) : "is gone; the page removed or re-rendered it"
+      return `ref ${id} is stale: ${role} ${quoted(name ?? "")} ${change ?? "changed while browse looked at it"}; call snapshot again`
+    },
+    // The page can change between the last look and the press, so the page's own thread checks the refs once more as the
+    // press arrives, before any handler of the page sees it, and stops a press that would act on another item.
+    // Returns why a ref can't be pressed, or null. `once`: only the first press counts (a drag moves its own row).
+    refArm(ids, once) {
       const naming = createNaming()
-      const remembered = this.refElements?.get(id)?.deref()
-      if (remembered && remembered.isConnected) {
-        if (role == null) return remembered
-        if (naming.roleFor(remembered) !== role || (name != null && naming.identityNameFor(remembered, role) !== name)) return "none"
-        if (this.refMoved(id, remembered)) return "none"
-        return hiddenFromAria(remembered) ? "hidden" : remembered
+      const targets = []
+      for (const id of ids) {
+        const target = this.refs?.get(id)
+        const reason = target ? this.changed(target, naming) : "is gone"
+        if (reason !== null) return reason
+        targets.push(target)
       }
-      const { sameRole, matches } = this.refMatches(role, name, selector)
-      const preview = (list) => list.slice(0, 4).map((element) => {
-        const elementRole = naming.roleFor(element)
-        const label = elementRole ? `${elementRole} ${quoted(naming.identityNameFor(element, elementRole) || "")}` : element.localName
-        const html = element.outerHTML.replace(/\s+/g, " ")
-        return `${label}: ${html.length > 100 ? html.slice(0, 100) + "…" : html}`
-      }).join("\n")
-      if (matches.length > 1) return `multiple:${matches.length}:${preview(matches)}`
-      if (matches.length === 1) {
-        // Still report ambiguity when several replacements are possible.
-        if (this.refElements?.has(id) && role != null) {
-          const local = matches[0].localName
-          const lookalikes = Array.from(document.querySelectorAll(local)).filter((element) => naming.roleFor(element) === role && !hiddenFromAria(element) && (name == null || naming.identityNameFor(element, role) === name))
-          if (lookalikes.length > 1) return `multiple:${lookalikes.length}:${preview(lookalikes)}`
+      this.armed = { targets, once, until: performance.now() + 3000, reason: null, pressed: false }
+      if (!this.guarding) {
+        this.guarding = true
+        const guard = (event) => this.guard(event)
+        for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "auxclick", "keydown"]) window.addEventListener(type, guard, { capture: true })
+      }
+      return null
+    },
+    refDisarm() {
+      const reason = this.armed?.reason ?? null
+      this.armed = null
+      return reason
+    },
+    guard(event) {
+      const armed = this.armed
+      if (!armed || !event.isTrusted) return
+      if (performance.now() > armed.until) {
+        this.armed = null
+        return
+      }
+      const key = event.type === "keydown"
+      if (armed.reason === null) {
+        if (armed.pressed && (key || armed.once)) return
+        // One input arrives as several events (pointerdown, mousedown); what the first one's handlers did is the page's answer.
+        if (event.timeStamp === armed.stamp) return
+        const naming = createNaming()
+        const path = event.composedPath()
+        for (const target of armed.targets) {
+          const element = target.element.deref()
+          const inside = path.indexOf(element)
+          if (!key && target.role != null) {
+            // Only what lies inside the target, or everything when the press misses it.
+            const twin = (inside < 0 ? path : path.slice(0, inside)).find((n) => n.nodeType === 1 && naming.roleFor(n) === target.role && (naming.identityNameFor(n, target.role) || "") === (target.name ?? ""))
+            if (twin && !armed.targets.some((t) => t.element.deref() === twin)) armed.reason = "moved, and another one like it is in its place"
+          }
+          // A later event of the press that doesn't concern the target (Enter in a field clicks the form's button).
+          if (armed.pressed && inside < 0) continue
+          armed.reason ??= this.changed(target, naming, target.after)
         }
-        return this.refElements?.has(id) ? "none" : matches[0]
       }
-      if (role != null && sameRole.some(hiddenFromAria)) return "hidden"
-      return "none"
+      if (armed.reason !== null) {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        return
+      }
+      armed.pressed = true
+      armed.stamp = event.timeStamp
+      setTimeout(() => {
+        for (const target of armed.targets) {
+          const element = target.element.deref()
+          const row = target.row?.deref()
+          target.after = element && { name: target.role == null ? "" : createNaming().identityNameFor(element, target.role) || "", ...(row ? around(target, element, row) : {}) }
+        }
+      }, 0)
     },
     // The first element for a snapshot selector (CSS, or a `host >> inner` chain through shadow roots).
     first(selector) {
       if (selector.includes(" >> ")) return this.queryAll(selector)[0] ?? "none"
       return document.querySelector(selector) ?? "none"
     },
-    refStale(id, role, name, selector) {
-      const naming = createNaming()
-      const remembered = this.refElements?.get(id)?.deref()
-      if (remembered && remembered.isConnected && this.refMoved(id, remembered)) {
-        return `ref ${id} is stale: ${role} ${quoted(name ?? "")} is still on the page, but the page reused its row for another item; call snapshot again`
-      }
-      const bySelector = selector.includes(" >> ") ? this.queryAll(selector) : Array.from(document.querySelectorAll(selector))
-      const was = `${role} ${quoted(name ?? "")}`
-      const current = bySelector.length === 1 ? bySelector[0] : undefined
-      const change = current
-        ? naming.roleFor(current) === role
-          ? `now reads ${quoted(naming.identityNameFor(current, role))}`
-          : `is now ${naming.roleFor(current)} ${quoted(naming.identityNameFor(current, naming.roleFor(current)))}`
-        : bySelector.length === 0
-        ? "is gone; the page removed or re-rendered it"
-        : `is gone; its selector now matches ${bySelector.length} other elements`
-      return `ref ${id} is stale: ${was} ${change}; call snapshot again`
-    },
-
     // Aria snapshot (Playwright's AI mode) with editable values redacted, as cli/src/snapshot/aria-snapshot.ts does.
     ariaSnapshot(element, options) {
       const restore = this.redact()
@@ -429,14 +524,25 @@
         return this.inj.ariaSnapshotJSON(element || document.body || document.documentElement, { mode: "ai", ...options })
       } finally {
         restore()
+        if (this.ariaInj !== this.inj) [this.ariaInj, this.ariaTargets] = [this.inj, new Map()]
+        const naming = createNaming()
+        const seen = Array.from(this.inj._lastAriaSnapshotForQuery?.info ?? [], ([key, { element }]) => {
+          const role = naming.roleFor(element) || null
+          return { key, role, name: role && (naming.identityNameFor(element, role) || ""), element }
+        }).filter((item) => !this.ariaTargets.has(item.key))
+        const targets = targetsOf(seen)
+        for (const { key, role, name, element } of seen) this.ariaTargets.set(key, { ...targets.get(key), role, name, own: role == null ? steady(itemText(element)) : "" })
       }
     },
     renderAria(json) {
       return this.inj.__renderYaml(json)
     },
+    // Playwright keeps a ref on its node while role and name stay, so what is around it is checked here, against the
+    // first time the ref was given.
     ariaRef(ref) {
-      const matches = this.queryAll(`aria-ref=${ref}`)
-      return matches[0] ?? "none"
+      const element = this.queryAll(`aria-ref=${ref}`)[0]
+      const target = this.ariaTargets?.get(ref)
+      return element && target?.element.deref() === element && this.changed(target, createNaming()) === null ? element : "none"
     },
     // How an iframe reads in an aria snapshot: its title (or aria-label, name, src host) and src host.
     iframeInfo(element) {

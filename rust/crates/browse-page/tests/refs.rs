@@ -1,0 +1,224 @@
+//! A snapshot ref means one node of one item, and is refused once it could mean another: against a real headless
+//! Chromium (skipped when none is installed; set BROWSE_TEST_CHROME).
+
+mod support;
+
+use serde_json::{Value, json};
+use support::Harness;
+
+macro_rules! harness {
+    ($human:expr) => {
+        match Harness::start($human).await {
+            Some(h) => h,
+            None => {
+                eprintln!("no Chromium found; skipping");
+                return;
+            }
+        }
+    };
+}
+
+/// The refs of the lines that hold `needle`, in page order.
+fn refs_of(snapshot: &str, needle: &str) -> Vec<String> {
+    let id = |line: &str| line.split("[ref=").nth(1)?.split([']', ' ']).next().map(str::to_string);
+    snapshot.lines().filter(|line| line.contains(needle)).filter_map(id).collect()
+}
+
+async fn eval(h: &Harness, expression: &str) -> Value {
+    h.json("eval", json!({ "expression": expression, "world": "main" })).await
+}
+
+/// A list whose rows are redrawn three ways: keyed (nodes move with their item), by index (nodes stay, their text
+/// changes) and from scratch (every node is new). `clicks` holds the item each press acted on.
+const LIST: &str = r#"<!doctype html><title>List</title><main><h1>Files</h1><ul id="list"></ul></main>
+<script>
+  let items = [], mode = 'keyed', label = 'Delete', next = 0, nodes = new Map(), clicks = [], seed = 1
+  const list = document.getElementById('list')
+  const random = (n) => { seed = (seed * 48271) % 2147483647; return seed % n }
+  const row = (item) => {
+    const li = document.createElement('li')
+    li.innerHTML = '<span></span> <button></button>'
+    li.item = item
+    li.lastChild.textContent = label
+    li.lastChild.onclick = () => clicks.push(li.item)
+    return li
+  }
+  const write = (li, item) => { li.item = item; li.firstChild.textContent = item }
+  const draw = () => {
+    if (mode === 'keyed') list.replaceChildren(...items.map((item) => { if (!nodes.has(item)) nodes.set(item, row(item)); write(nodes.get(item), item); return nodes.get(item) }))
+    else if (mode === 'index') {
+      while (list.children.length > items.length) list.lastChild.remove()
+      items.forEach((item, i) => { if (!list.children[i]) list.append(row(item)); write(list.children[i], item) })
+    } else list.replaceChildren(...items.map((item) => { const li = row(item); write(li, item); return li }))
+  }
+  const start = (s, m, l) => {
+    seed = s * 7919 + 1; mode = m; label = l; clicks = []; nodes = new Map(); list.replaceChildren()
+    items = Array.from({ length: 2 + random(5) }, () => 'file ' + next++)
+    draw()
+    return items
+  }
+  window.redraw = (kind, target) => {
+    const others = items.filter((item) => item !== target)
+    if (kind === 'remove target') items = others
+    if (kind === 'remove another') items = items.filter((item) => item !== others[random(others.length)])
+    if (kind === 'insert first') items = ['file ' + next++, ...items]
+    if (kind === 'sort') items = items.map((item) => [random(1000), item]).sort((a, b) => a[0] - b[0]).map((pair) => pair[1])
+    if (kind === 'reverse') items = items.slice().reverse()
+    if (kind === 'swap text') items = items.map((item) => item === target ? 'file ' + next++ : item)
+    draw()
+  }
+  const schedule = (kind, target, when, delay) => {
+    const round = clicks // a change that comes after its round is over stays out of the next one
+    const change = (...args) => { if (clicks === round) window.redraw(...args) }
+    if (kind === 'none') return
+    if (when === 'now') change(kind, target)
+    if (when === 'later') setTimeout(() => change(kind, target), delay)
+    if (when === 'pointer') window.addEventListener('pointermove', () => setTimeout(() => change(kind, target), delay % 40), { once: true })
+  }
+</script>"#;
+
+/// 200 random lists, redraws and moments, from before the click to the middle of the pointer's trip: the press acts on
+/// the row the ref was given for, or on none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ref_never_presses_another_row() {
+    let h = harness!(true);
+    let url = h.server.page("/list", LIST);
+    h.json("navigate", json!({ "url": url })).await;
+    let (mut pressed, mut refused) = (0, 0);
+    for round in 0u64..200 {
+        let pick = |n: u64, salt: u64| (round * 2_654_435_761 + salt * 40_503) / 7 % n;
+        let mode = ["keyed", "index", "fresh"][pick(3, 1) as usize];
+        let label = ["Delete", "Open"][pick(2, 2) as usize];
+        let kind = ["remove target", "remove another", "insert first", "sort", "reverse", "swap text", "none"][pick(7, 3) as usize];
+        let when = ["now", "later", "pointer"][pick(3, 4) as usize];
+        let items: Vec<String> = serde_json::from_value(eval(&h, &format!("start({}, {mode:?}, {label:?})", round + 1)).await.clone()).unwrap();
+        let refs = refs_of(&h.ok("snapshot", json!({})).await, &format!("button \"{label}\""));
+        assert_eq!(refs.len(), items.len());
+        let at = pick(items.len() as u64, 5) as usize;
+        let target = &items[at];
+        eval(&h, &format!("schedule({kind:?}, {target:?}, {when:?}, {}), 1", pick(700, 6))).await;
+        if pick(4, 7) == 0 {
+            // Another caller of the same tab looks in between.
+            h.ok("snapshot", json!({})).await;
+        }
+        let output = h.call("click", json!({ "tab": 1, "ref": refs[at], "timeout": 1500 })).await;
+        let clicks = eval(&h, "clicks").await.clone();
+        let case = format!("round {round}: {mode}, {label}, {kind} {when}, row {at} of {items:?}: {clicks} ({})", support::text_of(&output));
+        assert!(clicks == json!([]) || clicks == json!([target]), "another row was pressed: {case}");
+        if output.is_error { refused += 1 } else { pressed += 1 }
+        if kind == "none" && mode != "fresh" {
+            assert_eq!(clicks, json!([target]), "a row that stays the same is pressed: {case}");
+        }
+        eval(&h, "new Promise((done) => setTimeout(done, 1))").await;
+    }
+    eprintln!("pressed {pressed}, refused {refused}");
+    assert!(pressed > 30 && refused > 60, "pressed {pressed}, refused {refused}");
+}
+
+/// Two callers share a tab: a snapshot by one never gives the other's ref a new meaning, whatever changed in between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_callers_snapshot_never_moves_a_ref() {
+    let h = harness!(false);
+    let url = h.server.page("/list", LIST);
+    h.json("navigate", json!({ "url": url })).await;
+    eval(&h, "start(5, 'index', 'Delete')").await;
+    let old = refs_of(&h.ok("snapshot", json!({})).await, "button \"Delete\"");
+    eval(&h, "items = items.slice(1), draw(), 1").await;
+    let new = refs_of(&h.ok("snapshot", json!({})).await, "button \"Delete\"");
+    assert_eq!(new.len(), old.len() - 1);
+    assert!(new.iter().all(|id| !old.contains(id)), "{old:?} {new:?}");
+    let error = h.err("click", json!({ "ref": old[0] })).await;
+    assert!(error.contains("Unknown snapshot ref") && error.contains("The page now"), "{error}");
+    assert_eq!(eval(&h, "clicks").await, json!([]));
+    // Without a change both see the same refs, and both work.
+    let same = refs_of(&h.ok("snapshot", json!({})).await, "button \"Delete\"");
+    assert_eq!(same, new);
+    h.json("click", json!({ "ref": new[0] })).await;
+    assert_eq!(eval(&h, "clicks[0] === items[0]").await, json!(true));
+}
+
+/// A detail pane keeps its one Delete button while another record loads into it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_single_delete_is_refused_once_its_pane_shows_another_record() {
+    let h = harness!(false);
+    let url = h.server.page(
+        "/pane",
+        r#"<!doctype html><title>none</title><main><h1>Invoice 17</h1><section><p>Paid</p>
+<button onclick="document.title = 'deleted ' + document.querySelector('h1').textContent">Delete</button><button>Print</button></section></main>"#,
+    );
+    let opened = h.json("navigate", json!({ "url": url })).await;
+    let page = opened["page"].as_str().unwrap();
+    let (delete, print) = (refs_of(page, "button \"Delete\"").remove(0), refs_of(page, "button \"Print\"").remove(0));
+    eval(&h, "document.querySelector('h1').textContent = 'Invoice 18'").await;
+    h.json("click", json!({ "ref": print })).await;
+    let error = h.err("click", json!({ "ref": delete })).await;
+    assert!(error.contains("another item now"), "{error}");
+    assert_eq!(eval(&h, "document.title").await, "none");
+    let fresh = refs_of(error.split_once("The page now").unwrap().1, "button \"Delete\"").remove(0);
+    assert_ne!(fresh, delete);
+    h.json("click", json!({ "ref": fresh })).await;
+    assert_eq!(eval(&h, "document.title").await, "deleted Invoice 18");
+}
+
+/// What ticks in a row (an age, a duration) doesn't cost harmless controls their refs, and a label that the press itself
+/// changes doesn't stop the press.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ticking_text_and_the_presses_own_effect_are_no_other_item() {
+    let h = harness!(true);
+    let url = h.server.page(
+        "/ticks",
+        r#"<!doctype html><title>none</title><main>
+<div>build <i>3 min ago</i> <button onclick="document.title='opened'">Open</button></div><div>deploy <i>9 min ago</i> <button>Open</button></div>
+<div><button onmousedown="this.nextElementSibling.textContent='working'" onclick="document.title='sent'">Send</button> <b>one</b></div><div>two <button>Send</button></div></main>"#,
+    );
+    let opened = h.json("navigate", json!({ "url": url })).await;
+    let page = opened["page"].as_str().unwrap();
+    let (open, send) = (refs_of(page, "button \"Open\""), refs_of(page, "button \"Send\""));
+    eval(&h, "document.querySelector('i').textContent = '4 min ago'").await;
+    h.json("click", json!({ "ref": open[0] })).await;
+    assert_eq!(eval(&h, "document.title").await, "opened");
+    h.json("click", json!({ "ref": send[0] })).await;
+    assert_eq!(eval(&h, "document.title").await, "sent");
+}
+
+/// Refs of the full ARIA tree follow the same rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aria_refs_are_refused_when_their_row_shows_another_item() {
+    let h = harness!(false);
+    let url = h.server.page("/list", LIST);
+    h.json("navigate", json!({ "url": url })).await;
+    eval(&h, "start(5, 'index', 'Delete')").await;
+    let refs = refs_of(&h.ok("snapshot", json!({ "mode": "aria" })).await, "button \"Delete\"");
+    eval(&h, "items = items.slice(1), draw(), 1").await;
+    let error = h.err("click", json!({ "ref": refs[0] })).await;
+    assert!(error.contains("no longer matches"), "{error}");
+    assert_eq!(eval(&h, "clicks").await, json!([]));
+}
+
+/// The page in an action's result takes 300 ms at most; a page too busy to read says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_busy_page_doesnt_hold_up_an_actions_result() {
+    let h = harness!(false);
+    let url = h.server.page(
+        "/busy",
+        r#"<!doctype html><title>Busy</title><main><h1>Busy</h1><button onclick="setTimeout(() => { const until = performance.now() + 1500; while (performance.now() < until); }, 30)">Work</button></main>"#,
+    );
+    h.json("navigate", json!({ "url": url })).await;
+    let started = std::time::Instant::now();
+    let clicked = h.json("click", json!({ "selector": "button" })).await;
+    assert!(started.elapsed() < std::time::Duration::from_millis(1_400), "{:?}", started.elapsed());
+    assert!(clicked["page"].as_str().is_some_and(|page| page.contains("still changing")), "{clicked}");
+}
+
+/// A button without a name that gets one is another button to whoever saw it nameless.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_nameless_button_is_refused_once_it_has_a_name() {
+    let h = harness!(false);
+    let url = h.server.page("/nameless", r#"<!doctype html><title>none</title><main><h1>Item</h1><button style="width:90px;height:40px" onclick="document.title='pressed'"></button></main>"#);
+    h.json("navigate", json!({ "url": url })).await;
+    let button = refs_of(&h.ok("snapshot", json!({})).await, "- button").remove(0);
+    eval(&h, "document.querySelector('button').setAttribute('aria-label', 'Delete')").await;
+    let error = h.err("click", json!({ "ref": button })).await;
+    assert!(error.contains("now reads \"Delete\""), "{error}");
+    assert_eq!(eval(&h, "document.title").await, "none");
+}

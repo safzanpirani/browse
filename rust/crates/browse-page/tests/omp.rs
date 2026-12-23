@@ -181,7 +181,8 @@ async fn a_frame_of_plain_text_shows_its_text() {
     let h = harness!(false);
     h.server.page("/middle", "<!doctype html><body><div>MIDDLE</div><div aria-hidden='true'>PRIVATE</div></body>");
     let url = h.server.page("/frames", r#"<!doctype html><title>Frames</title><h1>Outer</h1><iframe name="mid" src="/middle"></iframe>"#);
-    h.ok("navigate", json!({ "url": url })).await;
+    let opened = h.ok("navigate", json!({ "url": url })).await;
+    assert!(opened.contains("Outer") && !opened.contains("MIDDLE"), "a frame can be another site's: {opened}");
     h.ok("eval", json!({ "expression": "new Promise((done) => { const f = document.querySelector('iframe'); f.contentDocument?.body?.textContent.includes('MIDDLE') ? done(1) : f.addEventListener('load', () => done(1)) })" })).await;
     let outline = h.ok("snapshot", json!({})).await;
     assert!(outline.contains("text \"MIDDLE\"") && !outline.contains("PRIVATE"), "{outline}");

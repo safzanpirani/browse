@@ -214,7 +214,8 @@ fn every_capture_reports_its_dom_epoch() {
     assert_eq!(capture.epoch, Some(7));
     let source = crate::scripts::helpers();
     assert!(source.contains("domQuiet(quietMs, maxMs)"));
-    assert_eq!(source.matches("withEpoch(domEpoch(), capture(").count(), 4);
+    assert_eq!(source.matches("withEpoch(domEpoch(), root ? capture(root, own) : capture(own))").count(), 1);
+    assert_eq!(source.matches("this.captured(settings, ").count(), 4);
 }
 #[derive(Clone, Copy)]
 enum NetReply { Inflight(u32), Unsupported, Err }

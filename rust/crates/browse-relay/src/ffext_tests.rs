@@ -32,7 +32,7 @@ fn ff_hello(profile: &str, mode: &str, nonce: &str, ecdh: Option<&str>) -> Value
         "params": {
             "version": "0.4.0",
             "protocolVersion": 3,
-            "capabilities": ["tab-release", "tab-windows", "keep-open", "net-quiet", "ffext-helpers-v1"],
+            "capabilities": ["tab-release", "tab-windows", "keep-open", "net-quiet", "ffext-helpers-v2"],
             "profileId": profile,
             "profileName": "browse",
             "browser": "Firefox",
@@ -238,7 +238,7 @@ async fn firefox_extension_rejects_missing_helper_capability_and_sends_4007_on_u
     let h = harness().await;
     let port = h.handle.port();
 
-    // 1. Missing ffext-helpers-v1 capability is rejected with 4003 (incompatible) after auth
+    // 1. Missing ffext-helpers-v2 capability is rejected with 4003 (incompatible) after auth
     let token = pairing::issue_browser_token_for_driver(&h.paths, "ff-old-helpers", None, None, Some("firefox-webext")).unwrap();
     let mut old_ws = connect_ff(port, Some(FF_ORIGIN)).await.unwrap();
     let nonce = b64url(&random_bytes::<32>());
@@ -325,7 +325,7 @@ async fn lent_tab_adopts_as_user_owned_and_releases_without_closing_and_stale_di
     let attach = next(&mut ws1).await;
     assert_eq!(attach["method"], "tabs.attach");
     assert_eq!(attach["params"]["tabId"], 77);
-    send(&mut ws1, json!({ "id": attach["id"], "result": { "tabId": 77, "windowId": 1, "url": "https://user.personal", "helpersVersion": "ffext-helpers-v1" } })).await;
+    send(&mut ws1, json!({ "id": attach["id"], "result": { "tabId": 77, "windowId": 1, "url": "https://user.personal", "helpersVersion": "ffext-helpers-v2" } })).await;
     let frames1 = next(&mut ws1).await;
     assert_eq!(frames1["method"], "tabs.frames");
     send(&mut ws1, json!({ "id": frames1["id"], "result": [{ "frameId": 0, "parentFrameId": -1, "url": "https://user.personal", "docToken": "dt-77" }] })).await;
@@ -442,7 +442,7 @@ async fn idle_lent_tab_popup_is_not_adopted_and_triggers_extension_release() {
     .await;
     let attach = next(&mut ws).await;
     assert_eq!(attach["method"], "tabs.attach");
-    send(&mut ws, json!({ "id": attach["id"], "result": { "tabId": 80, "windowId": 1, "url": "https://user.personal", "helpersVersion": "ffext-helpers-v1" } })).await;
+    send(&mut ws, json!({ "id": attach["id"], "result": { "tabId": 80, "windowId": 1, "url": "https://user.personal", "helpersVersion": "ffext-helpers-v2" } })).await;
     let f1 = next(&mut ws).await;
     send(&mut ws, json!({ "id": f1["id"], "result": [{ "frameId": 0, "parentFrameId": -1, "url": "https://user.personal", "docToken": "dt-80" }] })).await;
     let f2 = next(&mut ws).await;
@@ -493,7 +493,7 @@ async fn idle_lent_tab_popup_is_not_adopted_and_triggers_extension_release() {
     let popup_attach = next(&mut ws).await;
     assert_eq!(popup_attach["method"], "tabs.attach");
     assert_eq!(popup_attach["params"]["tabId"], 82);
-    send(&mut ws, json!({ "id": popup_attach["id"], "result": { "tabId": 82, "windowId": 1, "url": "https://agent.popup", "helpersVersion": "ffext-helpers-v1" } })).await;
+    send(&mut ws, json!({ "id": popup_attach["id"], "result": { "tabId": 82, "windowId": 1, "url": "https://agent.popup", "helpersVersion": "ffext-helpers-v2" } })).await;
     let pf1 = next(&mut ws).await;
     send(&mut ws, json!({ "id": pf1["id"], "result": [{ "frameId": 0, "parentFrameId": -1, "url": "https://agent.popup", "docToken": "dt-82" }] })).await;
     let pf2 = next(&mut ws).await;
