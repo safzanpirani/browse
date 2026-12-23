@@ -307,14 +307,12 @@
       return { naming, sameRole, matches }
     },
     // Remembers the element behind each ref of a snapshot (weakly, in this world only, invisible to the page), so a
-    // ref keeps meaning that element even when a lookalike is inserted before it. With merge (a find snapshot, which
+    // ref keeps meaning that element, and no other, when lookalikes come or go. With merge (a find snapshot, which
     // shows part of the page), the refs it didn't show keep the elements they meant, never looked up again.
     rememberRefs(refs, merge) {
       const kept = new Map()
       const keptRows = new Map()
       for (const [id, ref] of merge ? this.refElements ?? [] : []) {
-        // Keep disconnected WeakRefs too so refResolve still sees the original element was replaced.
-        if (!ref.deref()) continue
         kept.set(id, ref)
         if (this.refRows?.has(id)) keptRows.set(id, this.refRows.get(id))
       }
@@ -357,60 +355,32 @@
       const text = rowText(row)
       return text !== entry.text && entry.texts.has(text)
     },
-    // The element, "hidden" (a match exists but is hidden), "none", or "multiple:<count>:<preview>\n<preview>" when
-    // browse can't tell which element the ref meant. The remembered element wins while it is in the page; only when
-    // it is gone does the ref fall back to its role, name and selector.
-    refResolve(id, role, name, selector) {
-      const naming = createNaming()
+    // The element, "hidden", or "none". A ref means the one node it was given for: when the page removed or re-rendered
+    // that node, the ref is stale, even if exactly one element with its role, name and selector is left. That one is a
+    // twin (the next row's "Delete"), and clicking it acts on another item.
+    refResolve(id, role, name) {
       const remembered = this.refElements?.get(id)?.deref()
-      if (remembered && remembered.isConnected) {
-        if (role == null) return remembered
-        if (naming.roleFor(remembered) !== role || (name != null && naming.identityNameFor(remembered, role) !== name)) return "none"
-        if (this.refMoved(id, remembered)) return "none"
-        return hiddenFromAria(remembered) ? "hidden" : remembered
-      }
-      const { sameRole, matches } = this.refMatches(role, name, selector)
-      const preview = (list) => list.slice(0, 4).map((element) => {
-        const elementRole = naming.roleFor(element)
-        const label = elementRole ? `${elementRole} ${quoted(naming.identityNameFor(element, elementRole) || "")}` : element.localName
-        const html = element.outerHTML.replace(/\s+/g, " ")
-        return `${label}: ${html.length > 100 ? html.slice(0, 100) + "…" : html}`
-      }).join("\n")
-      if (matches.length > 1) return `multiple:${matches.length}:${preview(matches)}`
-      if (matches.length === 1) {
-        // The original element was replaced: accept the new one only when nothing else reads the same.
-        if (remembered && role != null) {
-          const local = matches[0].localName
-          const lookalikes = Array.from(document.querySelectorAll(local)).filter((element) => naming.roleFor(element) === role && !hiddenFromAria(element) && (name == null || naming.identityNameFor(element, role) === name))
-          if (lookalikes.length > 1) return `multiple:${lookalikes.length}:${preview(lookalikes)}`
-        }
-        return matches[0]
-      }
-      if (role != null && sameRole.some(hiddenFromAria)) return "hidden"
-      return "none"
+      if (!remembered?.isConnected) return "none"
+      if (role == null) return remembered
+      const naming = createNaming()
+      if (naming.roleFor(remembered) !== role || (name != null && naming.identityNameFor(remembered, role) !== name)) return "none"
+      if (this.refMoved(id, remembered)) return "none"
+      return hiddenFromAria(remembered) ? "hidden" : remembered
     },
     // The first element for a snapshot selector (CSS, or a `host >> inner` chain through shadow roots).
     first(selector) {
       if (selector.includes(" >> ")) return this.queryAll(selector)[0] ?? "none"
       return document.querySelector(selector) ?? "none"
     },
-    refStale(id, role, name, selector) {
-      const naming = createNaming()
+    refStale(id, role, name) {
+      const was = `ref ${id} is stale: ${role} ${quoted(name ?? "")}`
       const remembered = this.refElements?.get(id)?.deref()
-      if (remembered && remembered.isConnected && this.refMoved(id, remembered)) {
-        return `ref ${id} is stale: ${role} ${quoted(name ?? "")} is still on the page, but the page reused its row for another item; call snapshot again`
-      }
-      const bySelector = selector.includes(" >> ") ? this.queryAll(selector) : Array.from(document.querySelectorAll(selector))
-      const was = `${role} ${quoted(name ?? "")}`
-      const current = bySelector.length === 1 ? bySelector[0] : undefined
-      const change = current
-        ? naming.roleFor(current) === role
-          ? `now reads ${quoted(naming.identityNameFor(current, role))}`
-          : `is now ${naming.roleFor(current)} ${quoted(naming.identityNameFor(current, naming.roleFor(current)))}`
-        : bySelector.length === 0
-        ? "is gone; the page removed or re-rendered it"
-        : `is gone; its selector now matches ${bySelector.length} other elements`
-      return `ref ${id} is stale: ${was} ${change}; call snapshot again`
+      if (!remembered?.isConnected) return `${was} is gone; the page removed or re-rendered it; call snapshot again`
+      if (this.refMoved(id, remembered)) return `${was} is still on the page, but the page reused its row for another item; call snapshot again`
+      const naming = createNaming()
+      const current = naming.roleFor(remembered)
+      const reads = quoted(naming.identityNameFor(remembered, current) || "")
+      return `${was} ${current === role ? `now reads ${reads}` : `is now ${current} ${reads}`}; call snapshot again`
     },
 
     // Aria snapshot (Playwright's AI mode) with editable values redacted, as cli/src/snapshot/aria-snapshot.ts does.

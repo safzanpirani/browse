@@ -75,8 +75,8 @@ function page(items: string[]) {
     .replace("__CAPTURE__", "() => ({})")
   const helpers = new Function("document", "getComputedStyle", `return (${src})`)(document, () => ({})) as {
     rememberRefs: (refs: unknown[], merge: boolean) => number
-    refResolve: (id: string, role: string, name: string, selector: string) => unknown
-    refStale: (id: string, role: string, name: string, selector: string) => string
+    refResolve: (id: string, role: string, name: string) => unknown
+    refStale: (id: string, role: string, name: string) => string
   }
   const refs = items.map((_, index) => ({ id: `e${index + 1}`, role: "button", name: "Delete", selector: `#b${index}` }))
   helpers.rememberRefs([...refs, { id: "e9", role: "button", name: "Save", selector: "#save" }], false)
@@ -86,30 +86,40 @@ function page(items: string[]) {
 describe("helpers.js lookalike refs", () => {
   test("a row the page reuses for the next item makes its ref stale", () => {
     const { helpers, main, rows } = page(["A", "B", "C"])
-    expect(helpers.refResolve("e2", "button", "Delete", "#b1")).toBe(rows[1].button)
+    expect(helpers.refResolve("e2", "button", "Delete")).toBe(rows[1].button)
     // Deleting A in a list drawn by index: rows keep their elements, the last one goes.
     rows[0].label.text = "B"
     rows[1].label.text = "C"
     main.children.pop()
     rows[2].row.parentElement = null
-    expect(helpers.refResolve("e2", "button", "Delete", "#b1")).toBe("none")
-    expect(helpers.refStale("e2", "button", "Delete", "#b1")).toContain("reused its row for another item")
+    expect(helpers.refResolve("e2", "button", "Delete")).toBe("none")
+    expect(helpers.refStale("e2", "button", "Delete")).toContain("reused its row for another item")
   })
 
   test("text that changes inside a row (a timer, a progress label) leaves its ref on the same button", () => {
     const { helpers, rows } = page(["A", "B", "C"])
     rows[1].label.text = "B running 1m 23s"
-    expect(helpers.refResolve("e2", "button", "Delete", "#b1")).toBe(rows[1].button)
+    expect(helpers.refResolve("e2", "button", "Delete")).toBe(rows[1].button)
     rows[1].label.text = "B running 1m 24s"
-    expect(helpers.refResolve("e2", "button", "Delete", "#b1")).toBe(rows[1].button)
+    expect(helpers.refResolve("e2", "button", "Delete")).toBe(rows[1].button)
+  })
+
+  test("a removed row's ref is refused when one twin is left, whatever its selector matches now", () => {
+    const { helpers, main, rows } = page(["A", "B"])
+    main.children.shift()
+    rows[0].row.parentElement = null
+    rows[1].button.id = "b0"
+    expect(helpers.refResolve("e1", "button", "Delete")).toBe("none")
+    expect(helpers.refStale("e1", "button", "Delete")).toContain("is gone")
+    expect(helpers.refResolve("e2", "button", "Delete")).toBe(rows[1].button)
   })
 
   test("rows that don't change, and refs without lookalikes, still resolve", () => {
     const { helpers, rows, save } = page(["A", "B", "C"])
     rows[2].row.parentElement!.children.pop()
     rows[2].row.parentElement = null
-    expect(helpers.refResolve("e1", "button", "Delete", "#b0")).toBe(rows[0].button)
-    expect(helpers.refResolve("e2", "button", "Delete", "#b1")).toBe(rows[1].button)
-    expect(helpers.refResolve("e9", "button", "Save", "#save")).toBe(save)
+    expect(helpers.refResolve("e1", "button", "Delete")).toBe(rows[0].button)
+    expect(helpers.refResolve("e2", "button", "Delete")).toBe(rows[1].button)
+    expect(helpers.refResolve("e9", "button", "Save")).toBe(save)
   })
 })

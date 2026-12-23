@@ -240,21 +240,10 @@ async fn resolve_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, options
     loop {
         page.ensure_no_dialog()?;
         let result = page
-            .call_element_result(&frame, "refResolve", vec![v(&normalized), v(&role), v(&name), v(&target.selector)], injected)
+            .call_element_result(&frame, "refResolve", vec![v(&normalized), v(&role), v(&name)], injected)
             .await?;
         match result {
             ElementOr::Element(element) => return Ok(element),
-            ElementOr::Status(status) if status.starts_with("multiple:") => {
-                let rest = &status["multiple:".len()..];
-                let (count, previews) = rest.split_once(':').unwrap_or((rest, ""));
-                let shown: Vec<String> = previews.lines().map(|line| format!("  {line}")).collect();
-                bail!(
-                    "Ref {id} ({} {:?}) now matches {count} elements, so browse can't tell which one it was; call snapshot again for fresh refs, or use a more specific selector:\n{}",
-                    target.role,
-                    target.name.clone().unwrap_or_default(),
-                    shown.join("\n")
-                );
-            }
             ElementOr::Status(status) if status == "hidden" => {
                 hidden = true;
                 first_miss = None;
@@ -264,7 +253,7 @@ async fn resolve_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, options
                 let first = *first_miss.get_or_insert_with(Instant::now);
                 if options.act && first.elapsed() >= STALE_GRACE {
                     let message = page
-                        .call_value(&frame, "refStale", vec![v(&normalized), v(&target.role), v(&target.name), v(&target.selector)], injected)
+                        .call_value(&frame, "refStale", vec![v(&normalized), v(&target.role), v(&target.name)], injected)
                         .await?;
                     return Err(stale(message.as_str().unwrap_or("the ref is stale; call snapshot again")));
                 }
@@ -275,7 +264,7 @@ async fn resolve_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, options
                 return Err(missing(format!("Ref {id} ({} {:?}) is hidden (waited {} ms for it to become visible)", target.role, target.name.clone().unwrap_or_default(), options.timeout.as_millis())));
             }
             let message = page
-                .call_value(&frame, "refStale", vec![v(&normalized), v(&target.role), v(&target.name), v(&target.selector)], injected)
+                .call_value(&frame, "refStale", vec![v(&normalized), v(&target.role), v(&target.name)], injected)
                 .await?;
             return Err(stale(message.as_str().unwrap_or("the ref is stale; call snapshot again")));
         }

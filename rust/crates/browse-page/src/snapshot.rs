@@ -689,7 +689,6 @@ async fn capture_main(
                         .call_value(&frame, "captureRef", vec![v(id), v(checked_role), v(checked_name), v(selector), v(unrooted.to_json())], selector.contains(" >> "))
                         .await?;
                     match value["refStatus"].as_str() {
-                        Some(status) if status.starts_with("multiple:") => bail!("within {id} now matches several elements; call snapshot again for fresh refs"),
                         Some("hidden") => bail!("within {id}: the element is hidden"),
                         Some(_) => bail!("within {id} no longer matches an element (the page removed or re-rendered it); call snapshot again"),
                         None => value,

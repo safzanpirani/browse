@@ -141,10 +141,10 @@ async fn a_find_snapshot_leaves_earlier_refs_on_their_elements() {
     assert!(title.contains("original"), "{buy} now clicks {title}");
 }
 
-/// If an earlier ref's element was removed and two lookalikes exist, an unrelated find snapshot keeps the disconnected
-/// WeakRef so refResolve still rejects the ambiguous replacement instead of clicking the first lookalike.
+/// If an earlier ref's element was removed and lookalikes took its place, the ref stays refused after an unrelated find
+/// snapshot too, instead of clicking a lookalike.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_find_snapshot_keeps_replacement_ambiguity_for_removed_refs() {
+async fn a_find_snapshot_keeps_removed_refs_refused() {
     let h = harness!(false);
     let url = h.server.page(
         "/replaced",
@@ -174,7 +174,7 @@ async fn a_find_snapshot_keeps_replacement_ambiguity_for_removed_refs() {
     let found = h.ok("snapshot", json!({ "find": "Help", "context": 0 })).await;
     assert!(found.contains(r#"link "Help" [ref="#), "{found}");
     let err = h.err("click", json!({ "ref": buy })).await;
-    assert!(err.contains("now matches 2 elements"), "expected ambiguity error: {err}");
+    assert!(err.contains("stale") && err.contains("is gone"), "{err}");
     let title = h.ok("eval", json!({ "expression": "document.title" })).await;
     assert!(!title.contains("wrong"), "clicked a lookalike after find: title={title}");
 }
@@ -222,4 +222,22 @@ async fn a_row_reused_for_another_item_makes_its_ref_stale() {
     let err = h.err("click", json!({ "ref": deletes[1] })).await;
     assert!(err.contains("stale") && err.contains("reused its row"), "{err}");
     assert_eq!(h.ok("eval", json!({ "expression": "document.title" })).await, "\"Rows B C\"", "C was deleted through B's ref");
+}
+
+/// The last twin of a removed control matches its old ref's role, name and selector; the ref still means the removed one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_ref_never_hits_the_last_remaining_twin() {
+    let h = harness!(false);
+    let url = h.server.page(
+        "/twins",
+        r#"<!doctype html><title>Both</title><main>
+<div>A<button onclick="this.parentElement.remove()">Delete</button></div>
+<div>B<button onclick="document.title='deleted B'">Delete</button></div></main>"#,
+    );
+    h.ok("navigate", json!({ "url": url })).await;
+    let first = ref_of(&h.ok("snapshot", json!({})).await, "button \"Delete\"");
+    h.ok("click", json!({ "ref": first })).await;
+    let error = h.err("click", json!({ "ref": first })).await;
+    assert!(error.contains("stale"), "{error}");
+    assert_eq!(h.ok("eval", json!({ "expression": "document.title" })).await, "\"Both\"");
 }
