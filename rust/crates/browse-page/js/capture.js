@@ -1117,7 +1117,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
         blocks.set(block, parts);
       }
     }
-    let count = 0;
+    const texts = [];
     for (const [block, parts] of blocks) {
       const text = normalize(parts.join(" "));
       if (!text || shownNames.has(text))
@@ -1125,11 +1125,12 @@ return ((rootOrSettings, locatorSettings, naming) => {
       const rect = block.getBoundingClientRect();
       if (rect.width < 2 || rect.height < 2)
         continue;
-      count++;
+      texts.push(text);
     }
-    if (count === 0)
+    if (texts.length === 0)
       return;
-    return `${count} visible text ${count === 1 ? "block is" : "blocks are"} not shown: plain text outside headings, paragraphs and controls (read it with eval and innerText, or a screenshot)`;
+    const shown = texts.slice(0, 6).map((text) => JSON.stringify(text.length > 120 ? `${text.slice(0, 119)}\u2026` : text)), cut = texts.length > 6 || texts.some((text) => text.length > 120);
+    return `${texts.length} visible text ${texts.length === 1 ? "block" : "blocks"} outside headings, paragraphs and controls: ${shown.join(" \u00b7 ")}${texts.length > 6 ? " \u00b7 \u2026" : ""}${cut ? " (read the rest with eval and innerText, or a screenshot)" : ""}`;
   })(), notes = [...rootNote ? [rootNote] : [], ...scopeNote ? [scopeNote] : [], ...textNote ? [textNote] : []];
   return {
     entries: selected,

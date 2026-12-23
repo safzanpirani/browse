@@ -83,19 +83,19 @@ async fn snapshot_click_fill_and_refs() {
     let missing = h.err("click", json!({ "selector": "internal:role=textbox[name=/Emial/i]", "timeout": 300 })).await;
     assert!(missing.contains(&format!("Closest elements in the page:\n  - textbox \"Email\" [ref={email}]")), "{missing}");
     let missing = h.err("click", json!({ "selector": "role=slider", "timeout": 300 })).await;
-    assert!(missing.ends_with("The page has no slider."), "{missing}");
+    assert!(missing.contains("The page has no slider.\n\nThe page now"), "{missing}");
     let missing = h.err("click", json!({ "selector": "role=link[name=\"Sav\"]", "timeout": 300 })).await;
     assert!(missing.contains("Closest elements in the page:\n  - link \"Next page\""), "{missing}");
     let missing = h.err("click", json!({ "selector": "role=menuitem[name=\"Sav\"]", "timeout": 300 })).await;
     assert!(missing.contains(&format!("The page has no menuitem. Elements with a similar name:\n  - button \"Save\" [ref={save}]")), "{missing}");
 
-    // A link click navigates; old refs are stale.
+    // A link click navigates and returns the new page's outline; old refs are gone.
     let next = ref_of(&again, "link \"Next page\"");
     let result = h.json("click", json!({ "ref": next })).await;
     assert_eq!(result["navigated"], true, "{result}");
     assert_eq!(result["title"], "Next");
     let stale = h.err("click", json!({ "ref": save })).await;
-    assert!(stale.contains("stale"), "{stale}");
+    assert!(stale.contains("Unknown snapshot ref") && stale.contains("The page now"), "{stale}");
 
     let back = h.json("navigate", json!({ "action": "back" })).await;
     assert!(back["url"].as_str().unwrap().ends_with("/form"), "{back}");

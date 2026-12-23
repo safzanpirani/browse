@@ -633,7 +633,10 @@ return { __browsePrelude: function (host, configJson, stateJson) {
     /** The context, with cookies() reading this page's tab (another page's profile can differ from the default page's). */
     context() { return this === defaultPage ? contextObject : Object.assign(Object.create(contextObject), { cookies: (urls) => cookiesOf(this, urls) }) }
     mainFrame() { return this }
-    frames() { return [this] }
+    frames() {
+      warn("page.frames() has only the main frame: reach an iframe with page.frameLocator(\"iframe\").locator(...), nested ones chained; snapshot() shows every frame's content")
+      return [this]
+    }
     isClosed() {
       if (!this._hasTab()) return this._closed === true
       try { return !toolSync("tabs", {}).tabs.some((t) => t.tab === this._tab) } catch { return false }

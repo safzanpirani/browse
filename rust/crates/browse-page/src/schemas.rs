@@ -39,7 +39,7 @@ fn props(value: Value) -> Map<String, Value> {
     map(value)
 }
 
-pub(crate) const NAVIGATE: &str = "Open a page. Without `tab` it opens a new background tab at `url` and returns its id as `tab`: keep it and pass it to every other tool (the options group, allowedOrigins, readOnly, keepVisible, keepOpen and browser apply to the new tab and the popups it opens). With `tab` it goes to `url` in that tab, or back/forward/reload, and waits for the page. Returns JSON: tab, browser (for a new tab), url, title, status (the HTTP status, when known), navigated, from, and when relevant redirects, pending (a navigation still loading when the timeout hit; url is what the tab shows meanwhile), dialog, newTabs, challenge (a bot check or block page was detected; follow its warning, usually handoff) and warning. An HTTP error status is a result, not a failure. A bare host gets https:// (\":3000\" means http://localhost:3000); http(s), about:blank, data:, blob:, file: and view-source: URLs are used as given; javascript: (use eval) and app schemes such as mailto: or tel: are refused. Navigations outside the tab's domain allowlist are refused.";
+pub(crate) const NAVIGATE: &str = "Open a page. Without `tab` it opens a new background tab at `url` and returns its id as `tab`: keep it and pass it to every other tool (the options group, allowedOrigins, readOnly, keepVisible, keepOpen and browser apply to the new tab and the popups it opens). With `tab` it goes to `url` in that tab, or back/forward/reload, and waits for the page. Returns JSON: page (the outline with refs: act on them, no snapshot call needed; a long page is cut), tab, browser (for a new tab), url, title, status (the HTTP status, when known), navigated, from, and when relevant redirects, pending (a navigation still loading when the timeout hit; url is what the tab shows meanwhile), dialog, newTabs, challenge (a bot check or block page was detected; follow its warning, usually handoff) and warning. An HTTP error status is a result, not a failure. A bare host gets https:// (\":3000\" means http://localhost:3000); http(s), about:blank, data:, blob:, file: and view-source: URLs are used as given; javascript: (use eval) and app schemes such as mailto: or tel: are refused. Navigations outside the tab's domain allowlist are refused.";
 
 pub(crate) fn navigate_schema() -> Value {
     let mut p = TabOptions::schema();
@@ -55,7 +55,7 @@ pub(crate) fn navigate_schema() -> Value {
     json!({ "type": "object", "properties": p, "required": [], "additionalProperties": false })
 }
 
-pub(crate) const SNAPSHOT: &str = "A compact outline of the page for deciding what to do next: headings, landmarks, lists, tables, dialogs and every interactive element with a ref, e.g. `- button \"Save\" [ref=e12]`. Refs stay the same across snapshots while the element does, and are valid until the page navigates; pass them to click/fill/etc. A ref to one of several same-named controls (a Delete button per row) goes stale when the list reuses its row for another item, so take a new snapshot after an action that changes a list. Iframe content is nested under its iframe line and its refs work too. Auto-scopes to the open modal dialog, or to <main> (plus header controls) when there is one; a note then says how many landmarks and controls outside <main> are not shown, and within \"body\" includes them. Use find to grep (with context lines), diff/delta to see only what changed since the last snapshot, interactive to list only controls, within to scope to a ref or selector. mode \"aria\" returns Playwright's full ARIA tree instead (refs like a5).";
+pub(crate) const SNAPSHOT: &str = "A compact outline of the page for deciding what to do next. navigate and every action already return it, or what changed in it, as `page`: call this after waiting, for a part that was cut, or with find. It lists headings, landmarks, lists, tables, dialogs and every interactive element with a ref, e.g. `- button \"Save\" [ref=e12]`. Refs stay the same across snapshots while the element does, and are valid until the page navigates; pass them to click/fill/etc. A ref to one of several same-named controls (a Delete button per row) goes stale when the list reuses its row for another item, so take a new snapshot after an action that changes a list. Iframe content is nested under its iframe line and its refs work too. Auto-scopes to the open modal dialog, or to <main> (plus header controls) when there is one; a note then says how many landmarks and controls outside <main> are not shown, and within \"body\" includes them. Use find to grep (with context lines), diff/delta to see only what changed since the last snapshot, interactive to list only controls, within to scope to a ref or selector. mode \"aria\" returns Playwright's full ARIA tree instead (refs like a5).";
 
 pub(crate) fn snapshot_schema() -> Value {
     object(
@@ -78,7 +78,7 @@ pub(crate) fn snapshot_schema() -> Value {
     )
 }
 
-pub(crate) const CLICK: &str = "Click an element (or x/y in page CSS pixels). Waits until it is visible, enabled and not moving, scrolls it into view and checks nothing covers it: a covered target fails fast naming the element on top (dismiss it, or pass force). Returns JSON: clicked, url, and what changed: navigated/title, urlChanged, dialog (the page is paused until you call dialog), newTabs, challenge/warning.";
+pub(crate) const CLICK: &str = "Click an element (or x/y in page CSS pixels). Waits until it is visible, enabled and not moving, scrolls it into view and checks nothing covers it: a covered target fails fast naming the element on top (dismiss it, or pass force). Returns JSON: clicked, url, and what changed: page (the outline lines that changed, or the new page), navigated/title, urlChanged, dialog (the page is paused until you call dialog), newTabs, challenge/warning.";
 
 pub(crate) fn click_schema() -> Value {
     let mut p = target_props(props(json!({
@@ -230,6 +230,7 @@ pub(crate) fn output_schema(name: &str) -> Option<Value> {
             "dialog": { "type": "object", "description": "A dialog the page opened; it is paused until you call dialog" },
             "newTabs": { "type": "array" },
             "warning": string(),
+            "page": { "type": "string", "description": "The page now: its outline with refs, or only what changed since the last one" },
         })
     };
     let with = |extra: Value| {

@@ -10,9 +10,9 @@
 
 ## Inspect, act, and verify
 
-- **Snapshot first.** Call `snapshot`, then act on its refs (e.g., `e12`) with `click`, `fill`, `type`, `press`, `select`, `hover`, or `drag`. Refs expire when the page changes—re-snapshot instead of reusing stale refs.
+- **Act on `page`.** `navigate` returns the outline with refs (e.g., `e12`), and every action returns what it changed there. Pass those refs to `click`, `fill`, `type`, `press`, `select`, `hover`, or `drag`. Call `snapshot` only for a part that was cut, or after waiting for something that comes later.
 - **Use real input.** Those tools drive the browser's real mouse and keyboard. Avoid `eval`, JS clicks, or synthetic events when a normal tool fits—they bypass the UI and are easier for sites to flag. Use `eval` only to read or when nothing else works.
 - **Narrowest tool.** Use `navigate` for URLs, `scroll`, `wait_for`, and `upload` for file inputs or chooser buttons.
-- **Batch in code mode.** Run `navigate`, `snapshot`, act, and `snapshot` in one script when using code mode.
-- **Verify each step.** Re-read after meaningful actions with a fresh `snapshot` (or `screenshot`/`eval`). A returned click or acknowledged handoff isn't proof it worked.
+- **Several fields, one call.** Give `fill` all fields of a form at once. In code mode, run `navigate`, the actions, and the read in one script.
+- **Check the result.** Read `page`, `url`, and `warning` in what the action returned; if the effect comes later, `wait_for` it. An acknowledged handoff isn't proof it worked.
 - **Handoffs.** Pass `tab` and one plain sentence saying what to do to `handoff`, wait for it to return, check `outcome`, and re-read the page.

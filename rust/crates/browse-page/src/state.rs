@@ -27,6 +27,7 @@ pub struct Baseline {
     pub document: u64,
     pub signature: String,
     pub entries: Vec<RenderedEntry>,
+    pub notes: Vec<String>,
 }
 
 /// Refs of the last aria-mode snapshot; they resolve through Playwright's aria-ref engine in each frame.
@@ -44,6 +45,8 @@ pub struct RefRegistry {
     pub selectors: HashMap<String, RefTarget>,
     pub latest: Option<Baseline>,
     pub baseline: Option<Baseline>,
+    /// What the agent saw last, snapshots browse added to another tool's result included.
+    pub shown: Option<Baseline>,
     pub next_ref: u64,
     pub frame_keys: HashMap<String, String>,
     pub next_frame_key: u64,

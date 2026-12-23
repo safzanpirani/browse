@@ -361,3 +361,14 @@ async fn report_watch_scripts_run_unchanged() {
     let value = h.value(&script).await;
     assert_eq!(value["pages"][0]["text"], "first page text", "{value}");
 }
+
+/// A script that fails on a target gets the page with its error, so the next try needs no look first; other errors don't.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missed_target_returns_the_page_with_the_error() {
+    let h = harness!();
+    let url = h.server.page("/missed", "<!doctype html><title>Missed</title><main><button>Pay now</button></main>");
+    let text = h.err("execute", json!({ "code": format!("await page.goto({url:?}); await page.locator('#pay').click({{ timeout: 300 }})") })).await;
+    assert!(text.contains("No element matches") && text.contains("The page now") && text.contains("button \"Pay now\""), "{text}");
+    let text = h.err("execute", json!({ "code": "return missing.value", "tab": 1 })).await;
+    assert!(!text.contains("The page now"), "{text}");
+}

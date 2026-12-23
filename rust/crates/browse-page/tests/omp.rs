@@ -142,3 +142,47 @@ button.onclick = () => { document.title = 'saved'; flee = true; };
     assert!(error.contains("kept moving"), "{error}");
     assert_eq!(h.ok("eval", json!({ "expression": "document.title" })).await, "\"saved\"");
 }
+
+/// navigate and a single action return the page (or what changed in it) as `page`, so no snapshot call has to follow; a
+/// failed target returns the page with its error; the same calls inside a script stay as short as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_return_the_page_or_what_changed_in_it() {
+    let h = harness!(false);
+    let url = h.server.page(
+        "/changes",
+        r#"<!doctype html><title>Changes</title><main><h1>Cart</h1><button onclick="document.getElementById('out').textContent = 'Added'">Add</button>
+<button onclick="void 0">Idle</button><button onclick="document.getElementById('note').textContent = 'Told'">Tell</button><div id="note">Quiet</div><p id="out">Empty</p></main>"#,
+    );
+    let opened = h.json("navigate", json!({ "url": url })).await;
+    let page = opened["page"].as_str().expect("navigate returns the page");
+    assert!(page.contains("heading \"Cart\"") && page.contains("p \"Empty\""), "{page}");
+
+    let clicked = h.json("click", json!({ "ref": ref_of(page, "button \"Add\"") })).await;
+    let changed = clicked["page"].as_str().expect("click returns what changed");
+    assert!(changed.contains("+") && changed.contains("p \"Added\"") && !changed.contains("heading \"Cart\""), "{changed}");
+    let idle = h.json("click", json!({ "selector": "text=Idle" })).await;
+    assert!(idle.get("page").is_none(), "nothing changed, nothing to say: {idle}");
+
+    // A message outside headings, paragraphs and controls counts as a change too.
+    let told = h.json("click", json!({ "selector": "text=Tell" })).await;
+    assert!(told["page"].as_str().is_some_and(|page| page.contains("\"Told\"")), "{told}");
+
+    let error = h.err("click", json!({ "selector": "#missing", "timeout": 300 })).await;
+    assert!(error.contains("No element matches") && error.contains("The page now") && error.contains("button \"Add\""), "{error}");
+
+    let click = h.tools.iter().find(|tool| tool.spec().name == "click").unwrap().clone();
+    let scripted = browse_core::in_script(click.call(h.ctx.clone(), json!({ "tab": 1, "selector": "text=Add" }))).await.unwrap();
+    assert!(!support::text_of(&scripted).contains("\"page\""), "{}", support::text_of(&scripted));
+}
+
+/// A frame that holds nothing but plain text says it instead of looking empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_frame_of_plain_text_shows_its_text() {
+    let h = harness!(false);
+    h.server.page("/middle", "<!doctype html><body><div>MIDDLE</div></body>");
+    let url = h.server.page("/frames", r#"<!doctype html><title>Frames</title><h1>Outer</h1><iframe name="mid" src="/middle"></iframe>"#);
+    h.ok("navigate", json!({ "url": url })).await;
+    h.ok("eval", json!({ "expression": "new Promise((done) => { const f = document.querySelector('iframe'); f.contentDocument?.body?.textContent.includes('MIDDLE') ? done(1) : f.addEventListener('load', () => done(1)) })" })).await;
+    let outline = h.ok("snapshot", json!({})).await;
+    assert!(outline.contains("text \"MIDDLE\""), "{outline}");
+}

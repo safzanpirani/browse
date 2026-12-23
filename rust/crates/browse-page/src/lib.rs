@@ -18,6 +18,7 @@ pub mod page;
 mod schemas;
 mod scripts;
 mod settle;
+pub mod outline;
 pub mod snapshot;
 mod stale;
 pub mod state;

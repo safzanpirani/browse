@@ -12,7 +12,7 @@ async fn snapshot_notes_visible_text_it_leaves_out() {
         eprintln!("no Chromium found; skipping");
         return;
     };
-    let note = "2 visible text blocks are not shown: plain text outside headings, paragraphs and controls (read it with eval and innerText, or a screenshot)";
+    let note = "2 visible text blocks outside headings, paragraphs and controls: \"Conversaciones escritorio\" · \"Cobros escritorio\"";
     let page = h.server.page(
         "/text-note",
         r#"<!doctype html><div id="tree">
@@ -49,7 +49,7 @@ async fn snapshot_notes_visible_text_inside_open_shadow_roots() {
         eprintln!("no Chromium found; skipping");
         return;
     };
-    let note = "2 visible text blocks are not shown: plain text outside headings, paragraphs and controls (read it with eval and innerText, or a screenshot)";
+    let note = "2 visible text blocks outside headings, paragraphs and controls: \"Ships tomorrow\" · \"Total due: $42\"";
     // The amount and the slotted note count once each; the button label, slotted text in a heading, a slot's unused
     // fallback, unslotted light DOM and hidden shadow content don't.
     let page = h.server.page(
@@ -78,7 +78,7 @@ async fn snapshot_groups_slotted_text_where_it_renders() {
         eprintln!("no Chromium found; skipping");
         return;
     };
-    let note = "2 visible text blocks are not shown: plain text outside headings, paragraphs and controls (read it with eval and innerText, or a screenshot)";
+    let note = "2 visible text blocks outside headings, paragraphs and controls: \"First block\" · \"Second block\"";
     // Each host renders its slotted text in its own block, as the same markup in the light DOM would. Slotted text under
     // an invisible or aria-hidden shadow ancestor isn't counted.
     let page = h.server.page(

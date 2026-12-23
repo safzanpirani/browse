@@ -10,8 +10,9 @@
 
 ## Inspect, act, and verify
 
-- **Snapshot first.** Call `await snapshot()` before acting; prefer refs (`await ref("e12").click()`), then accessible locators (`page.getByRole(...)`, `getByLabel(...)`), then CSS. Re-snapshot after the page changes.
+- **One task, one script.** Put every step you can name into one `execute`, return what the task asks for, and close the tab in it. Loop over pages in the script.
+- **Unknown page.** Look first: end a script with `return await snapshot()`, then act with refs (`await ref("e12").click()`) or accessible locators (`page.getByRole(...)`, `getByLabel(...)`), not guessed CSS. A guess gets `{ timeout: 2000 }`; a target that isn't found returns the page with its error.
 - **Use real input.** `ref()` and locator actions (`click`, `fill`, `type`, `press`, `selectOption`, `hover`, `dragTo`) and `browse.<tool>()` drive the browser's real mouse and keyboard. Avoid `page.evaluate` JS clicks or synthetic events when a normal call fits—they bypass the UI and are easier for sites to flag.
-- **Batch dependent steps.** Keep dependent steps in one `execute` while transient UI is open.
-- **Verify each step.** Re-read after meaningful actions with `page.url()`, a heading, or a fresh `snapshot()`. A returned click or acknowledged handoff isn't proof it worked.
+- **Check in the script.** Wait for what an action should cause (`locator.waitFor()`, `page.waitForFunction()`, `page.waitForURL()`), then return it. Never `waitForTimeout`.
+- **Dialogs and files.** Before the click: `await browse.dialog({ auto: "accept", promptText })` or `"dismiss"`. Upload: `locator.setInputFiles("/path")`. Download: fetch the bytes with `page.evaluate`, then `files.write("/path", bytes)`.
 - **Handoffs.** Call `handoff("what the user should do")` (pass `start` for an action that itself blocks), wait for it to return, check the outcome, and re-read the page.

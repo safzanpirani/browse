@@ -221,5 +221,8 @@ async fn a_row_reused_for_another_item_makes_its_ref_stale() {
     assert_eq!(h.ok("eval", json!({ "expression": "document.title" })).await, "\"Rows B C\"");
     let err = h.err("click", json!({ "ref": deletes[1] })).await;
     assert!(err.contains("stale") && err.contains("reused its row"), "{err}");
+    // The page that comes with the error names both rows anew: no old ref may now mean another row.
+    let now = err.split("The page now").nth(1).expect("the page with the error");
+    assert!(now.matches("button \"Delete\"").count() == 2 && deletes.iter().all(|old| !now.contains(&format!("[ref={old}]"))), "{err}");
     assert_eq!(h.ok("eval", json!({ "expression": "document.title" })).await, "\"Rows B C\"", "C was deleted through B's ref");
 }

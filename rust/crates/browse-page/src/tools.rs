@@ -68,7 +68,9 @@ impl Tool for PageTool {
             Ok(Ok(output)) => Ok(output),
             Ok(Err(error)) => {
                 let fresh = crate::stale::fresh_snapshot(&hint_ctx, &call_args, &error).await;
-                Ok(ToolOutput::error(page::call_error(&hint_ctx, tab.as_ref(), error).await + fresh.as_deref().unwrap_or("")))
+                let message = page::call_error(&hint_ctx, tab.as_ref(), error).await;
+                let now = if fresh.is_none() { crate::outline::after_error(&hint_ctx, browse_core::require_tab(&call_args).ok(), &message).await } else { fresh };
+                Ok(ToolOutput::error(message + now.as_deref().unwrap_or("")))
             }
             Err(_) => Ok(ToolOutput::error(page::overall_timeout(&hint_ctx, tab.as_ref(), self.name, limit).await)),
         }
@@ -152,7 +154,7 @@ pub(crate) async fn open_input(ctx: &ToolContext, args: &Value, name: &str) -> R
     Ok(c)
 }
 
-async fn open_tab(ctx: &ToolContext, tab: i64) -> Result<Ctx> {
+pub(crate) async fn open_tab(ctx: &ToolContext, tab: i64) -> Result<Ctx> {
     let tab_state = state::tab(ctx, tab).await?;
     let page = tab_state.page(ctx).await?;
     Ok(Ctx { ctx: ctx.clone(), tab_state, page })
@@ -207,7 +209,8 @@ where
             return Err(error);
         }
     }
-    let extra = aftermath::after(&c.ctx, &c.page, &before, options).await;
+    let mut extra = aftermath::after(&c.ctx, &c.page, &before, options).await;
+    crate::outline::add_page(c, &mut extra).await;
     c.page.release().await;
     Ok(result(base, extra))
 }
@@ -374,6 +377,7 @@ async fn navigate_in(c: &Ctx, args: &Value) -> Result<Map<String, Value>> {
     }
     out.extend(extra);
     out.insert("tab".into(), json!(c.page.tab()));
+    crate::outline::add_page(c, &mut out).await;
     c.page.release().await;
     Ok(out)
 }

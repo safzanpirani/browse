@@ -1033,17 +1033,20 @@ const captureSnapshotInBrowser = (
         blocks.set(block, parts)
       }
     }
-    let count = 0
+    const texts: string[] = []
     for (const [block, parts] of blocks) {
       const text = normalize(parts.join(" "))
       if (!text || shownNames.has(text)) continue
       // Visually hidden text (a 1px clipped screen reader label) isn't on screen.
       const rect = block.getBoundingClientRect()
       if (rect.width < 2 || rect.height < 2) continue
-      count++
+      texts.push(text)
     }
-    if (count === 0) return undefined
-    return `${count} visible text ${count === 1 ? "block is" : "blocks are"} not shown: plain text outside headings, paragraphs and controls (read it with eval and innerText, or a screenshot)`
+    if (texts.length === 0) return undefined
+    // The first ones are quoted: a result message is often such a block ("It's gone!").
+    const shown = texts.slice(0, 6).map((text) => JSON.stringify(text.length > 120 ? `${text.slice(0, 119)}…` : text))
+    const cut = texts.length > 6 || texts.some((text) => text.length > 120)
+    return `${texts.length} visible text ${texts.length === 1 ? "block" : "blocks"} outside headings, paragraphs and controls: ${shown.join(" · ")}${texts.length > 6 ? " · …" : ""}${cut ? " (read the rest with eval and innerText, or a screenshot)" : ""}`
   })()
   const notes = [...(rootNote ? [rootNote] : []), ...(scopeNote ? [scopeNote] : []), ...(textNote ? [textNote] : [])]
   return {

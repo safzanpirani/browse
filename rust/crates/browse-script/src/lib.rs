@@ -147,7 +147,15 @@ impl Tool for ExecuteTool {
             }
         }
         drop(held);
-        Ok(render(outcome, warnings, ended_on, &used))
+        // A script that failed on a target gets the page with its error, so the next try doesn't have to look first.
+        let failed = report.is_none_or(|r| r["ok"] != true);
+        let message = report.and_then(|r| r["error"].as_str()).unwrap_or(if outcome.timed_out.is_some() { "timed out after" } else { "" });
+        let page_now = if failed { browse_page::outline::after_error(&ctx, ended_on, message).await } else { None };
+        let mut output = render(outcome, warnings, ended_on, &used);
+        if let (Some(now), Some(Content::Text { text })) = (page_now, output.content.first_mut()) {
+            text.push_str(&now);
+        }
+        Ok(output)
     }
 }
 
