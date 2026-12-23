@@ -22,10 +22,17 @@ tokio::task_local! {
 }
 
 // A lent, handed-off or read-only tab, and a restricted one that left its sites, needs an explicit request to read it.
-pub(crate) async fn permitted(ctx: &ToolContext, tab: TabId) -> bool {
-    let Ok(tabs) = ctx.browser.tabs().await else { return false };
-    let Some(info) = tabs.iter().find(|t| t.tab == tab) else { return false };
-    may_show(info) && (info.options.allowed_origins.is_none() || ctx.browser.within_allowlist(tab).await)
+pub(crate) async fn permitted(ctx: &ToolContext, tab: TabId, delta: bool) -> Option<snapshot::Options> {
+    let info = ctx.browser.tabs().await.ok()?.into_iter().find(|t| t.tab == tab && may_show(t))?;
+    let mut options = options(delta);
+    if info.options.allowed_origins.is_some() {
+        if !ctx.browser.within_allowlist(tab, &info.url).await {
+            return None;
+        }
+        // Relay events can lag behind a redirect. Check the same URL in the capture's JS turn.
+        options.allowed_url = Some(info.url);
+    }
+    Some(options)
 }
 
 fn may_show(tab: &browse_core::TabInfo) -> bool {
@@ -50,10 +57,8 @@ pub(crate) async fn add_page(c: &Ctx, result: &mut Map<String, Value>) {
         return;
     }
     let read = within(limit, async {
-        if !permitted(&c.ctx, c.page.tab()).await {
-            return None;
-        }
-        snapshot::snapshot(&c.page, &c.tab_state, &options(true)).await.ok()
+        let options = permitted(&c.ctx, c.page.tab(), true).await?;
+        snapshot::snapshot(&c.page, &c.tab_state, &options).await.ok()
     });
     match read.await {
         Ok(Some(text)) if !unchanged(&text) => {
@@ -99,11 +104,9 @@ pub async fn after_error(ctx: &ToolContext, tab: Option<TabId>, error: &str) -> 
         return None;
     }
     let text = within(ONCE, async {
-        if !permitted(ctx, tab).await {
-            return None;
-        }
+        let options = permitted(ctx, tab, false).await?;
         let c = open_tab(ctx, tab).await.ok()?;
-        snapshot::snapshot(&c.page, &c.tab_state, &options(false)).await.ok()
+        snapshot::snapshot(&c.page, &c.tab_state, &options).await.ok()
     })
     .await
     .ok()
@@ -111,7 +114,7 @@ pub async fn after_error(ctx: &ToolContext, tab: Option<TabId>, error: &str) -> 
     (!text.trim().is_empty()).then(|| format!("\n\nThe page now (use these refs or names; no snapshot call needed):\n{}", cut(&text)))
 }
 
-pub(crate) fn options(delta: bool) -> snapshot::Options {
+fn options(delta: bool) -> snapshot::Options {
     // A frame can be a different signed-in site. Reading it requires an explicit snapshot.
     let args = json!({ "delta": delta, "frames": false, "timeout": ONCE.as_millis() as u64 });
     snapshot::Options { unasked: true, ..snapshot::Options::from_args(&args) }

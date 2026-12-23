@@ -47,7 +47,7 @@ pub struct RefRegistry {
     /// What the agent saw last, snapshots browse added to another tool's result included.
     pub shown: Option<Baseline>,
     pub next_ref: u64,
-    /// Names this registry to the page, which keeps the refs' elements: after a relay restart the numbers start again.
+    /// Names this registry to the page, which keeps the refs' elements.
     pub token: String,
     pub frame_keys: HashMap<String, String>,
     pub next_frame_key: u64,
@@ -57,14 +57,17 @@ pub struct RefRegistry {
 impl Default for RefRegistry {
     fn default() -> Self {
         use std::hash::{BuildHasher, Hasher};
+        let seed = std::hash::RandomState::new().build_hasher().finish();
         RefRegistry {
             tab: None,
             document: None,
             selectors: HashMap::new(),
             baseline: None,
             shown: None,
-            next_ref: 1,
-            token: format!("{:x}", std::hash::RandomState::new().build_hasher().finish()),
+            // Old callers can outlive the relay, so each registry starts somewhere else. Six digits stay cheap to print
+            // and copy, and make it unlikely that an old ref meets one of the few refs a tab has.
+            next_ref: 100_000 + seed % 900_000,
+            token: format!("{seed:x}"),
             frame_keys: HashMap::new(),
             next_frame_key: 0,
             aria: None,

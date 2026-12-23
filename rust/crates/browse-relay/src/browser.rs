@@ -738,8 +738,8 @@ impl Browser for RelayBrowser {
         }
     }
 
-    async fn within_allowlist(&self, tab: TabId) -> bool {
-        self.0.st().tabs.get(&tab).is_some_and(|entry| crate::observe::url_allowed(&entry.options, &entry.url))
+    async fn within_allowlist(&self, tab: TabId, url: &str) -> bool {
+        self.0.st().tabs.get(&tab).is_some_and(|entry| crate::observe::url_allowed(&entry.options, url))
     }
 
     async fn lab_enabled(&self, tab: TabId, lab: &str) -> bool {

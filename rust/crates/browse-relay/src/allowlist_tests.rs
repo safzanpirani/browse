@@ -18,6 +18,8 @@ async fn navigation_respects_the_tab_allowlist() {
     assert!(seen.commands("tabs.create").is_empty());
     let tab = browser.open_tab(None, &strict).await.unwrap();
     assert_eq!(tab.options.allowed_origins, Some(vec!["example.com".to_string()]), "the allowlist is normalized");
+    assert!(browser.within_allowlist(tab.tab, "https://example.com/cart").await);
+    assert!(!browser.within_allowlist(tab.tab, "https://other.test/account").await);
     let cdp = browser.cdp(tab.tab).await.unwrap();
     let error = cdp.send("Page.navigate", json!({ "url": "http://10.0.0.1/" }), None).await.unwrap_err();
     assert!(matches!(error, CdpError::Protocol(m) if m.contains("allowlist")));

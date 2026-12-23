@@ -109,6 +109,8 @@ pub struct Options {
     /// Taken by browse itself for another tool's result, not asked for: it keeps the refs the agent has and the baseline
     /// of `diff`/`delta`, and compares with what was shown last.
     pub unasked: bool,
+    /// A restricted tab's approved URL. Never accepted from tool arguments.
+    pub allowed_url: Option<String>,
 }
 
 impl Options {
@@ -128,6 +130,7 @@ impl Options {
             frames: args.get("frames").and_then(Value::as_bool).unwrap_or(true),
             aria: args.get("mode").and_then(Value::as_str) == Some("aria"),
             unasked: false,
+            allowed_url: None,
         }
     }
 }
@@ -147,6 +150,7 @@ struct Settings {
     /// Every candidate in page order instead of the first maxItems, for find to match over.
     find_all: bool,
     unasked: bool,
+    allowed_url: Option<String>,
     /// The ref registry's token.
     registry: String,
     /// A child frame needs the plain-text note only when it has no outline entries.
@@ -173,6 +177,9 @@ impl Settings {
             value["findAll"] = json!(true);
         }
         value["registry"] = json!(self.registry);
+        if let Some(url) = &self.allowed_url {
+            value["allowedUrl"] = json!(url);
+        }
         if self.discard_notes {
             value["discardNotes"] = json!(true);
         }
@@ -194,6 +201,7 @@ impl Settings {
             report_root_fallback: false,
             find_all: self.find_all,
             unasked: self.unasked,
+            allowed_url: None,
             registry: self.registry.clone(),
             discard_notes: true,
         }
@@ -844,6 +852,7 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         report_root_fallback: scope.report_fallback,
         find_all: find.is_some(),
         unasked: options.unasked,
+        allowed_url: options.allowed_url.clone(),
         registry: tab_state.refs.lock().unwrap().token.clone(),
         // The document asked for, a `within` frame included, keeps its notes.
         discard_notes: false,
@@ -1494,6 +1503,7 @@ mod tests {
             report_root_fallback: false,
             find_all: true,
             unasked: false,
+            allowed_url: None,
             registry: String::new(),
             discard_notes: false,
         };
@@ -1653,7 +1663,7 @@ mod tests {
 
     async fn run_test_capture_in(page: &Arc<TabPage>, frame: &str, follows_main: bool, deadline: Instant, settle: bool) -> Result<Capture> {
         let scope = Scope { frame: frame.into(), follows_main, settings_root: None, report_fallback: false, signature: Value::Null, owner_generation: 0, ref_root: None };
-        let settings = Settings { compact: true, expand_navigation: false, depth: 10, interactive: false, max_candidates: 1000, max_items: 200, root_selector: None, root_role: None, root_name: None, report_root_fallback: false, find_all: false, unasked: false, registry: String::new(), discard_notes: false };
+        let settings = Settings { compact: true, expand_navigation: false, depth: 10, interactive: false, max_candidates: 1000, max_items: 200, root_selector: None, root_role: None, root_name: None, report_root_fallback: false, find_all: false, unasked: false, allowed_url: None, registry: String::new(), discard_notes: false };
         let captured_frame = std::sync::Mutex::new(frame.to_string());
         capture_main(page, &scope, &captured_frame, &settings, deadline, false, settle).await
     }

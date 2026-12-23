@@ -179,6 +179,8 @@ pub struct TabCdp {
     calls: Mutex<Vec<(String, String, Value)>>,
     /// Methods that answer with a protocol error, like an extension without file URL access does.
     refusing: Mutex<HashSet<String>>,
+    /// Changes the real page after the last hit test, immediately before the next trusted press.
+    pub before_press: Mutex<Option<String>>,
     /// A path that replaces every DOM.setFileInputFiles path, for a browser that sees another filesystem.
     rewrite_files: Mutex<Option<(String, bool)>>,
 }
@@ -190,7 +192,7 @@ impl TabCdp {
         let attached = connection.send("Target.attachToTarget", json!({ "targetId": target, "flatten": true }), None).await.unwrap();
         let session = attached["sessionId"].as_str().unwrap().to_string();
         let (events, _) = broadcast::channel(4096);
-        let tab = Arc::new(TabCdp { connection: connection.clone(), session: session.clone(), target, events, sent: Mutex::new(Vec::new()), calls: Mutex::new(Vec::new()), refusing: Mutex::new(HashSet::new()), rewrite_files: Mutex::new(None) });
+        let tab = Arc::new(TabCdp { connection: connection.clone(), session: session.clone(), target, events, sent: Mutex::new(Vec::new()), calls: Mutex::new(Vec::new()), refusing: Mutex::new(HashSet::new()), before_press: Mutex::default(), rewrite_files: Mutex::new(None) });
         let mut rx = connection.events.subscribe();
         let forward = tab.events.clone();
         let root = session.clone();
@@ -255,6 +257,13 @@ impl Cdp for TabCdp {
                 }
             }
         let session = session_id.unwrap_or(&self.session);
+        if method == "Input.dispatchMouseEvent" && params["type"] == "mousePressed" {
+            let hook = self.before_press.lock().unwrap().take();
+            if let Some(expression) = hook {
+                let result = self.connection.send("Runtime.evaluate", json!({"expression": expression}), Some(session)).await.map_err(CdpError::Protocol)?;
+                assert!(result.get("exceptionDetails").is_none(), "{result}");
+            }
+        }
         self.calls.lock().unwrap().push((method.to_string(), session.to_string(), params.clone()));
         self.connection.send(method, params, Some(session)).await.map_err(CdpError::Protocol)
     }

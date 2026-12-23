@@ -172,8 +172,9 @@
   // which item a control acts on. A ref is refused once anything recorded here changed (`changed`).
   const TEXT_MAX = 5000
   const SKIP_TEXT = new Set(["script", "style", "noscript", "template", "textarea"])
-  // Controls that delete, send, pay or decide: any change of the text around them counts, also around a nameless button.
-  const NAMELESS = new Set(["button", "link", "menuitem"])
+  // Unknown action names include translations and icons. Only known passive controls get the relaxed check.
+  const ACTIONS = new Set(["button", "link", "menuitem", "menuitemcheckbox", "menuitemradio"])
+  const PASSIVE = /^(?:open|view|print|show|hide|expand|collapse)$/iu
   const GRAVE = /\b(?:delete|remove|discard|erase|destroy|trash|archive|clear|reset|revoke|cancel|end|stop|terminate|kill|unsubscribe|unfollow|unlink|disconnect|leave|block|ban|kick|report|send|submit|post|publish|reply|forward|share|invite|call|pay|buy|order|checkout|check out|purchase|subscribe|donate|transfer|withdraw|refund|confirm|approve|accept|agree|decline|reject|merge|deploy|sign|yes|ok|okay)\b|[✕✖✗×🗑]/iu
   const ITEMS = "dialog, [role=dialog], [role=alertdialog], form, tr, [role=row], li, [role=listitem], article, [role=article], section, aside, main, [role=main]"
   const HEADINGS = "h1, h2, h3, h4, h5, h6, [role=heading]"
@@ -256,9 +257,9 @@
     return row ?? parentOf(element)
   }
   const around = (target, element, row) => ({
-    text: itemText(row),
+    text: target.headingOnly ? "" : itemText(row),
     place: target.twin ? placeOf(row) : 0,
-    spot: target.exact ? placeOf(element) : 0,
+    spot: target.exact && !target.headingOnly ? placeOf(element) : 0,
     marks: target.twin ? marksOf(row) : "",
     heading: target.exact && !target.twin ? headingOf(row) : "",
   })
@@ -269,10 +270,13 @@
     for (const group of Map.groupBy(seen, (item) => `${item.role}\n${item.name ?? ""}`).values()) {
       const twin = group.length > 1
       const { role, name } = group[0]
-      const exact = name ? GRAVE.test(name) : NAMELESS.has(role)
+      const knownRisk = name ? GRAVE.test(name) : ACTIONS.has(role)
+      const exact = knownRisk || (ACTIONS.has(role) && (!PASSIVE.test(name) || group.some(({ element }) => element.closest("dialog, [role=dialog], [role=alertdialog]"))))
       const rows = twin ? rowsOf(group.map((item) => item.element)) : [exact || truncated ? itemOf(group[0].element) : null]
       const made = group.map((item, index) => {
         const target = { element: new WeakRef(item.element), twin, exact, exactText: exact, row: rows[index] && new WeakRef(rows[index]) }
+        // A general status message elsewhere in the page isn't an item's text. Keep its heading, though.
+        target.headingOnly = exact && !knownRisk && !twin && rows[index]?.matches("body, main, [role=main]")
         if (rows[index]) Object.assign(target, around(target, item.element, rows[index]))
         targets.set(item.key, target)
         return target
@@ -321,6 +325,7 @@
     // Runs a capture and keeps, for the refs it may get, the very nodes it saw with the item around each: looking them up
     // again when the refs are handed out could find another row. `currentRefs` names the refs that still mean their node.
     captured(settings, root) {
+      if (settings.allowedUrl != null && location.href !== settings.allowedUrl) throw Error("The tab left the allowed page before capture")
       if (!this.refs || this.registry !== settings.registry) {
         // Another relay's numbers: the ones it gives out again mean other elements.
         this.registry = settings.registry
@@ -474,20 +479,26 @@
       const naming = createNaming()
       const targets = []
       for (const id of ids) {
-        const target = this.refs?.get(id)
+        const target = id.startsWith("aria:") ? this.ariaTargets?.get(id.slice(5)) : this.refs?.get(id)
         const reason = target ? this.changed(target, naming) : "is gone"
         if (reason !== null) return reason
-        targets.push(target)
+        // `after` belongs to this press only, never to a later press on the same ref.
+        targets.push({ ...target })
       }
-      this.armed = { targets, once, until: performance.now() + 3000, reason: null, pressed: false }
-      if (!this.guarding) {
-        this.guarding = true
-        const guard = (event) => this.guard(event)
-        for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "auxclick", "keydown"]) window.addEventListener(type, guard, { capture: true })
+      this.refDisarm()
+      const controller = new AbortController()
+      const guard = (event) => this.guard(event)
+      const timer = setTimeout(() => this.refDisarm(), 3000)
+      this.armed = { targets, once, until: performance.now() + 3000, reason: null, pressed: false, controller, timer }
+      for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "auxclick", "keydown"]) {
+        window.addEventListener(type, guard, { capture: true, signal: controller.signal })
       }
       return null
     },
     refDisarm() {
+      if (!this.armed) return null
+      clearTimeout(this.armed.timer)
+      this.armed.controller.abort()
       const reason = this.armed?.reason ?? null
       this.armed = null
       return reason
@@ -496,10 +507,12 @@
       const armed = this.armed
       if (!armed || !event.isTrusted) return
       if (performance.now() > armed.until) {
-        this.armed = null
+        this.refDisarm()
         return
       }
       const key = event.type === "keydown"
+      // A modifier for a pointer click goes to the old focus, not to the click target.
+      if (key && ["Control", "Alt", "Shift", "Meta"].includes(event.key)) return
       if (armed.reason === null) {
         if (armed.pressed && (key || armed.once)) return
         // One input arrives as several events (pointerdown, mousedown); what the first one's handlers did is the page's answer.
@@ -509,6 +522,12 @@
         for (const target of armed.targets) {
           const element = target.element.deref()
           const inside = path.indexOf(element)
+          // A layout shift can put a differently named control here without changing the original at all.
+          // Drag endpoints need not both be in the event path. A label can stand in for its control.
+          if (!armed.once && inside < 0 && (event.type === "pointerdown" || (key && !armed.pressed)) &&
+              !path.some((node) => node instanceof HTMLLabelElement && node.control === element)) {
+            armed.reason = "moved, and the press missed it"
+          }
           if (!key && target.role != null) {
             // Only what lies inside the target, or everything when the press misses it.
             const twin = (inside < 0 ? path : path.slice(0, inside)).find((n) => n.nodeType === 1 && naming.roleFor(n) === target.role && (naming.identityNameFor(n, target.role) || "") === (target.name ?? ""))

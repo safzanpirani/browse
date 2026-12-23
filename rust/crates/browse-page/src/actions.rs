@@ -218,7 +218,8 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
 pub async fn approach(page: &Arc<TabPage>, tab_state: &PageTab, input: &mut Input<'_>, spec: &Spec, options: PointerOptions) -> Result<(Resolved, Point)> {
     let (resolved, at) = locate(page, tab_state, input, spec, options).await?;
     let at = follow(page, input, &resolved, at, options).await?;
-    target::arm(page, tab_state, [spec], false).await?;
+    // A forced press may land on what covers the target.
+    target::arm(page, tab_state, [spec], options.force).await?;
     Ok((resolved, at))
 }
 

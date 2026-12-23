@@ -159,7 +159,7 @@ async fn helpers_tabs_files_and_images() {
             r###"
 const outline = await snapshot();
 const save = outline.split("\n").find((line) => line.includes('button "Save"')).match(/ref=(e\d+)/)[1];
-await ref("e1").count();
+await ref(save).count();
 await page.getByLabel("Email").fill("ref@b.co");
 await ref(save).click();
 return { out: await page.locator("#out").textContent(), found: (await snapshot({ find: "Save" })).includes("Save") }

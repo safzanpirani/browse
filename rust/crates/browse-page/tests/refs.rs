@@ -222,3 +222,93 @@ async fn a_nameless_button_is_refused_once_it_has_a_name() {
     assert!(error.contains("now reads \"Delete\""), "{error}");
     assert_eq!(eval(&h, "document.title").await, "none");
 }
+
+/// Scheduling while the pointer moves can be caught by approach alone. Shift only after it has armed the guard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_press_guard_blocks_a_last_instant_swap_and_releases_the_next_call() {
+    let h = harness!(false);
+    let url = h.server.page("/late", r#"<!doctype html><main><h1>A</h1>
+<button onpointerdown="document.title='pressed'" onclick="document.title='clicked'">Delete</button>
+<button id="other" style="position:fixed;left:500px;top:250px" onclick="document.title='other'">Donate</button></main>"#);
+    h.ok("navigate", json!({ "url": url })).await;
+    for mode in ["compact", "aria"] {
+        eval(&h, "document.title='none', document.querySelector('h1').textContent='A', other.style.left='500px', 1").await;
+        let outline = h.ok("snapshot", json!({"mode": mode})).await;
+        let delete = refs_of(&outline, "button \"Delete\"").remove(0);
+        *h.tab.before_press.lock().unwrap() = Some(if mode == "compact" {
+            "document.querySelector('h1').textContent='B'".into()
+        } else {
+            "const r=document.querySelector('button').getBoundingClientRect(); Object.assign(other.style,{left:r.left+'px',top:r.top+'px',width:r.width+'px',height:r.height+'px'})".into()
+        });
+        let error = h.err("click", json!({"ref": delete})).await;
+        assert!(error.contains("during the press"), "{error}");
+        assert_eq!(eval(&h, "document.title").await, "none");
+        h.ok("click", json!({"selector": "#other"})).await;
+        assert_eq!(eval(&h, "document.title").await, "other");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_localized_action_and_a_dialog_confirmation_stay_with_their_item() {
+    let h = harness!(false);
+    let url = h.server.page("/translated", r#"<!doctype html><title>none</title><main><h1>Invoice 1</h1>
+<section><p>Remaining: 10%</p><button aria-label="Eliminar" onclick="document.title='deleted'">×</button></section>
+<dialog open>Delete <span>A</span>? <button onclick="document.title='confirmed'">OK</button></dialog></main>"#);
+    h.ok("navigate", json!({"url": url})).await;
+    let outline = h.ok("snapshot", json!({"within": "body"})).await;
+    let delete = refs_of(&outline, "button \"Eliminar\"").remove(0);
+    let confirm = refs_of(&outline, "button \"OK\"").remove(0);
+    eval(&h, "document.querySelector('p').textContent='Remaining: 20%', document.querySelector('span').textContent='B'").await;
+    for id in [delete, confirm] {
+        let error = h.err("click", json!({"ref": id})).await;
+        assert!(error.contains("stale"), "{error}");
+    }
+    assert_eq!(eval(&h, "document.title").await, "none");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fresh_registry_does_not_recycle_a_previous_callers_ref() {
+    let h = harness!(false);
+    let url = h.server.page("/restart", "<!doctype html><title>none</title><button onclick=\"document.title='clicked'\">Pay</button>");
+    h.ok("navigate", json!({"url": url})).await;
+    let old = refs_of(&h.ok("snapshot", json!({})).await, "button \"Pay\"").remove(0);
+    let tab = browse_page::state::tab(&h.ctx, 1).await.unwrap();
+    *tab.refs.lock().unwrap() = Default::default();
+    let current = refs_of(&h.ok("snapshot", json!({})).await, "button \"Pay\"").remove(0);
+    let error = h.err("click", json!({"ref": old})).await;
+    assert!(error.contains("Unknown snapshot ref"), "{error}");
+    assert_eq!(eval(&h, "document.title").await, "none");
+    h.ok("click", json!({"ref": current})).await;
+    assert_eq!(eval(&h, "document.title").await, "clicked");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_automatic_capture_rechecks_the_approved_url_in_the_document() {
+    let h = harness!(false);
+    let url = h.server.page("/after-redirect", "<!doctype html><h1>Account details</h1>");
+    h.ok("navigate", json!({"url": url})).await;
+    let tab = browse_page::state::tab(&h.ctx, 1).await.unwrap();
+    let page = tab.page(&h.ctx).await.unwrap();
+    let mut options = browse_page::snapshot::Options::from_args(&json!({"frames": false}));
+    options.unasked = true;
+    options.allowed_url = Some(h.server.other_origin("/after-redirect"));
+    let error = browse_page::snapshot::snapshot(&page, &tab, &options).await.unwrap_err();
+    assert!(error.to_string().contains("left the allowed page"), "{error}");
+    options.allowed_url = Some(url);
+    let text = browse_page::snapshot::snapshot(&page, &tab, &options).await.unwrap();
+    assert!(text.contains("Account details"), "{text}");
+}
+
+/// `force` sends the press to whatever covers the element, which is its purpose.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forced_press_on_a_covered_element_goes_through() {
+    let h = harness!(false);
+    let url = h.server.page("/covered", r#"<!doctype html><title>none</title><main><h1>Item</h1><div style="position:relative;width:120px;height:40px" onclick="document.title='pressed'">
+<button style="width:120px;height:40px">Next</button><div style="position:absolute;inset:0"></div></div></main>"#);
+    h.ok("navigate", json!({ "url": url })).await;
+    let next = refs_of(&h.ok("snapshot", json!({})).await, "button \"Next\"").remove(0);
+    let error = h.err("click", json!({ "ref": next, "timeout": 500 })).await;
+    assert!(error.contains("Can't reach"), "{error}");
+    h.ok("click", json!({ "ref": next, "force": true })).await;
+    assert_eq!(eval(&h, "document.title").await, "pressed");
+}

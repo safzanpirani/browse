@@ -191,8 +191,8 @@ where
     let mut base = Map::new();
     let outcome = {
         let mut input = Input::new(&c.page, human).await;
-        let outcome = action(c, &mut input, &mut base).await;
-        let outcome = target::disarm(&c.page, &c.tab_state, outcome).await;
+        let _ = target::disarm(&c.page, &c.tab_state, Ok(())).await; // what a cancelled call left; Input owns the page's lock
+        let outcome = target::disarm(&c.page, &c.tab_state, action(c, &mut input, &mut base).await).await;
         if outcome.as_ref().err().map(|e| e.downcast_ref::<Interrupted>().is_none()).unwrap_or(false) {
             input.reset().await;
         }
@@ -529,6 +529,7 @@ async fn fill(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                     let label = field.spec.label();
                     result = Err(anyhow!("Typing into {label} was cut off when another extension's UI took the debugger. The text may already be in the field, so browse didn't type it again; check the field before retrying."));
                 }
+                target::disarm(&c.page, &c.tab_state, Ok(())).await?; // not carried into the next field or the submit key
                 match result {
                     Ok(done) => filled.push(done),
                     Err(error) if fields.len() > 1 && error.downcast_ref::<Interrupted>().is_none() => {

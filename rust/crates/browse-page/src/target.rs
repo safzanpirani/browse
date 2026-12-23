@@ -271,41 +271,49 @@ async fn resolve_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, options
 
 /// Has the page check, as the press arrives, that these refs still mean the elements they were given for ([disarm] ends
 /// it): a list can shift between browse's last look and the press. Fails when one already doesn't. Selectors mean
-/// whatever they match, so they aren't checked. `once`: only the first press counts (a drag moves its own row).
+/// whatever they match, so they aren't checked. `once`: only the first event of the press counts, and it may miss
+/// the element (a drag moves its own row, a forced press goes to what covers it).
 pub async fn arm<'a>(page: &Arc<TabPage>, tab_state: &PageTab, specs: impl IntoIterator<Item = &'a Spec>, once: bool) -> Result<()> {
     let mut frames: Vec<(String, Vec<String>)> = Vec::new();
     for spec in specs {
         let Spec::Ref(id) = spec else { continue };
         let id = id.strip_prefix('@').unwrap_or(id);
-        let frame = match tab_state.refs.lock().unwrap().selectors.get(id) {
-            Some(target) => target.frame.as_ref().map(|(frame, _)| frame.clone()).unwrap_or_else(|| page.main_frame()),
-            None => continue,
+        let (frame, key) = if let Some((seq, key)) = parse_aria_ref(id) {
+            let frame = page.frame_by_seq(seq).ok_or_else(|| detached_frame(format!("Aria ref {id} lost its frame; call snapshot again")))?;
+            (frame, format!("aria:{key}"))
+        } else {
+            let refs = tab_state.refs.lock().unwrap();
+            let target = refs.selectors.get(id).ok_or_else(|| stale(format!("ref {id} is stale; call snapshot again")))?;
+            (target.frame.as_ref().map(|(frame, _)| frame.clone()).unwrap_or_else(|| page.main_frame()), id.to_string())
         };
         match frames.iter_mut().find(|(f, _)| *f == frame) {
-            Some((_, ids)) => ids.push(id.to_string()),
-            None => frames.push((frame, vec![id.to_string()])),
+            Some((_, ids)) => ids.push(key),
+            None => frames.push((frame, vec![key])),
         }
     }
     for (frame, ids) in frames {
+        // A cancelled call may have reached the page before its acknowledgement arrives.
+        tab_state.armed.lock().unwrap().push(frame.clone());
         if let Some(reason) = page.call_value(&frame, "refArm", vec![v(&ids), v(once)], false).await?.as_str() {
             return Err(stale(format!("ref {} is stale: it {reason}; call snapshot again", ids.join(", "))));
         }
-        tab_state.armed.lock().unwrap().push(frame);
     }
     Ok(())
 }
 
 /// Ends [arm] after an action; one that went through fails when the page stopped its press.
 pub async fn disarm(page: &Arc<TabPage>, tab_state: &PageTab, outcome: Result<()>) -> Result<()> {
-    let frames = std::mem::take(&mut *tab_state.armed.lock().unwrap());
-    for frame in frames {
+    let mut outcome = outcome;
+    loop {
+        let Some(frame) = tab_state.armed.lock().unwrap().last().cloned() else { break };
         // A paused or leaving page can't answer; its check ends by itself after three seconds.
         if page.dialog().is_some() || page.pending_navigation().is_some() {
             break;
         }
         let answer = tokio::time::timeout(Duration::from_millis(300), page.call_value(&frame, "refDisarm", vec![], false)).await;
+        tab_state.armed.lock().unwrap().pop();
         if let (Ok(Ok(Value::String(reason))), true) = (answer, outcome.is_ok()) {
-            return Err(stale(format!("the page changed as browse pressed, so nothing was pressed: the ref is stale, its element {reason}; call snapshot again")));
+            outcome = Err(stale(format!("the ref is stale: its element {reason} during the press; check the page before retrying")));
         }
     }
     outcome
