@@ -60,6 +60,8 @@ mistaken for the store build.
   is cut at 100k characters.
 - A human-like click follows a control that moved while the pointer travelled to it, and screenshots of background tabs
   use the page's live size and scroll position.
+- `scroll` takes `x` and `y`: the wheel turns at that point of the page, once, also over a list inside it. A wheel is
+  never sent a second time.
 - `skills/browse-remote`: ampere drives this Mac's relay through one ssh tunnel on the same port, with a Linux build
   of the same browse.
 
