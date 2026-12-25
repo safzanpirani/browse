@@ -21,7 +21,7 @@ Developer Edition and Firefox Nightly (beta, via the WebExtension or directly ov
 ## This fork (omp)
 
 `safzanpirani/browse` branch `omp-rust` is upstream's Rust browse plus what Safzan's omp agents use. It versions itself
-`<upstream>-omp.<n>` (now `0.5.2-omp.1`; the extension's own number changes only when it is rebuilt), never updates
+`<upstream>-omp.<n>` (now `0.5.2-omp.2`; the extension's own number changes only when it is rebuilt), never updates
 itself from the release service (that would install upstream's build), and has an orange-bordered icon so it can't be
 mistaken for the store build.
 
