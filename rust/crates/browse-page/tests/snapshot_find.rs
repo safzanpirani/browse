@@ -233,8 +233,7 @@ async fn a_removed_ref_never_hits_the_last_remaining_twin() {
     let url = h.server.page("/twins", r#"<!doctype html><title>Both</title><main>
 <div>A<button onclick="this.parentElement.remove()">Delete</button></div>
 <div>B<button onclick="document.title='deleted B'">Delete</button></div></main>"#);
-    let opened = h.json("navigate", json!({"url": url})).await;
-    let first = ref_of(opened["page"].as_str().unwrap(), "button \"Delete\"");
+    let first = ref_of(&h.open(&url).await, "button \"Delete\"");
     h.ok("click", json!({"ref": first})).await;
     let error = h.err("click", json!({"ref": first})).await;
     assert!(error.contains("stale"), "{error}");
@@ -250,8 +249,7 @@ async fn a_reordered_list_does_not_advertise_the_old_first_ref_for_a_different_r
     let url = h.server.page("/swap", r#"<!doctype html><main>
 <div>A<button onclick="document.title='A'">Delete</button></div>
 <div>B<button onclick="document.title='B'">Delete</button></div></main>"#);
-    let opened = h.json("navigate", json!({"url": url})).await;
-    let first = ref_of(opened["page"].as_str().unwrap(), "button \"Delete\"");
+    let first = ref_of(&h.open(&url).await, "button \"Delete\"");
     h.ok("eval", json!({"expression": "const m = document.querySelector('main'); m.prepend(m.lastElementChild); return 1"})).await;
     let error = h.err("click", json!({"selector": "#missing", "timeout": 300})).await;
     let now = ref_of(error.split_once("The page now").unwrap().1, "button \"Delete\"");

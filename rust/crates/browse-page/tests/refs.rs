@@ -146,9 +146,8 @@ async fn a_single_delete_is_refused_once_its_pane_shows_another_record() {
         r#"<!doctype html><title>none</title><main><h1>Invoice 17</h1><section><p>Paid</p>
 <button onclick="document.title = 'deleted ' + document.querySelector('h1').textContent">Delete</button><button>Print</button></section></main>"#,
     );
-    let opened = h.json("navigate", json!({ "url": url })).await;
-    let page = opened["page"].as_str().unwrap();
-    let (delete, print) = (refs_of(page, "button \"Delete\"").remove(0), refs_of(page, "button \"Print\"").remove(0));
+    let page = h.open(&url).await;
+    let (delete, print) = (refs_of(&page, "button \"Delete\"").remove(0), refs_of(&page, "button \"Print\"").remove(0));
     eval(&h, "document.querySelector('h1').textContent = 'Invoice 18'").await;
     h.json("click", json!({ "ref": print })).await;
     let error = h.err("click", json!({ "ref": delete })).await;
@@ -171,9 +170,8 @@ async fn ticking_text_and_the_presses_own_effect_are_no_other_item() {
 <div>build <i>3 min ago</i> <button onclick="document.title='opened'">Open</button></div><div>deploy <i>9 min ago</i> <button>Open</button></div>
 <div><button onmousedown="this.nextElementSibling.textContent='working'" onclick="document.title='sent'">Send</button> <b>one</b></div><div>two <button>Send</button></div></main>"#,
     );
-    let opened = h.json("navigate", json!({ "url": url })).await;
-    let page = opened["page"].as_str().unwrap();
-    let (open, send) = (refs_of(page, "button \"Open\""), refs_of(page, "button \"Send\""));
+    let page = h.open(&url).await;
+    let (open, send) = (refs_of(&page, "button \"Open\""), refs_of(&page, "button \"Send\""));
     eval(&h, "document.querySelector('i').textContent = '4 min ago'").await;
     h.json("click", json!({ "ref": open[0] })).await;
     assert_eq!(eval(&h, "document.title").await, "opened");

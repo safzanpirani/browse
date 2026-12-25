@@ -363,6 +363,13 @@ impl Harness {
         text
     }
 
+    /// Goes to `url` and returns its snapshot. The `page` in navigate's own result is only there when the read took under a
+    /// second, so a test that needs refs asks for them.
+    pub async fn open(&self, url: &str) -> String {
+        self.ok("navigate", json!({ "url": url })).await;
+        self.ok("snapshot", json!({})).await
+    }
+
     pub async fn json(&self, name: &str, args: Value) -> Value {
         let text = self.ok(name, args).await;
         serde_json::from_str(&text).unwrap_or_else(|_| panic!("not JSON: {text}"))
