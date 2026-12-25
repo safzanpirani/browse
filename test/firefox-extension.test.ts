@@ -361,47 +361,19 @@ describe("Shared pairing crypto and packaged content-script privilege isolation 
     expect(helpersRes.result.token).toMatch(/:h1$/)
 
     // callHelper runs allowlisted packaged methods (e.g. frameInfo) and returns null for parses without compiling JS
-    const frameInfoRes = (await listener!(
-      {
-        __bfx: true,
-        action: "callHelper",
-        payload: { receiverToken: helpersRes.result.token, method: "frameInfo", specJson: "[]", handleTokens: [] },
-      },
-      own,
-    )) as { ok: boolean; result: { value: { title: string } } }
+    const callHelper = (method: string, specJson: string, rest: object = { handleTokens: [] }) =>
+      listener!({ __bfx: true, action: "callHelper", payload: { receiverToken: helpersRes.result.token, method, specJson, ...rest } }, own)
+    const frameInfoRes = (await callHelper("frameInfo", "[]")) as { ok: boolean; result: { value: { title: string } } }
     expect(frameInfoRes.ok).toBe(true)
     expect(frameInfoRes.result.value.title).toBe("Test Page")
 
-    const scroller = (await listener!(
-      {
-        __bfx: true,
-        action: "callHelper",
-        payload: { receiverToken: helpersRes.result.token, method: "scrollerAt", specJson: '[{"v":320},{"v":60},{"v":0},{"v":100}]', handleTokens: [] },
-      },
-      own,
-    )) as { ok: boolean; result: { value: string } }
-    expect(scroller.ok).toBe(true)
-    expect(scroller.result.value).toBe("none")
+    const scroller = await callHelper("scrollerAt", '[{"v":320},{"v":60},{"v":0},{"v":100}]')
+    expect(scroller).toMatchObject({ ok: true, result: { value: "none" } })
 
-    const frame = (await listener!(
-      {
-        __bfx: true,
-        action: "callHelper",
-        payload: { receiverToken: helpersRes.result.token, method: "nextFrame", specJson: '[{"v":500}]', awaitPromise: true },
-      },
-      own,
-    )) as { ok: boolean; result: { value: boolean } }
-    expect(frame.ok).toBe(true)
-    expect(frame.result.value).toBe(true)
+    const frame = await callHelper("nextFrame", '[{"v":500}]', { awaitPromise: true })
+    expect(frame).toMatchObject({ ok: true, result: { value: true } })
 
-    const parsesRes = (await listener!(
-      {
-        __bfx: true,
-        action: "callHelper",
-        payload: { receiverToken: helpersRes.result.token, method: "parses", specJson: '[{"v":"1+1"}]', handleTokens: [] },
-      },
-      own,
-    )) as { ok: boolean; result: { value: unknown } }
+    const parsesRes = (await callHelper("parses", '[{"v":"1+1"}]')) as { ok: boolean; result: { value: unknown } }
     expect(parsesRes.ok).toBe(true)
     expect(parsesRes.result.value).toBeNull()
 

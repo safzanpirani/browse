@@ -764,7 +764,7 @@ async fn press(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                 if let Some(target) = focus_target_with_retry(c, input, &args, is_escape, false).await? {
                     out.insert("target".into(), target);
                 }
-                keys.press(&c.page, input, out).await
+                keys.press(&c.page, &c.tab_state, input, out).await
             })
         })
         .await

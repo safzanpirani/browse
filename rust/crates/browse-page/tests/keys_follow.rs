@@ -1,0 +1,126 @@
+//! Keys that may leave the field they were sent to: a code split over one-letter boxes, and `press` with several keys.
+//! Against a real headless Chromium (skipped when none is installed; set BROWSE_TEST_CHROME).
+
+mod support;
+
+use serde_json::{Value, json};
+use support::Harness;
+
+/// Boxes that pass the focus on by themselves once they hold a digit.
+const PASS_ON: &str = r#"<script>
+  window.boxes = [...document.querySelectorAll('.box')]
+  boxes.forEach((box, i) => box.addEventListener('input', () => { if (box.value) boxes[i + 1]?.focus() }))
+</script>"#;
+
+async fn values(h: &Harness) -> Value {
+    serde_json::from_str(&h.ok("eval", json!({ "expression": "boxes.map((box) => box.value).join('')", "world": "main" })).await).unwrap()
+}
+
+fn ref_of(text: &str, needle: &str) -> String {
+    let line = text.lines().find(|l| l.contains(needle)).unwrap_or_else(|| panic!("no line with {needle:?} in:\n{text}"));
+    line[line.find("ref=").expect("ref") + 4..].split([']', ' ']).next().unwrap().to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_code_follows_the_focus_through_its_one_letter_boxes() {
+    let Some(h) = Harness::start(true).await else {
+        eprintln!("no Chromium found; skipping");
+        return;
+    };
+    let boxes = |attributes: &str| (1..=6).map(|i| format!("<div><input class=\"box\" aria-label=\"Digit {i}\" {attributes}></div>")).collect::<String>();
+    let labelled = format!("<div><input class=\"box\" aria-label=\"Digit 1\" maxlength=\"6\" autocomplete=\"one-time-code\"></div>{}", boxes("maxlength=\"1\"").split_once("</div>").unwrap().1);
+    for (name, body) in [
+        ("form", format!("<form><input type=\"hidden\" name=\"csrf\">{}<button>Verify</button></form>", boxes("maxlength=\"1\" inputmode=\"numeric\""))),
+        ("loose", format!("<input aria-label=\"Email\"><section>{}</section>", boxes("maxlength=\"1\" type=\"tel\""))),
+        ("autocomplete", format!("<ul><li>{labelled}</li></ul>")),
+    ] {
+        let url = h.server.page(&format!("/{name}"), &format!("<!doctype html><title>Code</title><h1>Enter the code</h1>{body}{PASS_ON}"));
+        for (tool, by_ref) in [("fill", true), ("fill", false), ("type", true)] {
+            h.ok("navigate", json!({ "url": url })).await;
+            let key = if tool == "fill" { "value" } else { "text" };
+            let mut args = json!({ (key): "123456" });
+            if by_ref {
+                args["ref"] = json!(ref_of(&h.ok("snapshot", json!({})).await, "\"Digit 1\""));
+            } else {
+                args["selector"] = json!(".box >> nth=0");
+            }
+            h.ok(tool, args).await;
+            assert_eq!(values(&h).await, "123456", "{name}, {tool}, by ref: {by_ref}");
+        }
+    }
+}
+
+/// Only the next box of the same code may take over: not another field, a box further on, or another code's box.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_code_goes_nowhere_but_the_next_box() {
+    let Some(h) = Harness::start(true).await else {
+        eprintln!("no Chromium found; skipping");
+        return;
+    };
+    let url = h.server.page("/strays", r#"<!doctype html><title>Code</title>
+<form><input class="box" aria-label="Digit 1" maxlength="1"><input class="box" aria-label="Digit 2" maxlength="1"><input class="box" aria-label="Digit 3" maxlength="1">
+<input class="box" id="plain" aria-label="Note"></form><form><input class="box" id="other" maxlength="1"></form>
+<script>window.boxes = [...document.querySelectorAll('.box')]</script>"#);
+    for stray in ["boxes[2]", "boxes[3]", "boxes[4]"] {
+        for by_ref in [true, false] {
+            h.ok("navigate", json!({ "url": url })).await;
+            h.ok("eval", json!({ "expression": format!("boxes[0].oninput = () => {stray}.focus(); return 1"), "world": "main" })).await;
+            let mut args = json!({ "value": "123" });
+            if by_ref {
+                args["ref"] = json!(ref_of(&h.ok("snapshot", json!({})).await, "\"Digit 1\""));
+            } else {
+                args["selector"] = json!(".box >> nth=0");
+            }
+            let error = h.err("fill", args).await;
+            assert!(error.contains("lost focus") || error.contains("stale"), "{stray}: {error}");
+            assert_eq!(values(&h).await, "1", "{stray}, by ref: {by_ref}");
+        }
+    }
+}
+
+/// `press` with several keys drives a menu: the first key goes to the target, the others to what it focused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn later_keys_of_a_press_go_where_the_first_one_led() {
+    for human in [false, true] {
+        let Some(h) = Harness::start(human).await else {
+            eprintln!("no Chromium found; skipping");
+            return;
+        };
+        let url = h.server.page("/menu", r#"<!doctype html><title>Menu</title><button id="open">Actions</button>
+<div role="menu"><div role="menuitem" tabindex="-1">Copy</div><div role="menuitem" tabindex="-1">Move</div></div>
+<script>
+  const items = [...document.querySelectorAll('[role=menuitem]')]
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'ArrowDown') items[items.indexOf(document.activeElement) + 1]?.focus()
+    if (event.key === 'Enter') document.title = 'chose ' + document.activeElement.textContent
+  })
+</script>"#);
+        for by_ref in [true, false] {
+            h.ok("navigate", json!({ "url": url })).await;
+            let mut args = json!({ "key": ["ArrowDown", "ArrowDown", "Enter"] });
+            if by_ref {
+                args["ref"] = json!(ref_of(&h.ok("snapshot", json!({})).await, "\"Actions\""));
+            } else {
+                args["selector"] = json!("#open");
+            }
+            h.ok("press", args).await;
+            assert_eq!(h.ok("eval", json!({ "expression": "document.title" })).await, "\"chose Move\"", "human {human}, by ref: {by_ref}");
+        }
+    }
+}
+
+/// The page's own answer to the typing, in the field's list item or table row, is no other item.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hint_beside_the_field_does_not_stop_the_typing() {
+    let Some(h) = Harness::start(true).await else {
+        eprintln!("no Chromium found; skipping");
+        return;
+    };
+    let url = h.server.page("/hint", r#"<!doctype html><title>Sign up</title><h1>Sign up</h1><form><ul>
+<li><label>Nickname <input id="name"></label> <span id="hint"></span></li></ul></form>
+<script>document.querySelector('#name').oninput = () => { document.querySelector('#hint').textContent = 'Too short' }</script>"#);
+    h.ok("navigate", json!({ "url": url })).await;
+    let id = ref_of(&h.ok("snapshot", json!({})).await, "textbox \"Nickname\"");
+    h.ok("fill", json!({ "ref": id, "value": "Ada" })).await;
+    assert_eq!(h.ok("eval", json!({ "expression": "document.querySelector('#name').value" })).await, "\"Ada\"");
+}

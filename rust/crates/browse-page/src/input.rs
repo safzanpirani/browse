@@ -956,6 +956,11 @@ impl<'a> Input<'a> {
         self.key_target = Some(element);
     }
 
+    /// Later keys go wherever the focus is.
+    pub(crate) fn clear_key_target(&mut self) {
+        self.key_target = None;
+    }
+
     async fn check_key_target(&self) -> Result<()> {
         if let Some(element) = &self.key_target {
             let in_frame = element.frame != self.page.main_frame();

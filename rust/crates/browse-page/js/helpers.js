@@ -54,6 +54,28 @@
   // Input types filled via keyboard input (matches injected-script.js kInputTypesToTypeInto, excluding "number"
   // which reports its own kind so synthetic-value drivers keep atomic insertText).
   const textInputTypes = new Set(["", "email", "password", "search", "tel", "text", "url"])
+  // Deepest focused element, through shadow roots.
+  const focused = () => {
+    let active = document.activeElement
+    while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement
+    return active
+  }
+  // The box after `box` in a code split over one-letter boxes, in its form or else the closest element holding several.
+  const nextCodeBox = (box) => {
+    const isBox = (e) => e instanceof HTMLInputElement && e.type !== "hidden" && (e.maxLength === 1 || /\bone-time-code\b/.test(e.autocomplete))
+    if (!isBox(box)) return null
+    for (let group = box.form ?? box.parentElement; group; group = group.parentElement) {
+      const boxes = Array.from(group.querySelectorAll("input")).filter(isBox)
+      if (box.form || boxes.length > 1) return boxes.includes(box) ? boxes[boxes.indexOf(box) + 1] ?? null : null
+    }
+    return null
+  }
+  // Whether `now` still has every word of `before`, in order: the page only added to it.
+  const onlyGrew = (before, now) => {
+    const words = now.split(/\s+/)
+    let at = 0
+    return before.split(/\s+/).filter(Boolean).every((word) => (at = words.indexOf(word, at) + 1) > 0)
+  }
   const nextFrame = (timeout = 120) => new Promise((resolve) => {
     // A hidden tab may never run animation frames; a timer keeps the check from hanging.
     let frame
@@ -443,8 +465,9 @@
       return this.refs.size
     },
     // How a ref's target differs from what the ref was given for; null when it is the same. `after` holds what the
-    // agent's own press just did to the item (a label that reads "Deleting…").
-    changed(target, naming, after) {
+    // agent's own press just did to the item (a label that reads "Deleting…"). While `typing`, a hint the page adds
+    // beside the field ("Too short") is no other item.
+    changed(target, naming, after, typing) {
       const element = target.element.deref()
       if (!element?.isConnected) return "is gone; the page removed or re-rendered it"
       if (target.role != null) {
@@ -458,7 +481,8 @@
       if (!row?.isConnected || !holds(row, element)) return "is still on the page, but it left its row"
       const now = around(target, element, row)
       const same = (key) => now[key] === target[key] || now[key] === after?.[key]
-      if (!same("text") && (target.exactText || steady(now.text) !== steady(target.text))) return "is still on the page, but the text around it changed, so it may belong to another item now"
+      const hint = typing && !target.exactText && onlyGrew(steady(target.text), steady(now.text))
+      if (!same("text") && !hint && (target.exactText || steady(now.text) !== steady(target.text))) return "is still on the page, but the text around it changed, so it may belong to another item now"
       if (!same("heading") || !same("marks")) return "is still on the page, but the page around it shows another item now"
       if (!same("place") || !same("spot")) return "is still on the page, but its place among its neighbours changed"
       return null
@@ -504,11 +528,24 @@
       if (!armed) return
       const target = armed.targets.find((entry) => entry.element.deref() === element)
       if (!target) return
-      armed.reason ??= this.changed(target, createNaming())
+      armed.reason ??= this.changed(target, createNaming(), undefined, true)
       if (armed.reason !== null) throw new Error(`The ref is stale: its element ${armed.reason}; check the field before retrying`)
       clearTimeout(armed.timer)
       armed.until = performance.now() + 3000
       armed.timer = setTimeout(() => this.refDisarm(), 3000)
+    },
+    // Where the keys sent to `element` go now: the field itself, or the box of its code the page passed the focus on to.
+    keysAt(element) {
+      const field = element instanceof HTMLLabelElement && element.control ? element.control : element
+      const active = focused()
+      const at = this.passed?.field.deref() === field ? this.passed.at.deref() : field
+      if (active === field) this.passed = null
+      else if (at && active && active === at) return at
+      else if (active && active === nextCodeBox(at)) {
+        this.passed = { field: new WeakRef(field), at: new WeakRef(active) }
+        return active
+      }
+      return field
     },
     refDisarm() {
       if (!this.armed) return null
@@ -536,11 +573,10 @@
         const path = event.composedPath()
         for (const target of armed.targets) {
           const element = target.element.deref()
-          const inside = path.indexOf(element)
+          const inside = path.indexOf(key ? this.keysAt(element) : element)
           // A layout shift can put a differently named control here without changing the original at all.
           // Drag endpoints need not both be in the event path. A label can stand in for its control.
           if (!armed.once && inside < 0 && (event.type === "pointerdown" || key) &&
-              !(element instanceof HTMLLabelElement && path.includes(element.control)) &&
               !path.some((node) => node instanceof HTMLLabelElement && node.control === element)) {
             armed.reason = "moved, and the press missed it"
           }
@@ -551,7 +587,7 @@
           }
           // A later event of the press that doesn't concern the target (Enter in a field clicks the form's button).
           if (!key && armed.pressed && inside < 0) continue
-          armed.reason ??= this.changed(target, naming, key ? undefined : target.after)
+          armed.reason ??= this.changed(target, naming, key ? undefined : target.after, key)
         }
       }
       if (armed.reason !== null) {
@@ -1009,16 +1045,14 @@
     // The focused element, through shadow roots; true when it is `element` (or inside it, or a label's control).
     isFocused(element, requireDocumentFocus = false, typing = false) {
       if (typing) this.checkField(element)
-      const target = element instanceof HTMLLabelElement && element.control ? element.control : element
-      let active = document.activeElement
-      while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement
+      const target = typing ? this.keysAt(element) : element instanceof HTMLLabelElement && element.control ? element.control : element
+      const active = focused()
       // A frame can retain its active element after the browser has moved focus elsewhere.
       if (requireDocumentFocus) return active === target && document.hasFocus()
       return !!active && (active === target || target.contains(active))
     },
     activeElementIsEditable() {
-      let active = document.activeElement
-      while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement
+      const active = focused()
       if (!active || active === document.body) return false
       return active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement || active.isContentEditable === true
     },

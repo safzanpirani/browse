@@ -616,7 +616,7 @@ impl EscapePress {
         (EscapePress { keys, count, lone_escape, evicted: evicted.clone() }, evicted)
     }
 
-    pub(crate) async fn press(&self, page: &TabPage, input: &mut Input<'_>, out: &mut Map<String, Value>) -> Result<()> {
+    pub(crate) async fn press(&self, page: &Arc<TabPage>, tab_state: &PageTab, input: &mut Input<'_>, out: &mut Map<String, Value>) -> Result<()> {
         if self.lone_escape {
             // Reach the page first so a popup still covering it is evicted here, before any key is sent.
             let _ = page.call_value(&page.main_frame(), "frameInfo", vec![], false).await;
@@ -626,10 +626,13 @@ impl EscapePress {
                 return Ok(());
             }
         }
-        for _ in 0..self.count {
-            for key in &self.keys {
-                input.press(key).await?;
+        for (index, key) in (0..self.count).flat_map(|_| &self.keys).enumerate() {
+            if index == 1 {
+                // The first key went to the target. The others go wherever it led: the next field, an opened menu.
+                target::disarm(page, tab_state, Ok(())).await?;
+                input.clear_key_target();
             }
+            input.press(key).await?;
         }
         out.insert("pressed".into(), json!(self.keys));
         Ok(())
