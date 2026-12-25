@@ -151,7 +151,7 @@
     }, 120)
   })
   const CLIP_OVERFLOW = /^(auto|scroll|hidden|clip)$/
-  // Synchronous full-visibility check used when the tab is hidden (IntersectionObserver stalls on background tabs).
+  // Synchronous full-visibility check for when IntersectionObserver doesn't answer (background tabs, busy pages).
   const isFullyVisibleInViewport = (element) => {
     if (window !== window.top) return false
     const vw = document.documentElement.clientWidth || innerWidth
@@ -841,7 +841,9 @@
     // Centers the element unless it is already fully in view (clipping scroll containers and iframes included).
     async scrollIntoView(element) {
       if (document.visibilityState === "visible") {
-        if ((await viewportRatio(element)) === 1) return
+        const ratio = await viewportRatio(element)
+        // A busy page can miss the observer's deadline: that says nothing about the element, so its boxes decide.
+        if (ratio === 1 || (ratio === null && isFullyVisibleInViewport(element))) return
       } else if (isFullyVisibleInViewport(element)) {
         return
       }

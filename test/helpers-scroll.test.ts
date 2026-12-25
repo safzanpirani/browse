@@ -60,7 +60,7 @@ function makeElement(
 function loadHelpers(
   visibilityState: "visible" | "hidden",
   viewport = { width: 1280, height: 800 },
-  opts: { scripts?: unknown[]; captureResult?: Record<string, unknown>; noCancel?: boolean } = {},
+  opts: { scripts?: unknown[]; captureResult?: Record<string, unknown>; noCancel?: boolean; silentObserver?: boolean } = {},
 ) {
   const captureLiteral = JSON.stringify(opts.captureResult ?? {})
   const src = fs
@@ -93,6 +93,7 @@ function loadHelpers(
     }
     observe(el: FakeEl) {
       ioCalled++
+      if (opts.silentObserver) return
       const r = el.getBoundingClientRect()
       const inView = r.top >= 0 && r.left >= 0 && r.bottom <= viewport.height && r.right <= viewport.width
       queueMicrotask(() => this.cb([{ intersectionRatio: inView ? 1 : 0 }]))
@@ -253,6 +254,18 @@ describe("helpers.js scrollIntoView and clickPoint (Wave 2 P0)", () => {
     await helpers.scrollIntoView(inView)
     expect(inView.scrolled).toBe(0)
     expect(getIoCalled()).toBe(0)
+
+    const offscreen = makeElement(makeRect(100, 1200, 180, 40), { parent: body })
+    await helpers.scrollIntoView(offscreen)
+    expect(offscreen.scrolled).toBe(1)
+  })
+
+  test("an observer that misses its deadline on a busy page scrolls only what is out of view", async () => {
+    const { helpers, body, getIoCalled } = loadHelpers("visible", undefined, { silentObserver: true })
+    const inView = makeElement(makeRect(100, 200, 180, 40), { parent: body })
+    await helpers.scrollIntoView(inView)
+    expect(getIoCalled()).toBe(1)
+    expect(inView.scrolled).toBe(0)
 
     const offscreen = makeElement(makeRect(100, 1200, 180, 40), { parent: body })
     await helpers.scrollIntoView(offscreen)
