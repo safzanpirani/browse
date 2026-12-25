@@ -58,6 +58,8 @@ mistaken for the store build.
   fork's extension (capability `fetch-lease`) and an agent's own tab. Upstream refuses `page.route()`.
 - `page.evaluate`, `page.content` and `browse.eval` return the whole value inside `execute`; only a direct `eval` call
   is cut at 100k characters.
+- `fill`, `type` and `press` with a selector look the field up once more when the page put another one in its place (as
+  Wikipedia's search does when it gets the focus) and no key was sent yet. With a ref they refuse.
 - A human-like click follows a control that moved while the pointer travelled to it, and screenshots of background tabs
   use the page's live size and scroll position.
 - `scroll` takes `x` and `y`: the wheel turns at that point of the page, once, also over a list inside it. A wheel is

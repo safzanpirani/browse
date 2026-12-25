@@ -319,6 +319,8 @@ pub struct Input<'a> {
     bounded: bool,
     pressed: bool,
     released: bool,
+    keyed: bool,
+    field: Option<Element>,
 }
 
 struct CancelButtonGuard<'b> {
@@ -355,7 +357,7 @@ impl<'a> Input<'a> {
             .platform()
             .map(|p| p.to_ascii_lowercase().contains("mac"))
             .unwrap_or(false);
-        let mut input = Input { page, state, human, mac, layouts: false, shift_enter: false, key_target: None, viewport: None, modifiers: Modifiers::NONE, bounded: false, pressed: false, released: false };
+        let mut input = Input { page, state, human, mac, layouts: false, shift_enter: false, key_target: None, viewport: None, modifiers: Modifiers::NONE, bounded: false, pressed: false, released: false, keyed: false, field: None };
         let _ = input.release_abandoned().await;
         input
     }
@@ -948,7 +950,23 @@ impl<'a> Input<'a> {
     pub(crate) fn begin_field(&mut self) {
         self.pressed = false;
         self.released = false;
+        self.keyed = false;
         self.key_target = None;
+        self.field = None;
+    }
+
+    /// Whether a key or text was sent since [begin_field](Self::begin_field), even one whose reply never came.
+    pub(crate) fn keyed(&self) -> bool {
+        self.keyed
+    }
+
+    /// The element found for the coming keys, which may not have the focus yet.
+    pub(crate) fn set_field(&mut self, element: &Element) {
+        self.field = Some(element.clone());
+    }
+
+    pub(crate) fn field(&self) -> Option<&Element> {
+        self.field.as_ref()
     }
 
     /// A field can hand focus to another one on any input, including in the middle of a human-like pause.
@@ -977,6 +995,7 @@ impl<'a> Input<'a> {
             self.state.before_key().await;
         }
         self.check_key_target().await?;
+        self.keyed = true;
         self.modifiers.insert(modifier_flag(&key.key));
         let event = KeyEvent {
             down: true,
@@ -1109,6 +1128,7 @@ impl<'a> Input<'a> {
 
     pub async fn insert_text(&mut self, text: &str) -> Result<()> {
         self.check_key_target().await?;
+        self.keyed = true;
         let text = text.to_string();
         self.dispatch(move |d| async move { d.insert_text(&text).await }).await
     }

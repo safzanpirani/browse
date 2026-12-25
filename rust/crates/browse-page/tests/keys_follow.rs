@@ -1,5 +1,6 @@
-//! Keys that may leave the field they were sent to: a code split over one-letter boxes, and `press` with several keys.
-//! Against a real headless Chromium (skipped when none is installed; set BROWSE_TEST_CHROME).
+//! Keys that may leave the field they were sent to: a code split over one-letter boxes, `press` with several keys, and a
+//! field that the page swaps for another one. Against a real headless Chromium (skipped when none is installed; set
+//! BROWSE_TEST_CHROME).
 
 mod support;
 
@@ -123,4 +124,119 @@ async fn a_hint_beside_the_field_does_not_stop_the_typing() {
     let id = ref_of(&h.ok("snapshot", json!({})).await, "textbox \"Nickname\"");
     h.ok("fill", json!({ "ref": id, "value": "Ada" })).await;
     assert_eq!(h.ok("eval", json!({ "expression": "document.querySelector('#name').value" })).await, "\"Ada\"");
+}
+
+/// A search box that the page swaps for another one when it gets the focus, as Wikipedia does: `limit` times, `how` puts
+/// `next` in the place of `field`. `sent` is all text that reached any field, and Other must stay empty.
+fn swapping(limit: u32, how: &str) -> String {
+    format!(
+        r#"<!doctype html><title>Search</title><form><input name="search" aria-label="Search"></form><input id="other" aria-label="Other">
+<script>
+  window.made = 0
+  window.sent = ''
+  const watch = (field) => field.addEventListener('focus', () => {{
+    if (made >= {limit}) return
+    made++
+    const next = field.cloneNode()
+    watch(next)
+    {how}
+  }})
+  watch(document.querySelector('[name=search]'))
+  document.addEventListener('input', (event) => {{ sent += event.data }})
+</script>"#
+    )
+}
+
+/// How often the box was swapped, what it holds now, what any field got, and what the other field holds.
+async fn swapped(h: &Harness) -> Value {
+    h.json("eval", json!({ "expression": "[made, document.querySelector('[name=search]').value, sent, document.querySelector('#other').value]", "world": "main" })).await
+}
+
+const SWAPS: [(&str, &str); 3] = [
+    ("focused", "field.replaceWith(next); next.focus()"),
+    ("left alone", "field.replaceWith(next)"),
+    ("after the event", "queueMicrotask(() => { field.replaceWith(next); next.focus() })"),
+];
+
+fn keys_for(tool: &str) -> Value {
+    match tool {
+        "press" => json!({ "key": ["a", "d", "a"] }),
+        "type" => json!({ "text": "ada" }),
+        _ => json!({ "value": "ada" }),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_selector_finds_the_field_that_took_the_place_of_the_first() {
+    for human in [true, false] {
+        let Some(h) = Harness::start(human).await else {
+            eprintln!("no Chromium found; skipping");
+            return;
+        };
+        for (name, how) in SWAPS {
+            let url = h.server.page("/swap", &swapping(1, how));
+            for tool in ["fill", "type", "press"] {
+                h.ok("navigate", json!({ "url": url })).await;
+                let mut args = keys_for(tool);
+                args["selector"] = json!("input[name=search]");
+                h.ok(tool, args).await;
+                assert_eq!(swapped(&h).await, json!([1, "ada", "ada", ""]), "{tool}, {name}, human {human}");
+            }
+        }
+    }
+}
+
+/// A ref means the one element it was given for, and a page that never stops swapping gets an error instead of a loop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ref_and_an_endless_swap_are_refused_before_a_key() {
+    for human in [true, false] {
+        let Some(h) = Harness::start(human).await else {
+            eprintln!("no Chromium found; skipping");
+            return;
+        };
+        for tool in ["fill", "type", "press"] {
+            for (name, how) in SWAPS {
+                h.ok("navigate", json!({ "url": h.server.page("/once", &swapping(1, how)) })).await;
+                let mut args = keys_for(tool);
+                args["ref"] = json!(ref_of(&h.ok("snapshot", json!({})).await, "\"Search\""));
+                let error = h.err(tool, args).await;
+                assert!(error.contains("stale") || error.contains("did not take focus"), "{tool}, {name}, human {human}: {error}");
+                assert_eq!(swapped(&h).await, json!([1, "", "", ""]), "{tool}, {name}, human {human}");
+            }
+            h.ok("navigate", json!({ "url": h.server.page("/always", &swapping(1000, "field.replaceWith(next)")) })).await;
+            let mut args = keys_for(tool);
+            args["selector"] = json!("input[name=search]");
+            let error = h.err(tool, args).await;
+            assert!(error.contains("so was the element that took its place; nothing was typed"), "{tool}, human {human}: {error}");
+            assert_eq!(swapped(&h).await, json!([2, "", "", ""]), "{tool}, human {human}");
+        }
+    }
+}
+
+/// The swap can come at any moment of the typing: the text is whole and there once, or the call says that it isn't.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_swap_never_types_twice() {
+    let Some(h) = Harness::start(true).await else {
+        eprintln!("no Chromium found; skipping");
+        return;
+    };
+    let text = "ada lovelace";
+    let mut whole = 0;
+    for delay in [0, 10, 30, 80] {
+        let url = h.server.page("/late", &swapping(1, &format!("setTimeout(() => {{ field.replaceWith(next); next.focus() }}, {delay})")));
+        for (tool, key) in [("fill", "value"), ("type", "text")] {
+            h.ok("navigate", json!({ "url": url })).await;
+            let output = h.call(tool, json!({ "selector": "input[name=search]", (key): text })).await;
+            let now = swapped(&h).await;
+            let sent = now[2].as_str().unwrap();
+            assert!(text.starts_with(sent), "{tool} after {delay} ms: {now}");
+            if output.is_error {
+                assert!(sent.len() < text.len() && now[3] == "", "{tool} after {delay} ms: {now} {}", support::text_of(&output));
+            } else {
+                whole += 1;
+                assert_eq!(now, json!([1, text, text, ""]), "{tool} after {delay} ms");
+            }
+        }
+    }
+    eprintln!("{whole} of 8 went through");
 }

@@ -527,11 +527,36 @@ async fn fill(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     .await
 }
 
+/// Ok when the field may be looked up once more: the element its selector found left the page before any key was sent. A
+/// page can put another field in its place as it takes the focus (Wikipedia's search), and the selector means that one
+/// now. A ref means one element, so it never moves on to another.
+async fn refind(c: &Ctx, input: &mut Input<'_>, spec: Option<&Spec>, error: anyhow::Error, again: bool) -> Result<()> {
+    let (Some(spec @ Spec::Selector(_)), Some(field), false) = (spec, input.field(), input.keyed()) else { return Err(error) };
+    if error.downcast_ref::<Interrupted>().is_some()
+        || !c.page.call_element(field, "checkStates", vec![v([""; 0])], false).await.is_ok_and(|state| state == "notconnected")
+    {
+        return Err(error);
+    }
+    if again {
+        bail!("{} was removed from the page before any key was sent, and so was the element that took its place; nothing was typed", spec.label());
+    }
+    input.begin_field();
+    Ok(())
+}
+
 async fn fill_one_scoped(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Duration, force: bool, armed: &mut bool, typed: &mut bool) -> Result<Value> {
-    if *armed {
-        browse_core::with_protected_ui_eviction(c.page.tab(), fill_one(c, input, field, timeout, force, armed, typed)).await
-    } else {
-        fill_one(c, input, field, timeout, force, armed, typed).await
+    let mut again = false;
+    loop {
+        let result = if *armed {
+            browse_core::with_protected_ui_eviction(c.page.tab(), fill_one(c, input, field, timeout, force, armed, typed)).await
+        } else {
+            fill_one(c, input, field, timeout, force, armed, typed).await
+        };
+        match result {
+            Err(error) => refind(c, input, Some(&field.spec), error, again).await?,
+            done => return done,
+        }
+        (again, *typed) = (true, false);
     }
 }
 
@@ -582,8 +607,16 @@ async fn fill_one(
                 bail!("{} is not a checkbox; pass value instead of checked", label);
             }
             let deadline = Instant::now() + timeout;
+            // Date, color and range inputs are written by fill itself, without a subsequent key.
+            let written = kind == "other";
+            if !written {
+                input.set_field(&resolved.element);
+            }
             actions::wait_editable(&c.page, &resolved, deadline, force).await?;
             let (resolved, point) = actions::ensure_reachable(&c.page, &c.tab_state, input, &field.spec, deadline, force).await?;
+            if !written {
+                input.set_field(&resolved.element);
+            }
             // Initial unblocked target resolution + reachability succeeded: any foreign extension UI that opens now
             // during field focus/typing is an autofill popup and may be evicted.
             *armed = true;
@@ -602,8 +635,7 @@ async fn fill_one(
                 {
                     input.click(at, "left", 1).await?;
                 }
-                // Date, color and range inputs are written by fill itself, without a subsequent key.
-                *typed = kind == "other";
+                *typed = written;
                 let state = actions::prepare_fill(&c.page, input, &resolved.element, point, &kind, &text).await?;
                 match state.as_str() {
                     Some("needsinput") => {
@@ -653,6 +685,7 @@ async fn focus_target(
     if let Some(flag) = armed {
         *flag = true;
     }
+    input.set_field(&resolved.element);
     let finish = async {
         if input.human() && c.page.call_element(&resolved.element, "isTextEntry", vec![], true).await?.as_bool() == Some(true) {
             if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() == Some(true) {
@@ -661,6 +694,7 @@ async fn focus_target(
                 return Ok(Some(target_label(&spec, &resolved.label)));
             }
             let (resolved, at) = actions::approach(&c.page, &c.tab_state, input, &spec, pointer_options(args, true)).await?;
+            input.set_field(&resolved.element);
             let was_focused = c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() == Some(true);
             input.click(at, "left", 1).await?;
             let label = target_label(&spec, &resolved.label);
@@ -726,16 +760,25 @@ async fn type_tool(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     run_action(&c, AfterOptions::default(), move |c, input, out| {
         Box::pin(async move {
             input.set_shift_enter(actions::shift_enter_arg(&c.ctx, &args).await?);
-            if Spec::from_args(&args).is_some() {
-                if let Some(target) = focus_target_with_retry(c, input, &args, true, true).await? {
-                    out.insert("target".into(), target);
-                }
-            } else {
+            let spec = Spec::from_args(&args);
+            if spec.is_none() {
                 // A live non-evicting probe first, so a bare `type` on a cached page can't evict a prompt whose detach
                 // event hasn't arrived yet; `call_value` refreshes a stale isolated world after on-demand recovery.
                 let _ = c.page.call_value(&c.page.main_frame(), "frameInfo", vec![], false).await?;
             }
-            browse_core::with_protected_ui_eviction(c.page.tab(), input.enter_text(&text, delay, bool_arg(&args, "insert"))).await?;
+            for again in [false, true] {
+                let sent = async {
+                    if let Some(target) = focus_target_with_retry(c, input, &args, true, true).await? {
+                        out.insert("target".into(), target);
+                    }
+                    browse_core::with_protected_ui_eviction(c.page.tab(), input.enter_text(&text, delay, bool_arg(&args, "insert"))).await
+                }
+                .await;
+                match sent {
+                    Err(error) => refind(c, input, spec.as_ref(), error, again).await?,
+                    Ok(()) => break,
+                }
+            }
             if submit {
                 input.press("Enter").await?;
             }
@@ -761,10 +804,21 @@ async fn press(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
         let c = open_input(&ctx, &args, "press").await?;
         run_action(&c, AfterOptions::default(), move |c, input, out| {
             Box::pin(async move {
-                if let Some(target) = focus_target_with_retry(c, input, &args, is_escape, false).await? {
-                    out.insert("target".into(), target);
+                let spec = Spec::from_args(&args);
+                for again in [false, true] {
+                    let sent = async {
+                        if let Some(target) = focus_target_with_retry(c, input, &args, is_escape, false).await? {
+                            out.insert("target".into(), target);
+                        }
+                        keys.press(&c.page, &c.tab_state, input, out).await
+                    }
+                    .await;
+                    match sent {
+                        Err(error) => refind(c, input, spec.as_ref(), error, again).await?,
+                        Ok(()) => break,
+                    }
                 }
-                keys.press(&c.page, &c.tab_state, input, out).await
+                Ok(())
             })
         })
         .await
