@@ -231,16 +231,18 @@ async fn the_press_guard_blocks_a_last_instant_swap_and_releases_the_next_call()
 <button onpointerdown="document.title='pressed'" onclick="document.title='clicked'">Delete</button>
 <button id="other" style="position:fixed;left:500px;top:250px" onclick="document.title='other'">Donate</button></main>"#);
     h.ok("navigate", json!({ "url": url })).await;
-    for mode in ["compact", "aria"] {
+    for (mode, interrupted) in [("compact", false), ("aria", false), ("compact", true), ("aria", true)] {
         eval(&h, "document.title='none', document.querySelector('h1').textContent='A', other.style.left='500px', 1").await;
         let outline = h.ok("snapshot", json!({"mode": mode})).await;
         let delete = refs_of(&outline, "button \"Delete\"").remove(0);
+        h.tab.interrupt_hit_test.store(interrupted, std::sync::atomic::Ordering::SeqCst);
         *h.tab.before_press.lock().unwrap() = Some(if mode == "compact" {
             "document.querySelector('h1').textContent='B'".into()
         } else {
-            "const r=document.querySelector('button').getBoundingClientRect(); Object.assign(other.style,{left:r.left+'px',top:r.top+'px',width:r.width+'px',height:r.height+'px'})".into()
+            "{ const r=document.querySelector('button').getBoundingClientRect(); Object.assign(other.style,{left:r.left+'px',top:r.top+'px',width:r.width+'px',height:r.height+'px'}) }".into()
         });
         let error = h.err("click", json!({"ref": delete})).await;
+        assert!(!h.tab.interrupt_hit_test.load(std::sync::atomic::Ordering::SeqCst));
         assert!(error.contains("during the press"), "{error}");
         assert_eq!(eval(&h, "document.title").await, "none");
         h.ok("click", json!({"selector": "#other"})).await;
@@ -297,6 +299,40 @@ async fn an_automatic_capture_rechecks_the_approved_url_in_the_document() {
     options.allowed_url = Some(url);
     let text = browse_page::snapshot::snapshot(&page, &tab, &options).await.unwrap();
     assert!(text.contains("Account details"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn targeted_text_stops_when_the_field_loses_focus_or_changes_rows() {
+    let h = harness!(true);
+    let url = h.server.page("/focus", r#"<!doctype html><ul><li><span>Alice</span>
+<input aria-label="Code" id="code"></li></ul><input id="other" onkeydown="document.title='wrong key'">"#);
+    for (tool, text, action) in [
+        ("fill", "1234", "other.focus()"),
+        ("type", "aé", "other.focus()"),
+        ("fill", "1234", "document.querySelector('span').textContent='Bob'"),
+        ("fill", "1", "document.querySelector('span').textContent='Bob'"),
+    ] {
+        h.ok("navigate", json!({"url": url})).await;
+        eval(&h, &format!("code.oninput = () => {{ {action} }}; return 1")).await;
+        let id = refs_of(&h.ok("snapshot", json!({})).await, "textbox \"Code\"").remove(0);
+        let key = if tool == "fill" { "value" } else { "text" };
+        let error = h.err(tool, json!({"ref": id, (key): text, "submit": true})).await;
+        assert!(error.contains("lost focus") || error.contains("stale"), "{tool}: {error}");
+        assert_eq!(eval(&h, "[code.value, other.value, document.title]").await, json!([&text[..1], "", ""]));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fill_ref_checks_the_row_before_its_focus_click() {
+    let h = harness!(true);
+    let url = h.server.page("/changing", r#"<!doctype html><ul><li><span>Alice</span>
+<input aria-label="Code" id="code" onpointerdown="document.title='pressed'"></li></ul>"#);
+    h.ok("navigate", json!({"url": url})).await;
+    let id = refs_of(&h.ok("snapshot", json!({})).await, "textbox \"Code\"").remove(0);
+    *h.tab.before_press.lock().unwrap() = Some("document.querySelector('span').textContent='Bob'".into());
+    let error = h.err("fill", json!({"ref": id, "value": "1234"})).await;
+    assert!(error.contains("stale"), "{error}");
+    assert_eq!(eval(&h, "[code.value, document.title]").await, json!(["", ""]));
 }
 
 /// `force` sends the press to whatever covers the element, which is its purpose.

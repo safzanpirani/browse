@@ -490,18 +490,18 @@ async fn fill(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
             // pressing Enter so a passkey prompt opened by form submission is preserved.
             let mut armed = false;
             for field in &fields {
+                input.begin_field();
                 let (mut typed, attachment) = (false, c.page.attachment());
                 let mut result = fill_one_scoped(c, input, field, timeout, force, &mut armed, &mut typed).await;
-                // Another extension's autofill menu can take focus and the debugger; once browse is back, retry, but
-                // only if no text was typed yet: the page may already have it, and typing it again fires a second input.
-                if let Err(error) = &result && !typed && target::retry_after_interrupt(&c.page, &c.tab_state, &field.spec, error, attachment).await {
+                // An interrupted focus click can already have reached the page, just like typed text.
+                if let Err(error) = &result && !typed && !input.pressed() && target::retry_after_interrupt(&c.page, &c.tab_state, &field.spec, error, attachment).await {
                     result = fill_one_scoped(c, input, field, timeout, force, &mut armed, &mut typed).await;
                     result = result.map_err(|error| if typed { error } else { target::interrupt_error(&c.page, &field.spec.label(), error, attachment) });
                 } else if let Err(error) = &result && typed && error.to_string().contains(snapshot::INTERRUPTED_COMMAND) {
                     let label = field.spec.label();
                     result = Err(anyhow!("Typing into {label} was cut off when another extension's UI took the debugger. The text may already be in the field, so browse didn't type it again; check the field before retrying."));
                 }
-                target::disarm(&c.page, &c.tab_state, Ok(())).await?; // not carried into the next field or the submit key
+                target::disarm(&c.page, &c.tab_state, Ok(())).await?;
                 match result {
                     Ok(done) => filled.push(done),
                     Err(error) if fields.len() > 1 && error.downcast_ref::<Interrupted>().is_none() => {
@@ -513,6 +513,8 @@ async fn fill(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                 }
             }
             if submit {
+                // The last input handler may have recycled the field for a different row.
+                target::arm(&c.page, &c.tab_state, fields.last().map(|field| &field.spec), false).await?;
                 input.press("Enter").await?;
             }
             out.insert("filled".into(), json!(filled));
@@ -569,6 +571,8 @@ async fn fill_one(
         }
         "select" | "select-multiple" => {
             let value = field.value.as_ref().ok_or_else(|| anyhow!("{} is a select; pass the option's value or label as value", label))?;
+            target::arm(&c.page, &c.tab_state, [&field.spec], false).await?;
+            *typed = true; // selectOptions can change the value before its reply arrives.
             let selected = select_options(c, &resolved.element, &[json!({ "valueOrLabel": value })], timeout).await?;
             Ok(json!({ "target": label, "selected": selected }))
         }
@@ -591,12 +595,15 @@ async fn fill_one(
                 let is_typed_kind = |k: &str| k == "text-input" || (k == "number" && c.page.driver().native_keyboard());
                 let typed_fill = input.human() && is_typed_kind(&kind) && is_typable_fill_text(&text, input.layouts())
                     && c.page.call_element(&resolved.element, "kind", vec![], false).await.ok().and_then(|v| v.as_str().map(is_typed_kind)).unwrap_or(false);
+                target::arm(&c.page, &c.tab_state, [&field.spec], false).await?;
                 if typed_fill
                     && let Some(at) = point
                     && c.page.call_element(&resolved.element, "isFocused", vec![], false).await.ok().and_then(|v| v.as_bool()) != Some(true)
                 {
                     input.click(at, "left", 1).await?;
                 }
+                // Date, color and range inputs are written by fill itself, without a subsequent key.
+                *typed = kind == "other";
                 let state = actions::prepare_fill(&c.page, input, &resolved.element, point, &kind, &text).await?;
                 match state.as_str() {
                     Some("needsinput") => {
@@ -606,6 +613,7 @@ async fn fill_one(
                         }
                         // From here on the page may receive trusted input, so the field must not be filled twice.
                         *typed = true;
+                        input.set_key_target(resolved.element.clone());
                         if text.is_empty() {
                             input.press("Delete").await?;
                         } else if typed_fill {
@@ -617,7 +625,7 @@ async fn fill_one(
                     Some("error:notconnected") => bail!("{} was removed from the page while filling it", label),
                     _ => {}
                 }
-                let secret = c.page.call_element(&resolved.element, "isSecret", vec![], true).await.ok().and_then(|v| v.as_bool()).unwrap_or(false);
+                let secret = c.page.call_element(&resolved.element, "isSecret", vec![], true).await.ok().and_then(|v| v.as_bool()).unwrap_or(true);
                 if secret {
                     return Ok(json!({ "target": label, "value": format!("[hidden: {} characters]", text.chars().count()) }));
                 }
@@ -649,6 +657,7 @@ async fn focus_target(
         if input.human() && c.page.call_element(&resolved.element, "isTextEntry", vec![], true).await?.as_bool() == Some(true) {
             if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() == Some(true) {
                 target::arm(&c.page, &c.tab_state, [&spec], false).await?;
+                input.set_key_target(resolved.element);
                 return Ok(Some(target_label(&spec, &resolved.label)));
             }
             let (resolved, at) = actions::approach(&c.page, &c.tab_state, input, &spec, pointer_options(args, true)).await?;
@@ -666,6 +675,7 @@ async fn focus_target(
                     bail!("{} did not take focus (it may be disabled or not focusable), so no keys were sent", label);
                 }
             }
+            input.set_key_target(resolved.element);
             return Ok(Some(label));
         }
         let label = target_label(&spec, &resolved.label);
@@ -678,6 +688,7 @@ async fn focus_target(
             bail!("{} did not take focus (it may be disabled, hidden or not focusable), so no keys were sent", label);
         }
         target::arm(&c.page, &c.tab_state, [&spec], false).await?;
+        input.set_key_target(resolved.element);
         Ok(Some(label))
     };
     if arm_after_resolve {
@@ -696,7 +707,7 @@ async fn focus_target_with_retry(
 ) -> Result<Option<Value>> {
     let mut armed = false;
     match focus_target(c, input, args, arm_after_resolve, Some(&mut armed)).await {
-        Err(error) if allow_retry && (!arm_after_resolve || armed) && target::is_input_interrupt(&error) => {
+        Err(error) if allow_retry && !input.pressed() && (!arm_after_resolve || armed) && target::is_input_interrupt(&error) => {
             if arm_after_resolve {
                 browse_core::with_protected_ui_eviction(c.page.tab(), focus_target(c, input, args, false, None)).await
             } else {
@@ -1094,15 +1105,7 @@ async fn scroll(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                         }
                     }
                 };
-                // The wheel goes to a list at that point before the document watched here.
-                let nested = scroll::nested(&c.page, element.as_ref().map(|r| &r.element), at, dx, dy).await;
-                input.wheel(at, dx, dy).await?;
-                let moved = scroll::settle(&read, &start).await?;
-                // Right after a navigation Chrome can drop wheel events it can't hit-test yet: send it again, at
-                // once, when nothing moved but there was room to.
-                if scroll::still(&start, &moved) && scroll::room(&start, dx, dy) && !scroll::nested_moved(&c.page, &nested).await {
-                    input.wheel_direct(at, dx, dy).await?;
-                }
+                scroll::wheel(&c.page, input, at, dx, dy).await?;
             } else if let Some(resolved) = &element {
                 actions::scroll_into_view(&c.page, input, &resolved.element).await?;
             } else {

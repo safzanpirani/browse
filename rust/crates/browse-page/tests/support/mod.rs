@@ -181,6 +181,8 @@ pub struct TabCdp {
     refusing: Mutex<HashSet<String>>,
     /// Changes the real page after the last hit test, immediately before the next trusted press.
     pub before_press: Mutex<Option<String>>,
+    /// The debugger was taken by an autofill popup before the press. Only the next hit test fails.
+    pub interrupt_hit_test: std::sync::atomic::AtomicBool,
     /// A path that replaces every DOM.setFileInputFiles path, for a browser that sees another filesystem.
     rewrite_files: Mutex<Option<(String, bool)>>,
 }
@@ -192,7 +194,7 @@ impl TabCdp {
         let attached = connection.send("Target.attachToTarget", json!({ "targetId": target, "flatten": true }), None).await.unwrap();
         let session = attached["sessionId"].as_str().unwrap().to_string();
         let (events, _) = broadcast::channel(4096);
-        let tab = Arc::new(TabCdp { connection: connection.clone(), session: session.clone(), target, events, sent: Mutex::new(Vec::new()), calls: Mutex::new(Vec::new()), refusing: Mutex::new(HashSet::new()), before_press: Mutex::default(), rewrite_files: Mutex::new(None) });
+        let tab = Arc::new(TabCdp { connection: connection.clone(), session: session.clone(), target, events, sent: Mutex::new(Vec::new()), calls: Mutex::new(Vec::new()), refusing: Mutex::new(HashSet::new()), before_press: Mutex::default(), interrupt_hit_test: Default::default(), rewrite_files: Mutex::new(None) });
         let mut rx = connection.events.subscribe();
         let forward = tab.events.clone();
         let root = session.clone();
@@ -257,6 +259,9 @@ impl Cdp for TabCdp {
                 }
             }
         let session = session_id.unwrap_or(&self.session);
+        if method == "Runtime.callFunctionOn" && params["functionDeclaration"].as_str().is_some_and(|f| f.contains("this.hitTest(")) && self.interrupt_hit_test.swap(false, Ordering::SeqCst) {
+            return Err(CdpError::Protocol("Runtime.callFunctionOn was cut off when another extension's UI took the debugger".into()));
+        }
         if method == "Input.dispatchMouseEvent" && params["type"] == "mousePressed" {
             let hook = self.before_press.lock().unwrap().take();
             if let Some(expression) = hook {

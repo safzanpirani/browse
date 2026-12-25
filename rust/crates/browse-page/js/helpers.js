@@ -275,7 +275,7 @@
       const { role, name } = group[0]
       const knownRisk = name ? GRAVE.test(name) : ACTIONS.has(role)
       const exact = knownRisk || (ACTIONS.has(role) && (!PASSIVE.test(name) || group.some(({ element }) => element.closest("dialog, [role=dialog], [role=alertdialog]"))))
-      const rows = twin ? rowsOf(group.map((item) => item.element)) : [exact || truncated ? itemOf(group[0].element) : null]
+      const rows = twin ? rowsOf(group.map((item) => item.element)) : [exact || truncated ? itemOf(group[0].element) : group[0].element.closest("tr, [role=row], li, [role=listitem]")]
       const made = group.map((item, index) => {
         const target = { element: new WeakRef(item.element), twin, exact, exactText: exact, row: rows[index] && new WeakRef(rows[index]) }
         // A general status message elsewhere in the page isn't an item's text. Keep its heading, though.
@@ -493,10 +493,22 @@
       const guard = (event) => this.guard(event)
       const timer = setTimeout(() => this.refDisarm(), 3000)
       this.armed = { targets, once, until: performance.now() + 3000, reason: null, pressed: false, controller, timer }
-      for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "auxclick", "keydown"]) {
+      for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "auxclick", "keydown", "beforeinput"]) {
         window.addEventListener(type, guard, { capture: true, signal: controller.signal })
       }
       return null
+    },
+    // Check the original row, not what a previous click or key left behind. A long typing run keeps its guard alive.
+    checkField(element) {
+      const armed = this.armed
+      if (!armed) return
+      const target = armed.targets.find((entry) => entry.element.deref() === element)
+      if (!target) return
+      armed.reason ??= this.changed(target, createNaming())
+      if (armed.reason !== null) throw new Error(`The ref is stale: its element ${armed.reason}; check the field before retrying`)
+      clearTimeout(armed.timer)
+      armed.until = performance.now() + 3000
+      armed.timer = setTimeout(() => this.refDisarm(), 3000)
     },
     refDisarm() {
       if (!this.armed) return null
@@ -513,13 +525,13 @@
         this.refDisarm()
         return
       }
-      const key = event.type === "keydown"
+      const key = event.type === "keydown" || event.type === "beforeinput"
       // A modifier for a pointer click goes to the old focus, not to the click target.
       if (key && ["Control", "Alt", "Shift", "Meta"].includes(event.key)) return
       if (armed.reason === null) {
-        if (armed.pressed && (key || armed.once)) return
+        if (armed.pressed && armed.once) return
         // One input arrives as several events (pointerdown, mousedown); what the first one's handlers did is the page's answer.
-        if (event.timeStamp === armed.stamp) return
+        if (!key && event.timeStamp === armed.stamp) return
         const naming = createNaming()
         const path = event.composedPath()
         for (const target of armed.targets) {
@@ -527,7 +539,8 @@
           const inside = path.indexOf(element)
           // A layout shift can put a differently named control here without changing the original at all.
           // Drag endpoints need not both be in the event path. A label can stand in for its control.
-          if (!armed.once && inside < 0 && (event.type === "pointerdown" || (key && !armed.pressed)) &&
+          if (!armed.once && inside < 0 && (event.type === "pointerdown" || key) &&
+              !(element instanceof HTMLLabelElement && path.includes(element.control)) &&
               !path.some((node) => node instanceof HTMLLabelElement && node.control === element)) {
             armed.reason = "moved, and the press missed it"
           }
@@ -537,8 +550,8 @@
             if (twin && !armed.targets.some((t) => t.element.deref() === twin)) armed.reason = "moved, and another one like it is in its place"
           }
           // A later event of the press that doesn't concern the target (Enter in a field clicks the form's button).
-          if (armed.pressed && inside < 0) continue
-          armed.reason ??= this.changed(target, naming, target.after)
+          if (!key && armed.pressed && inside < 0) continue
+          armed.reason ??= this.changed(target, naming, key ? undefined : target.after)
         }
       }
       if (armed.reason !== null) {
@@ -856,6 +869,7 @@
 
     // Input preparation.
     fill(element, value) {
+      this.checkField(element)
       return this.inj.fill(element, value)
     },
     focus(element) {
@@ -917,6 +931,7 @@
       return result.matches
     },
     selectOptions(element, options) {
+      this.checkField(element)
       return this.inj.selectOptions(element, options)
     },
     fileInput(element) {
@@ -992,7 +1007,8 @@
       for (const id of ids) this.uploads?.delete(id)
     },
     // The focused element, through shadow roots; true when it is `element` (or inside it, or a label's control).
-    isFocused(element, requireDocumentFocus = false) {
+    isFocused(element, requireDocumentFocus = false, typing = false) {
+      if (typing) this.checkField(element)
       const target = element instanceof HTMLLabelElement && element.control ? element.control : element
       let active = document.activeElement
       while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement
@@ -1014,11 +1030,11 @@
       return { x: scrollX, y: scrollY, width: root.scrollWidth, height: root.scrollHeight, clientWidth: root.clientWidth, clientHeight: root.clientHeight }
     },
     // The scroller a wheel at this point moves: the innermost one that can still go that way, through shadow roots.
-    // "none" when it is the document, "unseen" over content whose scrolling this document can't read.
+    // Report the document over an embedded page whose own scroll position isn't available here.
     scrollerAt(x, y, dx, dy) {
       let element = document.elementFromPoint(x, y)
       for (let inner; (inner = element?.shadowRoot?.elementFromPoint(x, y)) && inner !== element;) element = inner
-      if (["iframe", "frame", "object", "embed", "canvas"].includes(element?.localName)) return "unseen"
+      if (["iframe", "frame", "object", "embed"].includes(element?.localName)) return "none"
       return this.scrollerOf(element, dx, dy)
     },
     scrollerOf(element, dx, dy) {
@@ -1036,17 +1052,6 @@
             takes(dx, style.overflowX, style.overscrollBehaviorX, e.scrollLeft, e.clientWidth, e.scrollWidth, style.direction === "rtl")) return e
       }
       return "none"
-    },
-    // wheelWatch, then wheelArrived: whether a wheel event reached this document in between.
-    wheelWatch() {
-      this.wheelSeen?.abort()
-      const seen = this.wheelSeen = new AbortController()
-      addEventListener("wheel", (event) => event.isTrusted && seen.abort(), { capture: true, passive: true, signal: seen.signal })
-    },
-    wheelArrived() {
-      const arrived = this.wheelSeen?.signal.aborted ?? true
-      this.wheelSeen?.abort()
-      return arrived
     },
     // A viewport point over the page's own scroller, not inside a nested scrollable area; null when none is found.
     pageScrollPoint() {

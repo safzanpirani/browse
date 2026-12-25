@@ -94,3 +94,36 @@ async fn a_list_at_its_end_passes_the_wheel_on() {
     let error = h.err("scroll", json!({ "x": 5_000, "y": 200, "deltaY": 400 })).await;
     assert!(error.contains("outside the viewport"), "{error}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wheel_consumed_before_the_pages_other_listeners_is_not_replayed() {
+    let Some(h) = Harness::start(false).await else { return };
+    let url = h.server.page("/canvas", r#"<!doctype html><body style="margin:0;height:5000px">
+<div id="map" style="width:200px;height:200px"></div><canvas></canvas>
+<script>window.total=0; addEventListener('wheel', e => {
+  e.stopImmediatePropagation(); e.preventDefault(); total += e.deltaY
+}, {capture:true, passive:false})</script>"#);
+    h.ok("navigate", json!({"url": url})).await;
+    for (index, mut args) in [json!({"x":50,"y":50}), json!({"selector":"#map"}), json!({"x":50,"y":240})].into_iter().enumerate() {
+        args["deltaY"] = json!(120);
+        h.ok("scroll", args).await;
+        assert_eq!(h.ok("eval", json!({"expression":"window.total", "world":"main"})).await, ((index + 1) * 120).to_string());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_point_skips_hidden_overflow_and_follows_negative_rtl_offsets() {
+    let Some(h) = Harness::start(false).await else { return };
+    let url = h.server.page("/rtl", r#"<!doctype html><body style="margin:0;height:5000px">
+<div style="width:300px;height:200px;overflow:auto;direction:rtl">
+  <div style="width:2000px;height:800px;overflow:hidden"><div style="height:2000px"></div></div>
+</div>"#);
+    h.ok("navigate", json!({"url": url})).await;
+    for (axis, distance, key, expected) in [("deltaX", -150, "scrollX", -150.0), ("deltaX", 100, "scrollX", -50.0), ("deltaY", 120, "scrollY", 120.0)] {
+        let state = h.json("scroll", json!({"x":150,"y":100,(axis):distance})).await;
+        assert!((state[key].as_f64().unwrap() - expected).abs() < 2.0, "{state}");
+    }
+    let width = h.json("eval", json!({"expression":"innerWidth"})).await;
+    let error = h.err("scroll", json!({"x":width,"y":100,"deltaY":500})).await;
+    assert!(error.contains("outside the viewport"), "{error}");
+}

@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 
 use crate::human::Point;
 use crate::input::Input;
-use crate::page::{Arg, Element, ElementOr, TabPage, v};
+use crate::page::{Arg, ElementOr, TabPage, v};
 
 /// scroll's `x` and `y`: both, with a wheel distance, and nothing else that says where to scroll.
 pub(crate) fn point_arg(args: &Value, dx: f64, dy: f64) -> Result<Option<Point>> {
@@ -21,6 +21,9 @@ pub(crate) fn point_arg(args: &Value, dx: f64, dy: f64) -> Result<Option<Point>>
     if ["ref", "selector", "to"].into_iter().any(given) {
         bail!("scroll takes x and y or a ref, selector or to, not both");
     }
+    if ["deltaX", "deltaY"].into_iter().any(|key| given(key) && !args[key].is_number()) {
+        bail!("deltaX and deltaY must be numbers");
+    }
     if dx == 0.0 && dy == 0.0 {
         bail!("scroll with x and y needs deltaX or deltaY");
     }
@@ -31,9 +34,9 @@ pub(crate) fn point_arg(args: &Value, dx: f64, dy: f64) -> Result<Option<Point>>
 pub(crate) async fn at_point(page: &Arc<TabPage>, input: &mut Input<'_>, out: &mut Map<String, Value>, at: Point, dx: f64, dy: f64) -> Result<()> {
     crate::actions::ensure_in_viewport(input, at).await?;
     let main = page.main_frame();
-    let (scroller, unseen) = match page.call_element_result(&main, "scrollerAt", vec![v(at.x), v(at.y), v(dx), v(dy)], false).await? {
-        ElementOr::Element(element) => (Some(element), false),
-        ElementOr::Status(status) => (None, status == "unseen"),
+    let scroller = match page.call_element_result(&main, "scrollerAt", vec![v(at.x), v(at.y), v(dx), v(dy)], false).await? {
+        ElementOr::Element(element) => Some(element),
+        ElementOr::Status(_) => None,
     };
     let read = || async {
         match &scroller {
@@ -42,56 +45,30 @@ pub(crate) async fn at_point(page: &Arc<TabPage>, input: &mut Input<'_>, out: &m
         }
     };
     let start = read().await?;
-    page.call_value(&main, "wheelWatch", vec![], false).await?;
     // A human-like pointer lands on the point itself, not beside it.
     if input.human() {
         input.mark_aimed(at);
     }
-    input.wheel(at, dx, dy).await?;
-    let mut state = settle(&read, &start).await?;
-    // Right after a navigation Chrome can drop a wheel it can't hit-test yet. One that reached the page is never sent
-    // again: a map or an editor may have used it without anything here moving.
-    if !unseen && still(&start, &state) && room(&start, dx, dy) && page.call_value(&main, "wheelArrived", vec![], false).await? == json!(false) {
-        input.wheel_direct(at, dx, dy).await?;
-        state = settle(&read, &start).await?;
-    }
-    report(out, &state);
+    wheel(page, input, at, dx, dy).await?;
+    report(out, &settle(&read, &start).await?);
     Ok(())
 }
 
-/// The scroller a wheel at `at` moves before the document, and where it stands. Inside an iframe, the one around `element`.
-pub(crate) async fn nested(page: &Arc<TabPage>, element: Option<&Element>, at: Point, dx: f64, dy: f64) -> Option<(Element, Value)> {
-    let main = page.main_frame();
-    let found = match element.filter(|e| e.frame != main) {
-        Some(element) => page.call_element_result(&element.frame, "scrollerOf", vec![Arg::Element(element.clone()), v(dx), v(dy)], false).await,
-        None => page.call_element_result(&main, "scrollerAt", vec![v(at.x), v(at.y), v(dx), v(dy)], false).await,
-    };
-    let Ok(ElementOr::Element(scroller)) = found else { return None };
-    let state = page.call_element(&scroller, "scrollState", vec![], false).await.ok()?;
-    Some((scroller, state))
-}
-
-pub(crate) async fn nested_moved(page: &Arc<TabPage>, nested: &Option<(Element, Value)>) -> bool {
-    let Some((scroller, start)) = nested else { return false };
-    page.call_element(scroller, "scrollState", vec![], false).await.is_ok_and(|now| !still(start, &now))
-}
-
-pub(crate) fn still(start: &Value, now: &Value) -> bool {
-    now["x"] == start["x"] && now["y"] == start["y"]
-}
-
-/// Whether a scroller standing at `start` can go the way of the wheel.
-pub(crate) fn room(start: &Value, dx: f64, dy: f64) -> bool {
-    let of = |key: &str| start[key].as_f64().unwrap_or(0.0);
-    if dy > 0.0 {
-        of("y") + of("clientHeight") < of("height") - 2.0
-    } else if dy < 0.0 {
-        of("y") > 0.0
-    } else if dx > 0.0 {
-        of("x") + of("clientWidth") < of("width") - 2.0
-    } else {
-        of("x") > 0.0
+/// Give Chrome a chance to publish hit-test data after navigation *before* dispatch. Neither a stationary
+/// document nor a missing wheel event proves a drop: an earlier capture listener can stop propagation.
+pub(crate) async fn wheel(page: &Arc<TabPage>, input: &mut Input<'_>, at: Point, dx: f64, dy: f64) -> Result<()> {
+    if input.human() {
+        return input.wheel(at, dx, dy).await;
     }
+    let frame = page.main_frame();
+    let ready = page.call_value(&frame, "nextFrame", vec![v(120)], false);
+    // A hidden tab can pause animation frames and throttle the helper's own timeout.
+    let _ = tokio::time::timeout(Duration::from_millis(150), ready).await;
+    input.wheel_direct(at, dx, dy).await
+}
+
+fn still(start: &Value, now: &Value) -> bool {
+    now["x"] == start["x"] && now["y"] == start["y"]
 }
 
 pub(crate) fn report(out: &mut Map<String, Value>, state: &Value) {
@@ -144,6 +121,7 @@ mod tests {
         assert!(check(json!({ "x": 0, "y": 0, "deltaY": 5 })).unwrap().is_some());
         for (args, says) in [
             (json!({ "x": 1, "deltaY": 5 }), "both x and y"),
+            (json!({ "x": 1, "y": 2, "deltaX": "bad", "deltaY": 5 }), "must be numbers"),
             (json!({ "x": 1, "y": 2 }), "needs deltaX or deltaY"),
             (json!({ "x": 1, "y": 2, "deltaY": 5, "ref": "e1" }), "not both"),
             (json!({ "x": 1, "y": 2, "deltaY": 5, "selector": "#a" }), "not both"),

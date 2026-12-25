@@ -248,6 +248,7 @@ describe("Shared pairing crypto and packaged content-script privilege isolation 
     }
     const iframeB = {
       tagName: "IFRAME",
+      localName: "iframe",
       src: "https://same.example/frame",
       name: "",
       clientWidth: 200,
@@ -370,6 +371,17 @@ describe("Shared pairing crypto and packaged content-script privilege isolation 
     )) as { ok: boolean; result: { value: { title: string } } }
     expect(frameInfoRes.ok).toBe(true)
     expect(frameInfoRes.result.value.title).toBe("Test Page")
+
+    const scroller = (await listener!(
+      {
+        __bfx: true,
+        action: "callHelper",
+        payload: { receiverToken: helpersRes.result.token, method: "scrollerAt", specJson: '[{"v":320},{"v":60},{"v":0},{"v":100}]', handleTokens: [] },
+      },
+      own,
+    )) as { ok: boolean; result: { value: string } }
+    expect(scroller.ok).toBe(true)
+    expect(scroller.result.value).toBe("none")
 
     const frame = (await listener!(
       {

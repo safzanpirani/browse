@@ -394,7 +394,7 @@ pub(crate) async fn click(page: &Arc<TabPage>, tab_state: &PageTab, input: &mut 
 /// Refuses a point outside the viewport, where input would reach nothing.
 pub(crate) async fn ensure_in_viewport(input: &mut Input<'_>, point: Point) -> Result<()> {
     if let Some((width, height)) = input.viewport_size().await
-        && (point.x < 0.0 || point.y < 0.0 || point.x > width || point.y > height)
+        && (point.x < 0.0 || point.y < 0.0 || point.x >= width || point.y >= height)
     {
         bail!("x/y ({}, {}) is outside the viewport ({width}×{height} CSS pixels); x/y are viewport coordinates. Scroll first, or use a ref", point.x, point.y);
     }

@@ -10,7 +10,7 @@ use browse_core::{
 use tokio::sync::MutexGuard;
 
 use crate::human::{self, InputState, Point};
-use crate::page::TabPage;
+use crate::page::{Element, TabPage, v};
 
 /// Input stopped because a JavaScript dialog opened; the action's result reports the dialog.
 #[derive(Debug)]
@@ -313,6 +313,7 @@ pub struct Input<'a> {
     mac: bool,
     layouts: bool,
     shift_enter: bool,
+    key_target: Option<Element>,
     viewport: Option<(f64, f64)>,
     pub modifiers: Modifiers,
     bounded: bool,
@@ -354,7 +355,7 @@ impl<'a> Input<'a> {
             .platform()
             .map(|p| p.to_ascii_lowercase().contains("mac"))
             .unwrap_or(false);
-        let mut input = Input { page, state, human, mac, layouts: false, shift_enter: false, viewport: None, modifiers: Modifiers::NONE, bounded: false, pressed: false, released: false };
+        let mut input = Input { page, state, human, mac, layouts: false, shift_enter: false, key_target: None, viewport: None, modifiers: Modifiers::NONE, bounded: false, pressed: false, released: false };
         let _ = input.release_abandoned().await;
         input
     }
@@ -943,10 +944,34 @@ impl<'a> Input<'a> {
         self.dispatch(move |d| async move { d.pointer(wh).await }).await
     }
 
+    /// A previous field's click does not prevent retrying this field before its own first press.
+    pub(crate) fn begin_field(&mut self) {
+        self.pressed = false;
+        self.released = false;
+        self.key_target = None;
+    }
+
+    /// A field can hand focus to another one on any input, including in the middle of a human-like pause.
+    pub(crate) fn set_key_target(&mut self, element: Element) {
+        self.key_target = Some(element);
+    }
+
+    async fn check_key_target(&self) -> Result<()> {
+        if let Some(element) = &self.key_target {
+            let in_frame = element.frame != self.page.main_frame();
+            let focused = self.page.call_element(element, "isFocused", vec![v(in_frame), v(true)], false).await?;
+            if focused.as_bool() != Some(true) {
+                bail!("The target lost focus or changed during input; check the field before retrying");
+            }
+        }
+        Ok(())
+    }
+
     pub async fn key_down(&mut self, key: &KeyDef) -> Result<()> {
         if self.human {
             self.state.before_key().await;
         }
+        self.check_key_target().await?;
         self.modifiers.insert(modifier_flag(&key.key));
         let event = KeyEvent {
             down: true,
@@ -1078,6 +1103,7 @@ impl<'a> Input<'a> {
     }
 
     pub async fn insert_text(&mut self, text: &str) -> Result<()> {
+        self.check_key_target().await?;
         let text = text.to_string();
         self.dispatch(move |d| async move { d.insert_text(&text).await }).await
     }
