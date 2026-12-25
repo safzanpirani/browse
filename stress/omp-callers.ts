@@ -95,6 +95,14 @@ try {
     const text = await execute(`return await page.locator("#out").textContent()`)
     check(text === "Ada/true/pro", "the form got every value", text)
   })
+  await step("scroll at a point, from the CLI and in execute", async () => {
+    await execute(`await page.evaluate(() => { document.body.style.height = "9000px" }); return 1`)
+    const down = await json(["scroll", "--x", "5", "--y", "300", "--deltaY", "1420", "--tab", "callers"])
+    check(Math.abs(down.scrollY - 1420) <= 3, "the wheel goes the asked distance once", down)
+    const up = JSON.parse(await execute(`return await browse.scroll({ x: 5, y: 300, deltaX: 0, deltaY: -1000 })`))
+    check(Math.abs(up.scrollY - 420) <= 3, "the same in execute", up)
+    await ok(["scroll", "--to", "top", "--tab", "callers"])
+  })
   await step("execute: code, file, stdin and the browse globals", async () => {
     check((await execute(`return { title: await page.title(), url: page.url() }`)) === JSON.stringify({ title: "Callers", url: `${site}/` }), "an object comes back as JSON")
     const file = path.join(stack.runDir, "script.js")
