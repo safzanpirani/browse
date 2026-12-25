@@ -5,7 +5,7 @@ import {
   type ExtensionCommand,
   type JsonObject,
 } from "../../agent-relay/protocol"
-import { MUTE_TABS_KEY, muteTabs, type RelayOverrides } from "../../shared/protocol"
+import { MUTE_TABS_KEY, muteTabs, RELAY_LABS, type RelayOverrides } from "../../shared/protocol"
 import type { RelayContext } from "./context"
 import type { FetchLeases } from "./fetch-lease"
 import { AgentGroups } from "./groups"
@@ -404,6 +404,8 @@ export function createRelayCommands(
             : {}),
           ...(fixed.humanInput === "on" || fixed.humanInput === "off" ? { humanInput: fixed.humanInput } : {}),
         }
+        const labs = Array.isArray(fixed.labs) ? RELAY_LABS.filter((lab) => (fixed.labs as unknown[]).includes(lab)) : []
+        if (labs.length) next.labs = labs
         const named = isJsonObject(params?.browser) ? params.browser : undefined
         ctx.info = {
           overrides: Object.keys(next).length ? next : undefined,

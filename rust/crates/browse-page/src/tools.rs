@@ -188,9 +188,11 @@ where
     c.page.ensure_no_dialog()?;
     let before = aftermath::before(&c.ctx, &c.page).await;
     let human = human_enabled(&c.ctx, &c.page).await;
+    let layouts = c.ctx.browser.lab_enabled(c.page.tab(), crate::input::LAYOUTS_LAB).await;
     let mut base = Map::new();
     let outcome = {
         let mut input = Input::new(&c.page, human).await;
+        input.set_layouts(layouts);
         let _ = target::disarm(&c.page, &c.tab_state, Ok(())).await; // what a cancelled call left; Input owns the page's lock
         let outcome = target::disarm(&c.page, &c.tab_state, action(c, &mut input, &mut base).await).await;
         if outcome.as_ref().err().map(|e| e.downcast_ref::<Interrupted>().is_none()).unwrap_or(false) {
@@ -405,39 +407,8 @@ async fn click(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     }
     let count = args.get("clickCount").and_then(Value::as_i64).unwrap_or(if bool_arg(&args, "double") { 2 } else { 1 }).clamp(1, 3);
     let hold = actions::hold_arg(&ctx, &args, count).await?;
-    let modifiers = modifiers_arg(&args);
-    let options = pointer_options(&args, true);
-    run_action(&c, AfterOptions::default(), move |c, input, out| {
-        Box::pin(async move {
-            let (label, at) = match (&spec, point) {
-                (Some(spec), _) => {
-                    let (resolved, at) = actions::approach(&c.page, &c.tab_state, input, spec, options).await?;
-                    (Some(target_label(spec, &resolved.label)), at)
-                }
-                (None, Some(point)) => {
-                    if let Some((width, height)) = input.viewport_size().await
-                        && (point.x < 0.0 || point.y < 0.0 || point.x > width || point.y > height) {
-                            bail!("x/y ({}, {}) is outside the viewport ({width}×{height} CSS pixels); x/y are viewport coordinates. Scroll first, or click a ref", point.x, point.y);
-                        }
-                    (None, point)
-                }
-                (None, None) => unreachable!(),
-            };
-            let held = actions::with_modifiers(input, &modifiers).await?;
-            let clicked = match hold {
-                Some(ms) => input.hold(at, &button, ms).await,
-                None => input.click(at, &button, count).await,
-            };
-            // A dialog that opened before the press (on mouseenter, say) stopped the click.
-            if let Some(label) = label.filter(|_| input.pressed()) {
-                out.insert("clicked".into(), label);
-            }
-            clicked.map_err(|error| crate::input::after_release(error, input.released()))?;
-            actions::release_modifiers(input, &held).await?;
-            Ok(())
-        })
-    })
-    .await
+    let plan = actions::ClickPlan { spec, point, button, count, hold, modifiers: modifiers_arg(&args), options: pointer_options(&args, true) };
+    run_action(&c, AfterOptions::default(), move |c, input, out| Box::pin(async move { actions::click(&c.page, &c.tab_state, input, out, &plan).await })).await
 }
 
 async fn hover(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
@@ -474,13 +445,13 @@ struct Field {
     checked: Option<bool>,
 }
 
-/// Maximum length for typing sensitive/login fills key-by-key instead of `insertText`.
+/// Maximum length for typing single-line input fills key-by-key instead of `insertText`.
 const MAX_TYPED_FILL_CHARS: usize = 64;
 
-fn is_typable_fill_text(text: &str) -> bool {
+fn is_typable_fill_text(text: &str, layouts: bool) -> bool {
     !text.is_empty()
-        && text.len() <= MAX_TYPED_FILL_CHARS
-        && text.chars().all(|c| c.is_ascii() && !c.is_ascii_control() && crate::input::char_definition(c).is_some())
+        && text.chars().count() <= MAX_TYPED_FILL_CHARS
+        && text.chars().all(|c| !c.is_control() && crate::input::char_definition_in(c, layouts).is_some())
 }
 
 fn parse_field(value: &Value) -> Result<Field> {
@@ -614,12 +585,11 @@ async fn fill_one(
             browse_core::with_protected_ui_eviction(c.page.tab(), async {
                 let label = target_label(&field.spec, &resolved.label);
                 let text = field.value.clone().unwrap_or_default();
-                // Type short printable ASCII values key-by-key into login/credential/OTP fields when human input is on,
-                // keeping ordinary text fills fast (Input.insertText) and falling back for long/non-ASCII/control values.
-                let typed_fill = input.human()
-                    && kind == "input"
-                    && is_typable_fill_text(&text)
-                    && c.page.call_element(&resolved.element, "isLoginField", vec![], true).await.ok().and_then(|v| v.as_bool()).unwrap_or(false);
+                // Type short printable values key-by-key into single-line text inputs when human input is on (re-checking
+                // kind on the fresh element after ensure_reachable; old Firefox bundles return "input" and fail closed).
+                let is_typed_kind = |k: &str| k == "text-input" || (k == "number" && c.page.driver().native_keyboard());
+                let typed_fill = input.human() && is_typed_kind(&kind) && is_typable_fill_text(&text, input.layouts())
+                    && c.page.call_element(&resolved.element, "kind", vec![], false).await.ok().and_then(|v| v.as_str().map(is_typed_kind)).unwrap_or(false);
                 if typed_fill
                     && let Some(at) = point
                     && c.page.call_element(&resolved.element, "isFocused", vec![], false).await.ok().and_then(|v| v.as_bool()) != Some(true)
@@ -743,14 +713,14 @@ async fn type_tool(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     let submit = bool_arg(&args, "submit");
     run_action(&c, AfterOptions::default(), move |c, input, out| {
         Box::pin(async move {
+            input.set_shift_enter(actions::shift_enter_arg(&c.ctx, &args).await?);
             if Spec::from_args(&args).is_some() {
                 if let Some(target) = focus_target_with_retry(c, input, &args, true, true).await? {
                     out.insert("target".into(), target);
                 }
             } else {
-                // Require a live non-evicting probe before arming eviction so a bare `type` on a cached page
-                // cannot evict a pre-existing prompt whose detach event hasn't arrived yet; `call_value`
-                // automatically refreshes a stale isolated world after on-demand recovery.
+                // A live non-evicting probe first, so a bare `type` on a cached page can't evict a prompt whose detach
+                // event hasn't arrived yet; `call_value` refreshes a stale isolated world after on-demand recovery.
                 let _ = c.page.call_value(&c.page.main_frame(), "frameInfo", vec![], false).await?;
             }
             browse_core::with_protected_ui_eviction(c.page.tab(), input.enter_text(&text, delay, bool_arg(&args, "insert"))).await?;
@@ -1067,9 +1037,13 @@ async fn scroll(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
         && !matches!(edge.as_str(), "top" | "bottom" | "left" | "right") {
             bail!("to must be top, bottom, left or right");
         }
+    let point = scroll::point_arg(&args, dx, dy)?;
     let timeout = timeout_arg(&args, ACTION_TIMEOUT_MS);
     run_action(&c, AfterOptions { expect_navigation: false, ..AfterOptions::default() }, move |c, input, out| {
         Box::pin(async move {
+            if let Some(at) = point {
+                return scroll::at_point(&c.page, input, out, at, dx, dy).await;
+            }
             let main = c.page.main_frame();
             let element = match &spec {
                 Some(spec) => Some(target::resolve(&c.page, &c.tab_state, spec, ResolveOptions { timeout, act: true }).await?),
@@ -1119,20 +1093,13 @@ async fn scroll(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                         }
                     }
                 };
+                // The wheel goes to a list at that point before the document watched here.
+                let nested = scroll::nested(&c.page, element.as_ref().map(|r| &r.element).filter(|_| !scrolls_itself), at, dx, dy).await;
                 input.wheel(at, dx, dy).await?;
-                let moved = settle_scroll(&read, &start).await?;
+                let moved = scroll::settle(&read, &start).await?;
                 // Right after a navigation Chrome can drop wheel events it can't hit-test yet: send it again, at
                 // once, when nothing moved but there was room to.
-                let room = if dy > 0.0 {
-                    start["y"].as_f64().unwrap_or(0.0) + start["clientHeight"].as_f64().unwrap_or(0.0) < start["height"].as_f64().unwrap_or(0.0) - 2.0
-                } else if dy < 0.0 {
-                    start["y"].as_f64().unwrap_or(0.0) > 0.0
-                } else if dx > 0.0 {
-                    start["x"].as_f64().unwrap_or(0.0) + start["clientWidth"].as_f64().unwrap_or(0.0) < start["width"].as_f64().unwrap_or(0.0) - 2.0
-                } else {
-                    start["x"].as_f64().unwrap_or(0.0) > 0.0
-                };
-                if moved["x"] == start["x"] && moved["y"] == start["y"] && room {
+                if scroll::still(&start, &moved) && scroll::room(&start, dx, dy) && !scroll::nested_moved(&c.page, &nested).await {
                     input.wheel_direct(at, dx, dy).await?;
                 }
             } else if let Some(resolved) = &element {
@@ -1140,47 +1107,11 @@ async fn scroll(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
             } else {
                 bail!("scroll needs deltaX/deltaY, to, or a ref/selector to scroll into view");
             }
-            let state = settle_scroll(&read, &start).await?;
-            let y = state["y"].as_f64().unwrap_or(0.0);
-            let height = state["height"].as_f64().unwrap_or(0.0);
-            let client = state["clientHeight"].as_f64().unwrap_or(0.0);
-            out.insert("scrollX".into(), state["x"].clone());
-            out.insert("scrollY".into(), json!(y));
-            out.insert("scrollHeight".into(), json!(height));
-            out.insert("viewportHeight".into(), json!(client));
-            out.insert("atBottom".into(), json!(y + client >= height - 2.0));
+            scroll::report(out, &scroll::settle(&read, &start).await?);
             Ok(())
         })
     })
     .await
-}
-
-/// The scroll position once scrolling settles: it moved from `start` and held still for 150 ms, or it never moved
-/// within 400 ms; at most about 1.2 s.
-async fn settle_scroll<F, Fut>(read: &F, start: &Value) -> Result<Value>
-where
-    F: Fn() -> Fut,
-    Fut: Future<Output = Result<Value>>,
-{
-    let began = std::time::Instant::now();
-    let mut state = read().await?;
-    let mut still_since = std::time::Instant::now();
-    while began.elapsed() < Duration::from_millis(1_200) {
-        let moved = state["x"] != start["x"] || state["y"] != start["y"];
-        if moved && still_since.elapsed() >= Duration::from_millis(150) {
-            break;
-        }
-        if !moved && began.elapsed() >= Duration::from_millis(400) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let next = read().await?;
-        if next["x"] != state["x"] || next["y"] != state["y"] {
-            still_since = std::time::Instant::now();
-        }
-        state = next;
-    }
-    Ok(state)
 }
 
 // eval
@@ -1579,6 +1510,19 @@ mod tests {
         assert_eq!(browser.cdp_calls.load(Ordering::SeqCst), 1);
     }
 
+    #[test]
+    fn typed_fills_accept_short_typable_text_and_cyrillic_greek_with_lab() {
+        assert!(is_typable_fill_text("hunter2!", false));
+        assert!(is_typable_fill_text("+1 (555) 123-4567", false));
+        assert!(!is_typable_fill_text("", false));
+        assert!(!is_typable_fill_text("пароль", false));
+        assert!(is_typable_fill_text("Пароль1", true));
+        assert!(is_typable_fill_text(&"ж".repeat(MAX_TYPED_FILL_CHARS), true), "the limit counts characters, not bytes");
+        assert!(!is_typable_fill_text(&"ж".repeat(MAX_TYPED_FILL_CHARS + 1), true));
+        assert!(!is_typable_fill_text("café", true));
+        assert!(!is_typable_fill_text("a\nb", true));
+    }
+
     /// The keyboard path finds the same option selectOptions would, and only when it names exactly one.
     #[test]
     fn option_index_matches_like_select_options() {
@@ -1955,6 +1899,15 @@ mod tests {
         popup: std::sync::atomic::AtomicBool,
         /// Another extension's popup takes the debugger on this mouse event ("down" or "up") and every one after it.
         popup_on_pointer: Option<&'static str>,
+        /// The first helper call or mouse event ("down", "up") of this name fails as cut off by another extension's UI.
+        cut_off: std::sync::Mutex<Option<&'static str>>,
+    }
+
+    impl ProtectedFlowDriver {
+        fn cut_off(&self, op: &str) -> bool {
+            let mut cut_off = self.cut_off.lock().unwrap();
+            cut_off.take_if(|name| *name == op).is_some()
+        }
     }
 
     #[async_trait]
@@ -2038,6 +1991,9 @@ mod tests {
                 .and_then(|s| s.split('(').next())
                 .unwrap_or("call");
             self.log.lock().unwrap().push((op.to_string(), allowed));
+            if self.cut_off(op) {
+                return Err(browse_core::DriverError::Protocol(format!("Runtime.callFunctionOn {}", snapshot::INTERRUPTED_COMMAND)));
+            }
             if self.protected_nav && op == "frameInfo" {
                 return Err(browse_core::DriverError::Protocol("Another extension's popup (a password manager or passkey prompt, maybe) is covering the page in tab 1.".into()));
             }
@@ -2052,10 +2008,10 @@ mod tests {
             match op {
                 "query" => Ok(Ok(el())),
                 "describe" => Ok(Ok(browse_core::Evaluated::Json(json!({ "role": "textbox", "name": "Email" })))),
-                "kind" => Ok(Ok(browse_core::Evaluated::Json(json!("input")))),
+                "kind" => Ok(Ok(browse_core::Evaluated::Json(json!("text-input")))),
                 "checkStates" => Ok(Ok(browse_core::Evaluated::Json(json!("ok")))),
                 "point" | "scrollAndPoint" => Ok(Ok(browse_core::Evaluated::Json(json!({ "ok": true, "x": 10.0, "y": 10.0 })))),
-                "isLoginField" | "isSecret" | "isTextEntry" => Ok(Ok(browse_core::Evaluated::Json(json!(false)))),
+                "isSecret" | "isTextEntry" => Ok(Ok(browse_core::Evaluated::Json(json!(false)))),
                 "focusForTyping" => {
                     if self.interrupt_first_focus.swap(false, Ordering::SeqCst) {
                         return Err(browse_core::DriverError::Protocol(format!("Runtime.callFunctionOn {}", snapshot::INTERRUPTED_COMMAND)));
@@ -2094,6 +2050,9 @@ mod tests {
             let mut log = self.log.lock().unwrap();
             let blocked = self.popup_on_pointer.is_some_and(|on| on == kind || log.iter().any(|(op, _)| op == &format!("pointer:{on}")));
             log.push((format!("pointer:{kind}"), false));
+            if self.cut_off(kind) {
+                return Err(browse_core::DriverError::Protocol(format!("Input.dispatchMouseEvent {}", snapshot::INTERRUPTED_COMMAND)));
+            }
             if blocked {
                 return Err(browse_core::DriverError::Protocol("Another extension's popup (a password manager or passkey prompt, maybe) is covering the page in tab 1.".into()));
             }
@@ -2144,6 +2103,7 @@ mod tests {
             redirect_mismatch: false,
             popup: std::sync::atomic::AtomicBool::new(false),
             popup_on_pointer: None,
+            cut_off: Default::default(),
         });
         let browser = Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) });
         let ctx = ToolContext { browser, file_roots: Vec::new() };
@@ -2194,6 +2154,7 @@ mod tests {
             redirect_mismatch: false,
             popup: std::sync::atomic::AtomicBool::new(false),
             popup_on_pointer: None,
+            cut_off: Default::default(),
         });
         let ctx_esc = ToolContext {
             browser: Arc::new(TrackingEvictBrowser { driver: driver_esc, state: Arc::new(TabState::default()) }),
@@ -2220,6 +2181,7 @@ mod tests {
             redirect_mismatch: false,
             popup: std::sync::atomic::AtomicBool::new(false),
             popup_on_pointer: None,
+            cut_off: Default::default(),
         });
         let state = Arc::new(TabState::default());
         let browser_blocked = Arc::new(TrackingEvictBrowser { driver: driver_blocked, state });
@@ -2248,6 +2210,7 @@ mod tests {
             redirect_mismatch: false,
             popup: std::sync::atomic::AtomicBool::new(false),
             popup_on_pointer: None,
+            cut_off: Default::default(),
         });
         let browser = Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) });
         let ctx = ToolContext { browser, file_roots: Vec::new() };
@@ -2282,6 +2245,7 @@ mod tests {
                 redirect_mismatch: false,
                 popup: std::sync::atomic::AtomicBool::new(popup),
                 popup_on_pointer: None,
+                cut_off: Default::default(),
             });
             let ctx = ToolContext { browser: Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) }), file_roots: Vec::new() };
             let out = press_tool.call(ctx, args.clone()).await.unwrap();
@@ -2308,6 +2272,7 @@ mod tests {
                 redirect_mismatch,
                 popup: std::sync::atomic::AtomicBool::new(false),
                 popup_on_pointer: None,
+                cut_off: Default::default(),
             });
             let browser = Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) });
             let ctx = ToolContext { browser, file_roots: Vec::new() };
@@ -2345,6 +2310,7 @@ mod tests {
                 redirect_mismatch: false,
                 popup: std::sync::atomic::AtomicBool::new(false),
                 popup_on_pointer: Some(on),
+                cut_off: Default::default(),
             });
             let ctx = ToolContext { browser: Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) }), file_roots: Vec::new() };
             let text = match click_tool.call(ctx, json!({ "tab": 1, "selector": "#new" })).await {
@@ -2355,6 +2321,166 @@ mod tests {
             assert_eq!(entries.iter().filter(|(op, _)| op == "pointer:down").count(), 1, "{on}: pressed once: {entries:?}");
             assert_eq!(text.contains("may already have handled it"), landed, "{on}: {text}");
             assert_eq!(text.contains("is covering the page"), !landed, "{on}: the original message passes through: {text}");
+        }
+    }
+
+    /// Issue #745: an autofill menu that takes the debugger before the press (slow human-like input gives it time)
+    /// doesn't cost the click: browse is attached again and clicks once more. One that cuts off the press itself
+    /// isn't retried, and says the click didn't finish.
+    #[tokio::test]
+    async fn click_retries_when_cut_off_before_the_press() {
+        let click_tool = tools().into_iter().find(|t| t.spec().name == "click").unwrap();
+        for (op, presses, ok) in [("hitTest", 1, true), ("down", 1, false)] {
+            let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let driver = Arc::new(ProtectedFlowDriver {
+                events: tokio::sync::broadcast::channel(16).0,
+                log: log.clone(),
+                interrupt_first_fill: std::sync::atomic::AtomicBool::new(false),
+                interrupt_first_focus: std::sync::atomic::AtomicBool::new(false),
+                interrupt_first_insert: std::sync::atomic::AtomicBool::new(false),
+                protected_nav: false,
+                redirect_mismatch: false,
+                popup: std::sync::atomic::AtomicBool::new(false),
+                popup_on_pointer: None,
+                cut_off: std::sync::Mutex::new(Some(op)),
+            });
+            let ctx = ToolContext { browser: Arc::new(TrackingEvictBrowser { driver: driver.clone(), state: Arc::new(TabState::default()) }), file_roots: Vec::new() };
+            let (text, is_error) = match click_tool.call(ctx, json!({ "tab": 1, "selector": "#new" })).await {
+                Ok(out) => (text_of(&out), out.is_error),
+                Err(error) => (error.to_string(), true),
+            };
+            let entries = log.lock().unwrap().clone();
+            assert!(driver.cut_off.lock().unwrap().is_none(), "{op} was cut off: {entries:?}");
+            assert_eq!(entries.iter().filter(|(e, _)| e == "pointer:down").count(), presses, "{op}: {entries:?}");
+            assert_eq!(!is_error, ok, "{op}: {text}");
+            if !ok {
+                assert!(text.contains("the click didn't finish"), "{op}: {text}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fill_types_short_inputs_when_human_without_login_heuristic() {
+        struct FillDriver {
+            inner: ProtectedFlowDriver,
+            kinds: &'static [&'static str],
+            kind_calls: std::sync::atomic::AtomicUsize,
+            fill_state: &'static str,
+            native_keyboard: bool,
+            focused: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait]
+        impl browse_core::CaptureDriver for FillDriver {
+            async fn console(&self) -> browse_core::DriverResult<browse_core::Subscription<browse_core::ConsoleEvent>> { self.inner.console().await }
+            async fn network(&self, o: browse_core::NetworkOptions) -> browse_core::DriverResult<browse_core::Subscription<browse_core::NetworkEvent>> { self.inner.network(o).await }
+            async fn body(&self, r: &browse_core::RequestId, k: browse_core::BodyKind) -> browse_core::DriverResult<Option<Vec<u8>>> { self.inner.body(r, k).await }
+        }
+        #[async_trait]
+        impl TabDriver for FillDriver {
+            fn events(&self) -> tokio::sync::broadcast::Receiver<browse_core::PageEvent> { self.inner.events() }
+            fn native_keyboard(&self) -> bool { self.native_keyboard }
+            async fn frames(&self) -> browse_core::DriverResult<Vec<browse_core::Frame>> { self.inner.frames().await }
+            async fn navigate(&self, u: &str, r: Option<&str>) -> browse_core::DriverResult<Option<browse_core::NavigationId>> { self.inner.navigate(u, r).await }
+            async fn reload(&self, i: bool) -> browse_core::DriverResult<()> { self.inner.reload(i).await }
+            async fn traverse_history(&self, d: i32) -> browse_core::DriverResult<bool> { self.inner.traverse_history(d).await }
+            async fn evaluate(&self, r: &browse_core::Realm, e: &str, o: browse_core::CallOptions) -> browse_core::Eval { self.inner.evaluate(r, e, o).await }
+            async fn call(&self, r: &browse_core::Receiver, decl: &str, a: &[browse_core::Arg], o: browse_core::CallOptions) -> browse_core::Eval {
+                let op = decl.split("this.").nth(1).and_then(|s| s.split('(').next()).unwrap_or("call");
+                match op {
+                    "kind" => {
+                        let idx = self.kind_calls.fetch_add(1, Ordering::SeqCst).min(self.kinds.len() - 1);
+                        Ok(Ok(browse_core::Evaluated::Json(json!(self.kinds[idx]))))
+                    }
+                    "isFocused" => Ok(Ok(browse_core::Evaluated::Json(json!(self.focused.load(Ordering::SeqCst))))),
+                    "fill" => {
+                        self.focused.store(true, Ordering::SeqCst);
+                        Ok(Ok(browse_core::Evaluated::Json(json!(self.fill_state))))
+                    }
+                    _ => self.inner.call(r, decl, a, o).await,
+                }
+            }
+            async fn release(&self, r: Vec<browse_core::RemoteRef>) { self.inner.release(r).await }
+            async fn adopt(&self, r: &browse_core::RemoteRef, w: browse_core::World) -> browse_core::DriverResult<browse_core::RemoteRef> { self.inner.adopt(r, w).await }
+            async fn frame_element(&self, f: &browse_core::FrameId) -> browse_core::DriverResult<browse_core::RemoteRef> { self.inner.frame_element(f).await }
+            async fn content_frame(&self, r: &browse_core::RemoteRef) -> browse_core::DriverResult<Option<browse_core::FrameId>> { self.inner.content_frame(r).await }
+            async fn set_files(&self, r: &browse_core::RemoteRef, p: &[std::path::PathBuf]) -> browse_core::DriverResult<()> { self.inner.set_files(r, p).await }
+            async fn pointer(&self, e: browse_core::PointerEvent) -> browse_core::DriverResult<()> {
+                if matches!(e, browse_core::PointerEvent::Down { .. }) {
+                    self.focused.store(true, Ordering::SeqCst);
+                }
+                self.inner.pointer(e).await
+            }
+            async fn key(&self, e: browse_core::KeyEvent) -> browse_core::DriverResult<()> { self.inner.key(e).await }
+            async fn insert_text(&self, t: &str) -> browse_core::DriverResult<()> { self.inner.insert_text(t).await }
+            async fn drag(&self, a: (f64, f64), b: (f64, f64), s: &[browse_core::PointerStep], m: browse_core::Modifiers) -> browse_core::DriverResult<DragOutcome> { self.inner.drag(a, b, s, m).await }
+            async fn answer_dialog(&self, a: bool, t: Option<&str>) -> browse_core::DriverResult<()> { self.inner.answer_dialog(a, t).await }
+            async fn viewport(&self) -> browse_core::DriverResult<browse_core::Viewport> { self.inner.viewport().await }
+            async fn screenshot(&self, s: browse_core::Screenshot) -> browse_core::DriverResult<browse_core::Image> { self.inner.screenshot(s).await }
+            fn capture(&self) -> &dyn browse_core::CaptureDriver { self }
+        }
+
+        let long = "a".repeat(MAX_TYPED_FILL_CHARS + 1);
+        struct Case<'a> {
+            name: &'a str,
+            human: bool,
+            native_keyboard: bool,
+            kinds: &'static [&'static str],
+            fill_state: &'static str,
+            value: &'a str,
+            want_click: bool,
+            want_keys: bool,
+            want_insert: bool,
+        }
+        let cases = [
+            Case { name: "human short text-input", human: true, native_keyboard: true, kinds: &["text-input"], fill_state: "needsinput", value: "+5", want_click: true, want_keys: true, want_insert: false },
+            Case { name: "human number native", human: true, native_keyboard: true, kinds: &["number"], fill_state: "needsinput", value: "12.5", want_click: true, want_keys: true, want_insert: false },
+            Case { name: "human number synthetic", human: true, native_keyboard: false, kinds: &["number"], fill_state: "needsinput", value: "12.5", want_click: false, want_keys: false, want_insert: true },
+            Case { name: "human text-input synthetic", human: true, native_keyboard: false, kinds: &["text-input"], fill_state: "needsinput", value: "+5", want_click: true, want_keys: true, want_insert: false },
+            Case { name: "human swapped to non-text", human: true, native_keyboard: true, kinds: &["text-input", "other"], fill_state: "done", value: "hi", want_click: false, want_keys: false, want_insert: false },
+            Case { name: "human legacy input token", human: true, native_keyboard: true, kinds: &["input"], fill_state: "done", value: "hi", want_click: false, want_keys: false, want_insert: false },
+            Case { name: "non-human text-input", human: false, native_keyboard: true, kinds: &["text-input"], fill_state: "needsinput", value: "+5", want_click: false, want_keys: false, want_insert: true },
+            Case { name: "human value-set input", human: true, native_keyboard: true, kinds: &["other"], fill_state: "done", value: "#ff0000", want_click: false, want_keys: false, want_insert: false },
+            Case { name: "human textarea", human: true, native_keyboard: true, kinds: &["textarea"], fill_state: "needsinput", value: "hi", want_click: false, want_keys: false, want_insert: true },
+            Case { name: "human overlong input", human: true, native_keyboard: true, kinds: &["text-input"], fill_state: "needsinput", value: &long, want_click: false, want_keys: false, want_insert: true },
+            Case { name: "human non-typable input", human: true, native_keyboard: true, kinds: &["text-input"], fill_state: "needsinput", value: "café", want_click: false, want_keys: false, want_insert: true },
+            Case { name: "human control char input", human: true, native_keyboard: true, kinds: &["text-input"], fill_state: "needsinput", value: "a\nb", want_click: false, want_keys: false, want_insert: true },
+        ];
+        for Case { name, human, native_keyboard, kinds, fill_state, value, want_click, want_keys, want_insert } in cases {
+            let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let state = Arc::new(TabState::default());
+            let driver = Arc::new(FillDriver {
+                inner: ProtectedFlowDriver {
+                    events: tokio::sync::broadcast::channel(16).0,
+                    log: log.clone(),
+                    interrupt_first_fill: std::sync::atomic::AtomicBool::new(false),
+                    interrupt_first_focus: std::sync::atomic::AtomicBool::new(false),
+                    interrupt_first_insert: std::sync::atomic::AtomicBool::new(false),
+                    protected_nav: false,
+                    redirect_mismatch: false,
+                    popup: std::sync::atomic::AtomicBool::new(false),
+                    popup_on_pointer: None,
+                    cut_off: Default::default(),
+                },
+                kinds,
+                kind_calls: std::sync::atomic::AtomicUsize::new(0),
+                fill_state,
+                native_keyboard,
+                focused: std::sync::atomic::AtomicBool::new(false),
+            });
+            let ctx = ToolContext { browser: Arc::new(TrackingEvictBrowser { driver, state }), file_roots: Vec::new() };
+            let c = open_tab(&ctx, 1).await.unwrap();
+            if human {
+                // Keep pointer at the mock click point (0, 0) so the trajectory finishes without sleeping.
+                c.page.input.lock().await.pointer = Some(crate::human::Point { x: 0.0, y: 0.0 });
+            }
+            let mut input = Input::new(&c.page, human).await;
+            let field = Field { spec: Spec::Selector("#f".into()), value: Some(value.to_string()), checked: None };
+            let (mut armed, mut typed) = (false, false);
+            fill_one(&c, &mut input, &field, Duration::from_secs(1), false, &mut armed, &mut typed).await.unwrap_or_else(|e| panic!("{name}: {e}"));
+            let ops: Vec<String> = log.lock().unwrap().iter().map(|(op, _)| op.clone()).collect();
+            assert_eq!(ops.iter().any(|op| op == "pointer:down"), want_click, "{name}: click: {ops:?}");
+            assert_eq!(ops.iter().any(|op| op.starts_with("key:")), want_keys, "{name}: keys: {ops:?}");
+            assert_eq!(ops.iter().any(|op| op.starts_with("insert:")), want_insert, "{name}: insert: {ops:?}");
         }
     }
 }

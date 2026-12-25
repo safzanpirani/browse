@@ -51,6 +51,9 @@
   }
   // Input types a click activates (submits, toggles or opens a picker): never clicked just to focus them.
   const clickActivatedInputTypes = new Set(["button", "submit", "reset", "image", "checkbox", "radio", "file", "color", "range"])
+  // Input types filled via keyboard input (matches injected-script.js kInputTypesToTypeInto, excluding "number"
+  // which reports its own kind so synthetic-value drivers keep atomic insertText).
+  const textInputTypes = new Set(["", "email", "password", "search", "tel", "text", "url"])
   const nextFrame = (timeout = 120) => new Promise((resolve) => {
     // A hidden tab may never run animation frames; a timer keeps the check from hanging.
     let frame
@@ -713,8 +716,8 @@
       if (element instanceof HTMLSelectElement) return element.multiple ? "select-multiple" : "select"
       if (element instanceof HTMLInputElement) {
         const type = element.type.toLowerCase()
-        if (type === "checkbox" || type === "radio" || type === "file") return type
-        return "input"
+        if (type === "checkbox" || type === "radio" || type === "file" || type === "number") return type
+        return textInputTypes.has(type) ? "text-input" : "other"
       }
       if (element instanceof HTMLTextAreaElement) return "textarea"
       if (element instanceof HTMLElement && element.isContentEditable) return "contenteditable"
@@ -901,16 +904,6 @@
       if (!(target instanceof HTMLInputElement)) return false
       return target.type.toLowerCase() === "password" || /one-time-code|password/.test(target.autocomplete || "")
     },
-    // Whether human-mode fill should type key-by-key instead of insertText: login, credential, email and OTP fields.
-    isLoginField(element) {
-      const target = this.inj.retarget(element, "follow-label") || element
-      if (!(target instanceof HTMLInputElement)) return false
-      const type = target.type.toLowerCase()
-      if (type === "password" || type === "email") return true
-      if (type !== "" && type !== "text" && type !== "tel" && type !== "search" && type !== "url" && type !== "number") return false
-      const auto = (target.autocomplete || "").toLowerCase()
-      return /\b(username|email|one-time-code|current-password|new-password)\b/.test(auto) || auto.includes("password")
-    },
     optionLabels(element) {
       const select = this.inj.retarget(element, "follow-label")
       if (!(select instanceof HTMLSelectElement)) return []
@@ -998,13 +991,14 @@
     uploadAbort(ids) {
       for (const id of ids) this.uploads?.delete(id)
     },
-    // The focused element, through shadow roots; true when it is `element` (or inside it, for a label's control).
+    // The focused element, through shadow roots; true when it is `element` (or inside it, or a label's control).
     isFocused(element, requireDocumentFocus = false) {
+      const target = element instanceof HTMLLabelElement && element.control ? element.control : element
       let active = document.activeElement
       while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement
       // A frame can retain its active element after the browser has moved focus elsewhere.
-      if (requireDocumentFocus) return active === element && document.hasFocus()
-      return !!active && (active === element || element.contains(active))
+      if (requireDocumentFocus) return active === target && document.hasFocus()
+      return !!active && (active === target || target.contains(active))
     },
     activeElementIsEditable() {
       let active = document.activeElement
@@ -1018,6 +1012,41 @@
       if (element) return { x: element.scrollLeft, y: element.scrollTop, width: element.scrollWidth, height: element.scrollHeight, clientWidth: element.clientWidth, clientHeight: element.clientHeight }
       const root = document.scrollingElement || document.documentElement
       return { x: scrollX, y: scrollY, width: root.scrollWidth, height: root.scrollHeight, clientWidth: root.clientWidth, clientHeight: root.clientHeight }
+    },
+    // The scroller a wheel at this point moves: the innermost one that can still go that way, through shadow roots.
+    // "none" when it is the document, "unseen" over content whose scrolling this document can't read.
+    scrollerAt(x, y, dx, dy) {
+      let element = document.elementFromPoint(x, y)
+      for (let inner; (inner = element?.shadowRoot?.elementFromPoint(x, y)) && inner !== element;) element = inner
+      if (["iframe", "frame", "object", "embed", "canvas"].includes(element?.localName)) return "unseen"
+      return this.scrollerOf(element, dx, dy)
+    },
+    scrollerOf(element, dx, dy) {
+      const takes = (delta, overflow, chain, at, client, size, reversed) => {
+        if (!delta || !/(auto|scroll|overlay)/.test(overflow)) return false
+        // A reversed scroller (right-to-left, a chat drawn from the bottom) counts from 0 down.
+        const from = reversed ? client - size : 0
+        // One that keeps the wheel to itself stops it even at its end.
+        return chain !== "auto" || (delta > 0 ? at < from + size - client - 1 : at > from + 1)
+      }
+      const roots = [document.scrollingElement, document.documentElement, document.body]
+      for (let e = element; e && !roots.includes(e); e = e.assignedSlot ?? e.parentElement ?? e.getRootNode().host) {
+        const style = getComputedStyle(e)
+        if (takes(dy, style.overflowY, style.overscrollBehaviorY, e.scrollTop, e.clientHeight, e.scrollHeight, style.flexDirection === "column-reverse") ||
+            takes(dx, style.overflowX, style.overscrollBehaviorX, e.scrollLeft, e.clientWidth, e.scrollWidth, style.direction === "rtl")) return e
+      }
+      return "none"
+    },
+    // Whether a wheel event reached this document since wheelWatch.
+    wheelWatch() {
+      this.wheelSeen?.abort()
+      const seen = this.wheelSeen = new AbortController()
+      addEventListener("wheel", (event) => event.isTrusted && seen.abort(), { capture: true, passive: true, signal: seen.signal })
+    },
+    wheelArrived() {
+      const arrived = this.wheelSeen?.signal.aborted ?? true
+      this.wheelSeen?.abort()
+      return arrived
     },
     // A viewport point over the page's own scroller, not inside a nested scrollable area; null when none is found.
     pageScrollPoint() {

@@ -17,6 +17,7 @@ pub mod packaged;
 pub mod page;
 mod schemas;
 mod scripts;
+mod scroll;
 mod settle;
 pub mod outline;
 pub mod snapshot;

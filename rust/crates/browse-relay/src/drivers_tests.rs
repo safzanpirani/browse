@@ -19,7 +19,8 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast};
 use tokio_tungstenite::tungstenite::Message;
 
-use super::{connected, eventually, eventually_within, fake_extension, harness, http, pair_with_token, text, tool};
+use super::{connected, eventually, harness, http, text, tool};
+#[cfg(unix)]
 use crate::browser::BrowserRef;
 use crate::drivers::DirectPlacement;
 use crate::relay::{DIRECT_TAB_BASE, Relay};
@@ -649,32 +650,6 @@ async fn extension_status_stays_extension_only_while_status_counts_direct_browse
 }
 
 #[tokio::test]
-async fn the_default_browser_waits_for_a_paired_chrome_during_cold_start() {
-    let h = harness().await;
-    let relay = h.handle.relay.clone();
-    crate::pairing::issue_browser_token(&h.paths, "profile-direct-cold", None, None).unwrap();
-    let fake = FakeBrowser::new();
-    register(&relay, &fake).await;
-    let waiting = relay.clone();
-    let call = tokio::spawn(async move { matches!(waiting.target_for(None).await, Ok(BrowserRef::Extension(_))) });
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert!(!call.is_finished(), "a paired Chrome is expected back during the cold start");
-    let socket = pair_with_token(h.handle.port(), &h.paths, "profile-direct-cold").await;
-    let (_seen, events) = fake_extension(socket, 900);
-    events.send(json!({ "method": "ready" })).unwrap();
-    assert!(tokio::time::timeout(Duration::from_secs(10), call).await.unwrap().unwrap(), "the default is the Chrome it waited for");
-
-    // Past the cold start, with no Chrome expected, the direct browser answers at once.
-    let later = harness().await;
-    crate::pairing::issue_browser_token(&later.paths, "profile-direct-late", None, None).unwrap();
-    later.handle.relay.set_age_for_test(Duration::from_secs(36));
-    register(&later.handle.relay, &FakeBrowser::new()).await;
-    let started = std::time::Instant::now();
-    assert!(matches!(later.handle.relay.target_for(None).await, Ok(BrowserRef::Direct(_))));
-    assert!(started.elapsed() < Duration::from_secs(1));
-}
-
-#[tokio::test]
 async fn disconnecting_a_driver_closes_its_tabs_and_ends_its_session_once() {
     let h = harness().await;
     let relay = h.handle.relay.clone();
@@ -700,6 +675,22 @@ async fn disconnecting_a_driver_closes_its_tabs_and_ends_its_session_once() {
     let (_, done) = http(port, "POST", "/drivers/disconnect", Some(&token), Some(json!({ "browser": "Firefox", "quit": true }))).await;
     assert_eq!(done["disconnected"], true);
     assert_eq!(quitting.quits.load(Ordering::SeqCst), 1);
+    assert_eq!(quitting.shutdowns.load(Ordering::SeqCst), 0);
+    assert!(relay.st().drivers.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn disconnect_shuts_down_a_driver_when_quit_times_out() {
+    let h = harness().await;
+    let relay = &h.handle.relay;
+    let fake = FakeBrowser::new();
+    fake.hang_quit.store(true, Ordering::SeqCst);
+    let entry = register(relay, &fake).await;
+    let started = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(11), relay.disconnect_driver(&entry, true)).await.unwrap();
+    assert!(started.elapsed() >= Duration::from_secs(9), "allow BiDi to finish its own cleanup");
+    assert_eq!(fake.quits.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.shutdowns.load(Ordering::SeqCst), 1);
     assert!(relay.st().drivers.is_empty());
 }
 

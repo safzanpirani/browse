@@ -258,14 +258,21 @@ export const LABS_STALE_SNAPSHOT_KEY = "labsStaleSnapshot"
 export const LABS_RESTRICT_TABS_KEY = "labsRestrictTabs"
 /** browse Labs: the input tools take eval's `frame` (the <iframe> a selector is in). */
 export const LABS_INPUT_FRAME_KEY = "labsInputFrame"
+/** browse Labs: typing sends Cyrillic and Greek letters as keys on their layout's keys instead of inserting them. */
+export const LABS_KEY_LAYOUTS_KEY = "labsKeyLayouts"
+/** browse Labs: type takes shiftEnter, which types newlines as Shift+Enter so web chats don't send on the first line. */
+export const LABS_SHIFT_ENTER_KEY = "labsShiftEnter"
 export type LabToggle = "on" | "off"
 export const labToggle = (value: unknown): LabToggle => (value === "on" ? "on" : "off")
 
 /** The settings the relay applies, sent to it after pairing and whenever they change (the `settings` event). */
-export type RelaySettings = { humanInput: HumanInput; labs: { pdf: LabToggle; hold: LabToggle; staleSnapshot: LabToggle; restrictTabs: LabToggle; inputFrame: LabToggle }; idleMinutes: number }
+export type RelaySettings = { humanInput: HumanInput; labs: { pdf: LabToggle; hold: LabToggle; staleSnapshot: LabToggle; restrictTabs: LabToggle; inputFrame: LabToggle; keyLayouts: LabToggle; shiftEnter: LabToggle }; idleMinutes: number }
 
 /** Settings the relay's environment fixes, whatever the status page says (the relay's `relay.settings` answer). */
-export type RelayOverrides = { agentWindow?: "current" | "separate"; humanInput?: HumanInput }
+export type RelayLab = keyof RelaySettings["labs"]
+export const RELAY_LABS: readonly RelayLab[] = ["pdf", "hold", "staleSnapshot", "restrictTabs", "inputFrame", "keyLayouts", "shiftEnter"]
+/** What the relay's environment fixes; `labs` are the Labs features OPENCODE_BROWSER_LABS turns on. */
+export type RelayOverrides = { agentWindow?: "current" | "separate"; humanInput?: HumanInput; labs?: RelayLab[] }
 
 export const STATUS_PORT = "opencode-browser.status"
 

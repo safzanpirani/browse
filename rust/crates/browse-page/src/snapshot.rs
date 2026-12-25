@@ -606,10 +606,7 @@ async fn capture_frames<'a>(
             Ok(capture) => {
                 budget.items = (budget.items - capture.entries.len() as i64).max(0);
                 let children = Box::pin(capture_frames(page, &child, &capture.entries, &child_settings, frame_deadline, budget, depth + 1)).await;
-                // A frame of plain text only has no outline lines: say its text instead of showing it as empty.
-                // Use the same visibility and control filters as the main page, not body.innerText.
-                let note = if capture.entries.is_empty() { capture.notes.first().cloned() } else { None };
-                frames.insert(index, FrameNode { frame: Some(child), capture, children, note, generation });
+                frames.insert(index, FrameNode { frame: Some(child), capture, children, note: None, generation });
             }
             Err(error) => {
                 frames.insert(
@@ -967,6 +964,12 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
                 *remaining -= 1;
                 if let Some(nested) = node.children.get(&index) {
                     emit(nested, indent + child.depths[index] as usize + 1, entries, frame_objects, remaining, omitted, refs, max_items);
+                }
+            }
+            // A frame with no lines of its own would read as empty; its text note says it isn't (#708).
+            if node.capture.entries.is_empty() {
+                for note in &node.capture.notes {
+                    entries.push(RenderedEntry { prefix: format!("{indentation}- ... {note}"), ..Default::default() });
                 }
             }
             if node.capture.truncated && *remaining > 0 {

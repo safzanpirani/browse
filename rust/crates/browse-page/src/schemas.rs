@@ -131,6 +131,7 @@ pub(crate) fn type_schema() -> Value {
             "text": { "type": "string" },
             "delay": { "type": "number", "description": "Extra milliseconds between keys." },
             "submit": { "type": "boolean" },
+            "shiftEnter": { "type": "boolean", "description": "Labs: type each newline in text as Shift+Enter instead of Enter, a line break in web chats and rich-text editors that send on Enter." },
             "timeout": { "type": "integer" },
         })))),
         &["text"],
@@ -197,13 +198,15 @@ pub(crate) fn drag_schema() -> Value {
     )
 }
 
-pub(crate) const SCROLL: &str = "Scroll with the mouse wheel by deltaX/deltaY pixels (over ref/selector, or the page), jump to an edge with to (\"top\", \"bottom\"; of the element when given), or scroll ref/selector into view. Returns scrollY, scrollHeight, viewportHeight and atBottom, so loops can stop at the end of an infinite list.";
+pub(crate) const SCROLL: &str = "Scroll with the mouse wheel by deltaX/deltaY pixels (over ref/selector, at x/y, or the page), jump to an edge with to (\"top\", \"bottom\"; of the element when given), or scroll ref/selector into view. With x and y (viewport CSS pixels, with deltaX/deltaY only) the wheel turns exactly there, and what it returns is about the list or page that scrolls at that point. Returns scrollY, scrollHeight, viewportHeight and atBottom, so loops can stop at the end of an infinite list.";
 
 pub(crate) fn scroll_schema() -> Value {
     object(
         target_props(props(json!({
             "deltaX": { "type": "number" },
             "deltaY": { "type": "number", "description": "Positive scrolls down." },
+            "x": { "type": "number" },
+            "y": { "type": "number" },
             "to": { "type": "string", "enum": ["top", "bottom", "left", "right"] },
             "timeout": { "type": "integer" },
         }))),

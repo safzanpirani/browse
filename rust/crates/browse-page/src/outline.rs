@@ -81,9 +81,29 @@ fn unchanged(text: &str) -> bool {
 /// Whether seeing the page helps after this error: its target wasn't found, wasn't unique or couldn't be used, or it
 /// waited for something the page never showed.
 pub fn helps_with(error: &str) -> bool {
-    ["No element matches", "it must match one", "to be visible", "is not visible", "is disabled", "is not editable", "Can't reach", "no visible box", "timed out after", "Timed out after", "is stale", "refs are stale", "Unknown snapshot ref"]
-        .iter()
-        .any(|part| error.contains(part))
+    [
+        "No element matches",
+        "it must match one",
+        "to be visible",
+        "is not visible",
+        "is hidden (waited",
+        "is disabled",
+        "is not editable",
+        "is read-only; waited",
+        "Can't reach",
+        "no visible box",
+        "keeps moving",
+        "kept moving",
+        "kept re-rendering",
+        "was removed from the page",
+        "timed out after",
+        "Timed out after",
+        "is stale",
+        "refs are stale",
+        "Unknown snapshot ref",
+    ]
+    .iter()
+    .any(|part| error.contains(part))
 }
 
 /// A failed call's message, with the page as it is now when that helps with the next try.
@@ -168,6 +188,9 @@ mod tests {
         assert!(helps_with("No element matches selector \"#x\" (waited 10000 ms)"));
         assert!(helps_with("Selector \"input\" matches 2 elements; it must match one."));
         assert!(helps_with("TimeoutError: waitForFunction timed out after 60000 ms"));
+        assert!(helps_with("button \"Go\" keeps moving (it is animating); waited 10000 ms"));
+        assert!(helps_with("textbox \"Code\" is read-only; waited 10000 ms"));
+        assert!(!helps_with("tab 3 is read-only"));
         assert!(!helps_with("ReferenceError: x is not defined"));
         assert!(!helps_with("url must be a string"));
     }
