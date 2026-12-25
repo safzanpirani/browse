@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use browse_core::Point;
 use serde_json::{Map, Value, json};
 
+use crate::human::Point;
 use crate::input::Input;
 use crate::page::{Arg, Element, ElementOr, TabPage, v};
 
@@ -44,7 +44,9 @@ pub(crate) async fn at_point(page: &Arc<TabPage>, input: &mut Input<'_>, out: &m
     let start = read().await?;
     page.call_value(&main, "wheelWatch", vec![], false).await?;
     // A human-like pointer lands on the point itself, not beside it.
-    input.mark_aimed(at);
+    if input.human() {
+        input.mark_aimed(at);
+    }
     input.wheel(at, dx, dy).await?;
     let mut state = settle(&read, &start).await?;
     // Right after a navigation Chrome can drop a wheel it can't hit-test yet. One that reached the page is never sent
@@ -57,11 +59,12 @@ pub(crate) async fn at_point(page: &Arc<TabPage>, input: &mut Input<'_>, out: &m
     Ok(())
 }
 
-/// The scroller a wheel over `element` (or at `at`, without one) moves before the document, and where it stands.
+/// The scroller a wheel at `at` moves before the document, and where it stands. Inside an iframe, the one around `element`.
 pub(crate) async fn nested(page: &Arc<TabPage>, element: Option<&Element>, at: Point, dx: f64, dy: f64) -> Option<(Element, Value)> {
-    let found = match element {
+    let main = page.main_frame();
+    let found = match element.filter(|e| e.frame != main) {
         Some(element) => page.call_element_result(&element.frame, "scrollerOf", vec![Arg::Element(element.clone()), v(dx), v(dy)], false).await,
-        None => page.call_element_result(&page.main_frame(), "scrollerAt", vec![v(at.x), v(at.y), v(dx), v(dy)], false).await,
+        None => page.call_element_result(&main, "scrollerAt", vec![v(at.x), v(at.y), v(dx), v(dy)], false).await,
     };
     let Ok(ElementOr::Element(scroller)) = found else { return None };
     let state = page.call_element(&scroller, "scrollState", vec![], false).await.ok()?;

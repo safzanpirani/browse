@@ -17,6 +17,7 @@ use crate::input::{Input, Interrupted};
 use crate::eval;
 use crate::emulate::emulate;
 use crate::schemas::*;
+use crate::scroll;
 use crate::upload::upload;
 use crate::webmcp::webmcp;
 use crate::navigation::{self, NavResult, WaitUntil};
@@ -1094,7 +1095,7 @@ async fn scroll(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                     }
                 };
                 // The wheel goes to a list at that point before the document watched here.
-                let nested = scroll::nested(&c.page, element.as_ref().map(|r| &r.element).filter(|_| !scrolls_itself), at, dx, dy).await;
+                let nested = scroll::nested(&c.page, element.as_ref().map(|r| &r.element), at, dx, dy).await;
                 input.wheel(at, dx, dy).await?;
                 let moved = scroll::settle(&read, &start).await?;
                 // Right after a navigation Chrome can drop wheel events it can't hit-test yet: send it again, at

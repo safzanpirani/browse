@@ -1037,7 +1037,7 @@
       }
       return "none"
     },
-    // Whether a wheel event reached this document since wheelWatch.
+    // wheelWatch, then wheelArrived: whether a wheel event reached this document in between.
     wheelWatch() {
       this.wheelSeen?.abort()
       const seen = this.wheelSeen = new AbortController()
