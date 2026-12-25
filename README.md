@@ -59,7 +59,8 @@ mistaken for the store build.
 - `page.evaluate`, `page.content` and `browse.eval` return the whole value inside `execute`; only a direct `eval` call
   is cut at 100k characters.
 - `fill`, `type` and `press` with a selector look the field up once more when the page put another one in its place (as
-  Wikipedia's search does when it gets the focus) and no key was sent yet. With a ref they refuse.
+  Wikipedia's search does when it gets the focus) and no key was sent yet. A `fill` or `type` in the middle of its text goes
+  on in the new field, once, when that has the focus and holds the letters typed so far. With a ref they refuse.
 - A human-like click follows a control that moved while the pointer travelled to it, and screenshots of background tabs
   use the page's live size and scroll position.
 - `scroll` takes `x` and `y`: the wheel turns at that point of the page, once, also over a list inside it. A wheel is

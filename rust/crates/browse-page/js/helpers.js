@@ -536,7 +536,7 @@
     },
     // Where the keys sent to `element` go now: the field itself, or the box of its code the page passed the focus on to.
     keysAt(element) {
-      const field = element instanceof HTMLLabelElement && element.control ? element.control : element
+      const field = this.fieldOf(element)
       const active = focused()
       const at = this.passed?.field.deref() === field ? this.passed.at.deref() : field
       if (active === field) this.passed = null
@@ -546,6 +546,25 @@
         return active
       }
       return field
+    },
+    // The field that keys to `element` are for. A label keeps the one it had at the last focus check before the typing.
+    fieldOf(element) {
+      if (!(element instanceof HTMLLabelElement && element.control)) return element
+      return this.labelled?.label === element ? this.labelled.field : element.control
+    },
+    // Whether `next` is the field that the page put in the place of `old` after `typed` was typed there, ready for the
+    // rest: the same kind, focused, holding what was typed (`whole`: only that) with the caret behind it. A field that
+    // doesn't tell its caret (email, number) never is.
+    takesOver(next, old, typed, whole, requireDocumentFocus) {
+      const before = this.fieldOf(old)
+      const field = next instanceof HTMLLabelElement && next.control ? next.control : next
+      if (before.isConnected || !(field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement)) return false
+      if (focused() !== field || (requireDocumentFocus && !document.hasFocus()) || field.readOnly) return false
+      if (this.kind(field) !== this.kind(before) || field.type !== before.type) return false
+      if (whole ? field.value !== typed : !(field.value.endsWith(typed) && field.value.startsWith(before.value))) return false
+      this.labelled = next === field ? null : { label: next, field }
+      this.caretToEnd(field)
+      return field.selectionStart === field.value.length && field.selectionEnd === field.value.length
     },
     refDisarm() {
       if (!this.armed) return null
@@ -1047,6 +1066,7 @@
     // The focused element, through shadow roots; true when it is `element` (or inside it, or a label's control).
     isFocused(element, requireDocumentFocus = false, typing = false) {
       if (typing) this.checkField(element)
+      else this.labelled = element instanceof HTMLLabelElement ? { label: element, field: element.control } : null
       const target = typing ? this.keysAt(element) : element instanceof HTMLLabelElement && element.control ? element.control : element
       const active = focused()
       // A frame can retain its active element after the browser has moved focus elsewhere.

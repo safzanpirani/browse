@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 use crate::actions::{self, PointerOptions};
 use crate::aftermath::{self, AfterOptions};
 use crate::human::Point;
-use crate::input::{Input, Interrupted};
+use crate::input::{Input, Interrupted, LostFocus};
 use crate::eval;
 use crate::emulate::emulate;
 use crate::schemas::*;
@@ -544,6 +544,25 @@ async fn refind(c: &Ctx, input: &mut Input<'_>, spec: Option<&Spec>, error: anyh
     Ok(())
 }
 
+/// Types `text`. When the page puts another field in the place of the one being typed into, as Wikipedia's search does once
+/// its script has loaded, the rest goes there, once: the selector must name the new field, and it must be of the same
+/// kind, have the focus and hold what was typed so far (`whole`: nothing else). Otherwise the typing ends with its error.
+async fn type_through_swap(c: &Ctx, input: &mut Input<'_>, spec: Option<&Spec>, text: &str, delay: f64, whole: bool) -> Result<()> {
+    let Err(error) = input.type_text(text, delay).await else { return Ok(()) };
+    let sent = input.sent();
+    let (Some(spec @ Spec::Selector(_)), Some(field), true) = (spec, input.field().cloned(), sent > 0 && error.is::<LostFocus>()) else { return Err(error) };
+    let Ok(next) = target::resolve(&c.page, &c.tab_state, spec, ResolveOptions { timeout: Duration::ZERO, act: true }).await else { return Err(error) };
+    let next = next.element;
+    let in_frame = next.frame != c.page.main_frame();
+    let args = vec![Arg::Element(field.clone()), v(&text[..sent]), v(whole), v(in_frame)];
+    if next.frame != field.frame || !c.page.call_element(&next, "takesOver", args, true).await.is_ok_and(|takes| takes == true) {
+        return Err(error);
+    }
+    input.set_field(&next);
+    input.set_key_target(next);
+    input.type_text(&text[sent..], delay).await
+}
+
 async fn fill_one_scoped(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Duration, force: bool, armed: &mut bool, typed: &mut bool) -> Result<Value> {
     let mut again = false;
     loop {
@@ -649,7 +668,7 @@ async fn fill_one(
                         if text.is_empty() {
                             input.press("Delete").await?;
                         } else if typed_fill {
-                            input.type_text(&text, 0.0).await?;
+                            type_through_swap(c, input, Some(&field.spec), &text, 0.0, true).await?;
                         } else {
                             input.insert_text(&text).await?;
                         }
@@ -771,7 +790,16 @@ async fn type_tool(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                     if let Some(target) = focus_target_with_retry(c, input, &args, true, true).await? {
                         out.insert("target".into(), target);
                     }
-                    browse_core::with_protected_ui_eviction(c.page.tab(), input.enter_text(&text, delay, bool_arg(&args, "insert"))).await
+                    browse_core::with_protected_ui_eviction(c.page.tab(), async {
+                        // `insert` (execute's keyboard.insertText, not in type's schema) is one input event without
+                        // key events, as in Playwright, so a page that moves the focus on input can't split it.
+                        match bool_arg(&args, "insert") {
+                            false => type_through_swap(c, input, spec.as_ref(), &text, delay, false).await,
+                            true if text.is_empty() => Ok(()),
+                            true => input.insert_text(&text).await,
+                        }
+                    })
+                    .await
                 }
                 .await;
                 match sent {

@@ -24,6 +24,18 @@ impl std::fmt::Display for Interrupted {
 
 impl std::error::Error for Interrupted {}
 
+/// No key was sent, because the field that it was meant for hasn't the focus any more.
+#[derive(Debug)]
+pub(crate) struct LostFocus;
+
+impl std::fmt::Display for LostFocus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "The target lost focus or changed during input; check the field before retrying")
+    }
+}
+
+impl std::error::Error for LostFocus {}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct KeyDef {
     pub key: String,
@@ -320,6 +332,7 @@ pub struct Input<'a> {
     pressed: bool,
     released: bool,
     keyed: bool,
+    sent: usize,
     field: Option<Element>,
 }
 
@@ -357,7 +370,7 @@ impl<'a> Input<'a> {
             .platform()
             .map(|p| p.to_ascii_lowercase().contains("mac"))
             .unwrap_or(false);
-        let mut input = Input { page, state, human, mac, layouts: false, shift_enter: false, key_target: None, viewport: None, modifiers: Modifiers::NONE, bounded: false, pressed: false, released: false, keyed: false, field: None };
+        let mut input = Input { page, state, human, mac, layouts: false, shift_enter: false, key_target: None, viewport: None, modifiers: Modifiers::NONE, bounded: false, pressed: false, released: false, keyed: false, sent: 0, field: None };
         let _ = input.release_abandoned().await;
         input
     }
@@ -955,9 +968,15 @@ impl<'a> Input<'a> {
         self.field = None;
     }
 
-    /// Whether a key or text was sent since [begin_field](Self::begin_field), even one whose reply never came.
+    /// Whether a key or text was sent since [begin_field](Self::begin_field), even one whose reply never came. A modifier
+    /// alone types nothing.
     pub(crate) fn keyed(&self) -> bool {
         self.keyed
+    }
+
+    /// How many bytes of its text the last [type_text](Self::type_text) sent.
+    pub(crate) fn sent(&self) -> usize {
+        self.sent
     }
 
     /// The element found for the coming keys, which may not have the focus yet.
@@ -984,7 +1003,7 @@ impl<'a> Input<'a> {
             let in_frame = element.frame != self.page.main_frame();
             let focused = self.page.call_element(element, "isFocused", vec![v(in_frame), v(true)], false).await?;
             if focused.as_bool() != Some(true) {
-                bail!("The target lost focus or changed during input; check the field before retrying");
+                return Err(LostFocus.into());
             }
         }
         Ok(())
@@ -995,7 +1014,7 @@ impl<'a> Input<'a> {
             self.state.before_key().await;
         }
         self.check_key_target().await?;
-        self.keyed = true;
+        self.keyed |= modifier_flag(&key.key) == Modifiers::NONE;
         self.modifiers.insert(modifier_flag(&key.key));
         let event = KeyEvent {
             down: true,
@@ -1073,6 +1092,7 @@ impl<'a> Input<'a> {
 
     pub async fn type_text(&mut self, text: &str, delay_ms: f64) -> Result<()> {
         let mut shift: Option<KeyDef> = None;
+        self.sent = 0;
         let outcome = self.type_run(text, delay_ms, &mut shift).await;
         // Shift always comes up, even when typing stopped part-way (a dialog, a failed command).
         if let Some(def) = shift {
@@ -1095,6 +1115,7 @@ impl<'a> Input<'a> {
                         self.release_shift(shift).await?;
                     }
                     self.key_down(&def).await?;
+                    self.sent += c.len_utf8();
                     if self.human {
                         self.state.before_key_up().await;
                     }
@@ -1107,6 +1128,7 @@ impl<'a> Input<'a> {
                         self.state.before_key().await;
                     }
                     self.insert_text(&c.to_string()).await?;
+                    self.sent += c.len_utf8();
                 }
             }
             if delay_ms > 0.0 {
@@ -1114,16 +1136,6 @@ impl<'a> Input<'a> {
             }
         }
         Ok(())
-    }
-
-    /// type's text: key by key, or with `insert` (execute's keyboard.insertText, not in type's schema) in one input
-    /// event and no key events, as Playwright does, so a page that moves the focus on input can't split it across fields.
-    pub async fn enter_text(&mut self, text: &str, delay_ms: f64, insert: bool) -> Result<()> {
-        match insert {
-            false => self.type_text(text, delay_ms).await,
-            true if text.is_empty() => Ok(()),
-            true => self.insert_text(text).await,
-        }
     }
 
     pub async fn insert_text(&mut self, text: &str) -> Result<()> {

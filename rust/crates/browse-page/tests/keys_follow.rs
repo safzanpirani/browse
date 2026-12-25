@@ -240,3 +240,100 @@ async fn a_late_swap_never_types_twice() {
     }
     eprintln!("{whole} of 8 went through");
 }
+
+/// A search box that the page swaps for a new one after the second letter, and that one after the next. `carry` makes the
+/// swap, with `box`, `next` and the page's `other` field.
+fn swapping_midway(markup: &str, carry: &str) -> String {
+    format!(
+        r#"<!doctype html><title>Search</title><form>{markup}</form><input id="other" aria-label="Other">
+<script>
+  window.made = 0
+  window.sent = ''
+  const other = document.querySelector('#other')
+  const watch = (box) => box.addEventListener('input', () => {{
+    if (box.value.length < 2 || made >= 2) return
+    made++
+    const next = document.createElement('input')
+    next.name = 'search'
+    next.type = box.type
+    watch(next)
+    {carry}
+  }})
+  document.addEventListener('input', (event) => {{ sent += event.data }}, true)
+  watch(document.querySelector('[name=search]'))
+</script>"#
+    )
+}
+
+const SEARCH: &str = r#"<input name="search" type="search" aria-label="Search">"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typing_goes_on_in_the_field_that_took_over_the_letters() {
+    let Some(h) = Harness::start(true).await else {
+        eprintln!("no Chromium found; skipping");
+        return;
+    };
+    let once = |carry: &str| format!("if (made > 1) return; {carry}");
+    let label = format!("<label id=\"label\">Search {SEARCH}</label>");
+    for (name, markup, selector, carry) in [
+        ("carried", SEARCH, "input[name=search]", "next.value = box.value; box.replaceWith(next); next.focus()"),
+        // An attribute sets the value too, but leaves the caret before it.
+        ("caret at the start", SEARCH, "input[name=search]", "next.setAttribute('value', box.value); box.replaceWith(next); next.focus(); next.setSelectionRange(0, 0)"),
+        ("in a label", label.as_str(), "#label", "next.value = box.value; box.replaceWith(next); next.focus()"),
+    ] {
+        let url = h.server.page("/midway", &swapping_midway(markup, &once(carry)));
+        for (tool, key) in [("fill", "value"), ("type", "text")] {
+            h.ok("navigate", json!({ "url": url })).await;
+            h.ok(tool, json!({ "selector": selector, (key): "Ada Lovelace" })).await;
+            let now = swapped(&h).await;
+            assert_eq!((&now[1], &now[2], &now[3]), (&json!("Ada Lovelace"), &json!("Ada Lovelace"), &json!("")), "{tool}, {name}: {now}");
+        }
+    }
+}
+
+/// Every doubt ends the typing: no letter goes to a field that lacks the ones before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typing_ends_where_the_new_field_is_not_the_old_one_for_sure() {
+    let Some(h) = Harness::start(true).await else {
+        eprintln!("no Chromium found; skipping");
+        return;
+    };
+    let label = format!("<label id=\"label\">Search {SEARCH}</label>");
+    let swap = "next.value = box.value; box.replaceWith(next); next.focus()";
+    for (name, markup, selector, carry, value) in [
+        ("not carried", SEARCH, "input[name=search]", "box.replaceWith(next); next.focus()".to_string(), ""),
+        ("not carried, in a label", label.as_str(), "#label", "box.replaceWith(next); next.focus()".into(), ""),
+        ("changed", SEARCH, "input[name=search]", format!("{swap}; next.value = 'xx'"), "xx"),
+        ("more than was typed", SEARCH, "input[name=search]", format!("{swap}; next.value += '!'"), "Ad!"),
+        ("another field focused", SEARCH, "input[name=search]", "next.value = box.value; box.replaceWith(next); other.focus()".into(), "Ad"),
+        ("no field focused", SEARCH, "input[name=search]", "next.value = box.value; box.replaceWith(next)".into(), "Ad"),
+        ("another kind", SEARCH, "input[name=search]", format!("next.type = 'password'; {swap}"), "Ad"),
+        ("two fields match", SEARCH, "input[name=search]", format!("{swap}; next.after(next.cloneNode())"), "Ad"),
+        ("the old field stays", SEARCH, "input[name=search]", "next.name = 'new'; next.value = box.value; box.after(next); next.focus()".into(), "Ad"),
+    ] {
+        let url = h.server.page("/doubt", &swapping_midway(markup, &carry));
+        for (tool, key) in [("fill", "value"), ("type", "text")] {
+            h.ok("navigate", json!({ "url": url })).await;
+            let error = h.err(tool, json!({ "selector": selector, (key): "Ada Lovelace" })).await;
+            assert!(error.contains("lost focus or changed during input"), "{tool}, {name}: {error}");
+            assert_eq!(swapped(&h).await, json!([1, value, "Ad", ""]), "{tool}, {name}");
+        }
+    }
+    // A ref means the first field only, and a second swap is one too many.
+    let url = h.server.page("/midway", &swapping_midway(SEARCH, swap));
+    for by_ref in [true, false] {
+        for (tool, key) in [("fill", "value"), ("type", "text")] {
+            h.ok("navigate", json!({ "url": url })).await;
+            let mut args = json!({ (key): "Ada Lovelace" });
+            if by_ref {
+                args["ref"] = json!(ref_of(&h.ok("snapshot", json!({})).await, "\"Search\""));
+            } else {
+                args["selector"] = json!("input[name=search]");
+            }
+            let error = h.err(tool, args).await;
+            assert!(error.contains("lost focus") || error.contains("stale"), "{tool}, by ref {by_ref}: {error}");
+            let typed = if by_ref { "Ad" } else { "Ada" };
+            assert_eq!(swapped(&h).await, json!([typed.len() - 1, typed, typed, ""]), "{tool}, by ref {by_ref}");
+        }
+    }
+}
